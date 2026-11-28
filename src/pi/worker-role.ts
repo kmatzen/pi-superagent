@@ -201,7 +201,7 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     const silent = !reported
     if (silent && handedOver) {
       // A hand-over report frees this session and the router reads nothing after it, so this run is the worker's
-      // own background task (a log tail, a finished pluto-run) waking a session that already answered: a nudge
+      // own background task (a log tail, a finished remote build) waking a session that already answered: a nudge
       // buys a report nobody reads, and the round after files a false "finished without calling ticket_report"
       // over the real one. Measured 2026-11-14→21: all 46 workers with a REPEATED self-nudge had handed over,
       // as had 165 of the 259 with a single one; the 87 left are the forgotten call this watches for.
