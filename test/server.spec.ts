@@ -509,3 +509,35 @@ describe('the judge on the panel (agent-inbox#1022)', () => {
     await s.close()
   })
 })
+
+describe('the disk on the panel (agent-inbox#1083)', () => {
+  // The box died at 0 bytes with the panel showing every worker and the disk nowhere; the number joins the load line.
+  const hdr = { host: '127.0.0.1', 'x-superagent-request': '1' }
+
+  it('shows free gigabytes beside the worker load, and marks them under the floor', async () => {
+    const s = await serve(source({
+      load: () => ({ running: 3, parked: 1, queued: 2, maxWorkers: 8, freeGb: 18 }),
+      health: () => ({ disk: { state: 'warn', freeGb: 18, floorGb: 22 } }),
+    }))
+    const state = await (await fetch(`http://127.0.0.1:${s.port}/api/state`, { headers: hdr })).json() as Record<string, never>
+    expect(state.load).toMatchObject({ freeGb: 18 })
+    const page = await (await fetch(`http://127.0.0.1:${s.port}/`, { headers: { host: '127.0.0.1' } })).text()
+    expect(page).toMatch(/18 GB free on the work disk — under the floor of 22 GB/)
+    await s.close()
+  })
+
+  it('shows the number without the alarm above the floor, and nothing before the first reading', async () => {
+    const ok = await serve(source({
+      load: () => ({ running: 0, parked: 0, queued: 0, maxWorkers: 8, freeGb: 40 }),
+      health: () => ({ disk: { state: 'ok', freeGb: 40, floorGb: 22 } }),
+    }))
+    const page = await (await fetch(`http://127.0.0.1:${ok.port}/`, { headers: { host: '127.0.0.1' } })).text()
+    expect(page).toMatch(/40 GB free on the work disk</)
+    expect(page).not.toMatch(/under the floor/)
+    await ok.close()
+    const quiet = await serve(source({}))
+    const blank = await (await fetch(`http://127.0.0.1:${quiet.port}/`, { headers: { host: '127.0.0.1' } })).text()
+    expect(blank, 'no reading invents no number').not.toMatch(/GB free on the work disk/)
+    await quiet.close()
+  })
+})

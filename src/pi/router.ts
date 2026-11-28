@@ -19,6 +19,13 @@ export interface RouterConfig {
   workBudgetGb?: number
   /** GB to keep free on the work root's filesystem; under it, idle checkouts go, oldest first. Default 20. */
   minFreeGb?: number
+  /**
+   * GB of scratch (`<ticket>/.tmp`) one ticket may hold; trimmed at its next launch and swept on every pass, never
+   * for a ticket with a worker on it. Default 4 — one ticket's `.tmp` reached 17 GB and filled the box (2026-11-28).
+   */
+  scratchCapGb?: number
+  /** How often one `disk.low` is repeated into the log and the board while the floor stays breached. Default 15 min. */
+  diskLowEveryMs?: number
   /** Per-worker scope limits (PI_SUPERAGENT_WORKER_LIMITS/MEMORY_GB/CPUS/TASKS); unset means machine-derived. */
   workerLimits?: import('./worker-limits.ts').WorkerLimitSettings
   /**

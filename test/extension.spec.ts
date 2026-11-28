@@ -2300,7 +2300,7 @@ describe('the state a router start leaves behind', () => {
 
   it('says nothing when there are no checkouts yet', async () => {
     expect(await sweepWorktrees(join(tmpdir(), 'sa-sweep-absent'), new Set(), 20))
-      .toEqual({ removed: 0, keptWork: 0, checkouts: 0, bare: 0, empty: 0, strays: 0, straysRemoved: [], keptWorkIds: [], clonesDropped: 0, venvsDropped: 0, lent: 0 })
+      .toEqual({ removed: 0, keptWork: 0, checkouts: 0, bare: 0, empty: 0, strays: 0, straysRemoved: [], keptWorkIds: [], clonesDropped: 0, venvsDropped: 0, lent: 0, scratchRemoved: 0, scratchKept: 0, mergedRemoved: 0 })
   })
 
   it('makes one panel secret per state directory, readable only by its owner', () => {

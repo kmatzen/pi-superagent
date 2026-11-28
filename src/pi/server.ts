@@ -13,7 +13,7 @@ export interface PanelSource {
   engine: Engine
   assessor: SessionAssessor
   config: RouterConfig
-  load(): { running: number; parked: number; queued: number; maxWorkers: number; starved?: number; oldestStarvedH?: number; unanswered?: number; swept?: number }
+  load(): { running: number; parked: number; queued: number; maxWorkers: number; starved?: number; oldestStarvedH?: number; unanswered?: number; swept?: number, freeGb?: number }
   /** The router's live workers: which ticket, where, and when each last spoke. */
   workers(): Array<{ ticketId: string; sessionId: string; workspace: string; lastEventAt: string; events: number; quietSeconds: number; watch?: string; busy?: boolean }>
   /** The judge session, the age of the last decision in seconds, and the watchdog's verdict. */
@@ -125,6 +125,14 @@ table{border-collapse:collapse;width:100%}td,th{padding:.3rem .5rem;border-botto
 
 export function renderPanel(m: Model): string {
   const quiet = (n: number, label: string): string => n === 0 ? '' : `<li>${n} ${esc(label)}</li>`
+  // Free space beside the worker load: the panel showed every worker while the disk it died on showed nowhere (2026-11-27).
+  const disk = (m: Model): string => {
+    if (m.load.freeGb === undefined) return ''
+    const state = (m.health.disk as { state?: string } | undefined)?.state
+    const alarm = state === 'warn' || state === 'error'
+    return `<li${alarm ? ' style="color:#b00000;font-weight:600"' : ''}>${m.load.freeGb} GB free on the work disk`
+      + `${alarm ? ` — under the floor of ${esc((m.health.disk as { floorGb?: number } | undefined)?.floorGb ?? '?')} GB` : ''}</li>`
+  }
   const asks = m.needsPerson.map(a => `<div class="ask">${a.url ? `<a href="${esc(a.url)}">${esc(a.thread)}</a>` : `<a href="/ticket?id=${encodeURIComponent(a.id)}">${esc(a.thread || a.id)}</a>`} — ${a.nudged ? `<strong>quiet, no question from the worker</strong>: ${esc(a.summary)}` : esc(a.question || a.summary || 'needs a person')}<div class="muted">${esc(a.title)} · <a href="${esc(a.screen)}">screen</a> · <button class="stop" data-ticket="${esc(a.id)}">stop</button></div></div>`).join('')
     || '<p class="muted">Nothing needs you.</p>'
   const rows = (rows: Record<string, unknown>[], cols: string[]): string => {
@@ -138,7 +146,7 @@ export function renderPanel(m: Model): string {
   return page('superagent', `
 <section id="overview"><h2>Needs a person <span class="count">(${m.needsPerson.length})</span></h2>${asks}
 ${m.judge.stalled === true ? `<div class="ask"><strong>The judge has decided nothing for ${Math.round(Number(m.judge.lastDecisionAgeSec ?? 0) / 60)} minutes</strong> while ${esc(m.judge.deliveriesSinceDecision)} eval(s) were delivered to it.<div class="muted">session ${esc(m.judge.session)} · ready=${esc(m.judge.ready)} · wedged=${esc(m.judge.wedged)} · prompts ${esc(m.judge.prompts)} · runs ${esc(m.judge.runs)} · settled ${esc(m.judge.settled)} · queued ${esc(m.judge.queued)} · last decision ${esc(m.judge.lastDecisionAt)}</div></div>` : ''}
-<ul class="count">${quiet(m.load.running, 'workers on a run')}${quiet(m.load.parked, 'workers parked between runs')}${quiet(m.load.starved ?? 0, `labelled asks waiting for a slot${m.load.oldestStarvedH ? `, oldest ${m.load.oldestStarvedH}h` : ''}`)}${quiet(m.load.unanswered ?? 0, 'labelled asks with nobody on them')}${quiet(m.load.swept ?? 0, 'ready issues the sweep asked the judge about today')}${quiet(m.counts.evaluating, 'evals in progress')}${quiet(m.counts.filtered24h, 'triggers filtered in 24 h')}${m.paused ? '<li><strong>processing is paused</strong></li>' : ''}</ul></section>
+<ul class="count">${quiet(m.load.running, 'workers on a run')}${quiet(m.load.parked, 'workers parked between runs')}${quiet(m.load.starved ?? 0, `labelled asks waiting for a slot${m.load.oldestStarvedH ? `, oldest ${m.load.oldestStarvedH}h` : ''}`)}${quiet(m.load.unanswered ?? 0, 'labelled asks with nobody on them')}${quiet(m.load.swept ?? 0, 'ready issues the sweep asked the judge about today')}${quiet(m.counts.evaluating, 'evals in progress')}${quiet(m.counts.filtered24h, 'triggers filtered in 24 h')}${disk(m)}${m.paused ? '<li><strong>processing is paused</strong></li>' : ''}</ul></section>
 <section id="source"><h2>Source <span class="count">(${m.source.repo ? `GitHub issues: ${esc(m.source.repo)}` : 'no source configured'})</span></h2>
 <p class="count">${m.counts.triggers24h} triggers in the last 24 h, ${m.counts.filtered24h} filtered, ${m.counts.threads} threads known.</p>
 </section>
