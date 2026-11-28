@@ -7,7 +7,7 @@ import { MAX_SELF_NUDGES, SILENT_NUDGE_FILE, workerRole, type WorkerPi } from '.
 /**
  * agent-inbox#886, live shape: 16 `worker repeated selfNudge` in 24 h from 5 workers, 366 nudges from 305 of
  * 1830 workers in a week. Every worker that nudged more than once had already filed a hand-over report — the
- * wake that ended its run was a background task of its own (a `tail -F` of a build log, a pluto-run finishing),
+ * wake that ended its run was a background task of its own (a `tail -F` of a build log, a remote build finishing),
  * and the router had stopped reading the session. Each spec drives that same event order: a report, a settle,
  * then wakes that end in silence.
  */
