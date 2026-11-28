@@ -362,6 +362,16 @@ and the mark drops while the thread is open, because a reopen is a person changi
 new fact. The notice's outbox id carries the speaking pass, because the outbox is idempotent by id and a reopened
 conversation resumes the same ticket: an id keyed by the ticket would make the second close undeliverable.
 
+## A sweep pass that starts nobody says so (2026-11-28, agent-inbox#1084)
+
+`sweep.emitted` was the lane's only line, so a lane that emits nothing is a lane the log cannot see: measured
+2026-11-28 on the box, 0 emitted lines since boot with 43 open asks, 3 free slots and an idle judge, and the answer
+(`liveTicket` 40, `ticketEnded` 3) existed only in a copy of the state DB replayed by hand against the live board.
+A pass that emits nothing now logs `sweep.passed` with its `skipped` reason and `SweepResult.passed` counted per
+reason, on the `tick` line's cadence — one ~120-byte line against the 1,850 `tick` lines a day that the 5 MB
+rotation already carries. A count per reason, not the list the pass returns: 43 thread keys in one line are noise,
+and the question a reader brings is "how many went by, and for what?".
+
 ## Maintaining the engine
 
 The engine and its test suite match the pinned upstream revision. Local adapters live in

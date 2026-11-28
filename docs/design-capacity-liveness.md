@@ -300,4 +300,6 @@ trigger at the intake seam. The two are split because the product of the poll mo
 does not close; every sweep step leaves the poll variables alone, so C1-C6 carry over unchanged.
 
 The panel says so: `swept` joins the load line (issues the sweep asked the judge about today), and a ticket opened
-by a swept ask shows `swept` in its `wonSlot` column, which is the answer to "why is this running?".
+by a swept ask shows `swept` in its `wonSlot` column, which is the answer to "why is this running?". The engine log
+says the other half: a pass that emits nothing writes `sweep.passed` with its `skipped` reason and the issues it
+went by counted per reason, so a `sweep.emitted` count of 0 answers for itself (agent-inbox#1084).

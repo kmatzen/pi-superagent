@@ -9,7 +9,7 @@ import { promisify } from 'node:util'
 
 const runGit = promisify(execFile)
 import { join, resolve } from 'node:path'
-import { Engine, type AssessmentOutcome, type Assessor, type Candidate, type OutboundMessage, type Policy, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
+import { Engine, type AssessmentOutcome, type Assessor, type Candidate, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import { SqliteRepositories } from './store.ts'
 import {GithubSource, PRIORITY_GRANTS_PER_POLL, WON_SLOT_KEY, publishBody, wonSlotReason, type GithubApi, type IssueState} from './source-github.ts'
 import { ghApi, ghCall, ghPulls } from './gh-api.ts'
@@ -100,6 +100,12 @@ export const SWEEP_CAP = 1
 /** Sweeps spent today, from the same day-keyed counter shape the re-grant lane uses: the panel's `swept` number. */
 export const sweepCount = (counters: RegrantCounters | undefined, day: string): number =>
   counters?.day === day ? Object.values(counters.perIssue).reduce((used, n) => used + n, 0) : 0
+/** `SweepResult.passed` counted per reason, first-seen order: the histogram the `sweep.passed` line carries. */
+export const sweepReasonCounts = (passed: SweepResult['passed']): Record<string, number> => {
+  const counts: Record<string, number> = {}
+  for (const p of passed ?? []) counts[p.reason] = (counts[p.reason] ?? 0) + 1
+  return counts
+}
 export interface RegrantCounters { day: string, perIssue: Record<string, number>, cappedOn?: Record<string, string> }
 /** Grants this issue already spent today. Counters from another day read as zero, which is what the day rollover means. */
 export const regrantUsed = (counters: RegrantCounters | undefined, key: string, day: string): number =>
@@ -356,7 +362,12 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     })
     // The position advances only over ground a pass read.
     if (!out.skipped) repos.kv.set(SWEEP_CURSOR_KEY, at)
-    if (!out.swept) return
+    if (!out.swept) {
+      // The sibling of `sweep.emitted`, so a pass that starts nobody explains itself in the same file (agent-inbox#1084).
+      log.line('info', 'sweep.passed', { day, skipped: out.skipped,
+        passed: out.passed?.length ?? 0, reasons: sweepReasonCounts(out.passed) })
+      return
+    }
     // Named on the panel's ticket row and in the log, because the question a sweep raises is "why is this running?".
     repos.kv.set(WON_SLOT_KEY, { ...(repos.kv.get<Record<string, string>>(WON_SLOT_KEY) ?? {}), [out.swept]: 'swept' })
     log.line('info', 'sweep.emitted', { thread: out.swept, day, passed: out.passed?.length ?? 0 })

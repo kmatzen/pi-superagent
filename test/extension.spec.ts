@@ -12,7 +12,7 @@ import type { ChecksState, PullApi, PullState } from '../src/pi/pulls.ts'
 import { unreadablePullError } from '../src/pi/gh-api.ts'
 import { paneKeysScrubbed, scrubPaneEnv } from './setup.ts'
 
-import { PRIORITY_REGRANT_CAP, REGRANT_CAP, regrantable, regrantPlan, standingAskEntitled } from '../src/pi/extension.ts'
+import { PRIORITY_REGRANT_CAP, REGRANT_CAP, regrantable, regrantPlan, standingAskEntitled, sweepReasonCounts } from '../src/pi/extension.ts'
 
 const dirs: string[] = []
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'pi-ext-')); dirs.push(d); return d }
@@ -3083,6 +3083,43 @@ describe('the ready sweep: a free slot asks about a quiet issue', () => {
     await settle()
     expect(asked(f, 22), 'the label ranks ahead of age').toBe(true)
     expect(asked(f, 21), 'a parked issue’s next move is a human’s').toBe(false)
+  })
+
+  // Measured on the box 2026-11-28: zero `sweep.emitted` lines with 43 open asks and 3 free slots, and the reasons
+  // (`liveTicket` 40, `ticketEnded` 3) readable only by replaying a copy of the state DB (agent-inbox#1084).
+  it('says in the engine log why a pass started nobody, with the reason counts', async () => {
+    let now = Date.parse('2026-11-05T12:00:00Z')
+    const f = fixture(true, undefined, undefined, undefined,
+      { clock: () => now, issues: [idle(21, 300, ['waiting-on-human']), idle(30, 200)] })
+    const log = () => readFileSync(join(f.dir, 'engine.log'), 'utf8')
+    // An Eval the judge never answers makes the next pass `eval-busy`, so every pass has to answer for the row below.
+    const answer = async (passes: number) => {
+      for (let i = 0; i < passes; i++) { await f.running.tick(); await settle(); f.decide('ignore') }
+    }
+    await f.running.tick()
+    await settle()
+    expect(log()).toMatch(/sweep\.emitted thread=github:#30 day=2026-11-05 passed=1/)
+    f.decide('ignore')
+    await answer(5)
+    expect(log(), 'both asks named by the gate they went by, in the sweep rank order')
+      .toMatch(/sweep\.passed day=2026-11-05 skipped=no-eligible-issue passed=2 reasons=\{"waitingOnHuman":1,"sweptToday":1\}/)
+    expect(log().match(/sweep\.emitted/g), 'the lane emitted once, and this pass emitted nothing').toHaveLength(1)
+  })
+
+  it('says so for a board with nothing on it, with an empty histogram rather than a missing one', async () => {
+    let now = Date.parse('2026-11-05T12:00:00Z')
+    const f = fixture(true, undefined, undefined, undefined, { clock: () => now, issues: [] })
+    await f.running.tick()
+    expect(readFileSync(join(f.dir, 'engine.log'), 'utf8'))
+      .toMatch(/sweep\.passed day=2026-11-05 skipped=no-eligible-issue passed=0 reasons=\{\}/)
+  })
+
+  it('counts the passed-over issues per reason, in the order the pass met them', () => {
+    expect(sweepReasonCounts(undefined)).toEqual({})
+    const counts = sweepReasonCounts([{ thread: 'github:#1', reason: 'liveTicket' },
+      { thread: 'github:#2', reason: 'ticketEnded' }, { thread: 'github:#3', reason: 'liveTicket' }])
+    expect(counts).toEqual({ liveTicket: 2, ticketEnded: 1 })
+    expect(Object.keys(counts), 'a reader reads the reasons left to right, so the order is the one the pass met').toEqual(['liveTicket', 'ticketEnded'])
   })
 })
 
