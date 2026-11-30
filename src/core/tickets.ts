@@ -1,7 +1,7 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, latestReport, liveTicket, mandateWithdrawn, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
+import { endedByItsPulls, latestAssignment, latestReport, liveTicket, mandateWithdrawn, readUntil, runningAssignment, settled, threadKey, waitsForPerson, waitsForTrigger } from './model.ts'
 import type { Assignment, ChannelRef, ClosedEnd, Evaluation, Follow, Mandate, MandateBasis, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome, TicketStopKind,
   Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
@@ -19,6 +19,8 @@ export const automatic = (input: TicketInput | undefined): boolean => input?.kin
 const readBefore = (input: Extract<TicketInput, { kind: 'trigger' }>, until: string): boolean => input.readAt === undefined
   ? (input.deliveredAt && input.deliveredAt > input.at ? input.deliveredAt : input.at) <= until : !!input.readAt && input.readAt < until
 const STATUS_REQUEST = 'Report the current ticket status with orchestrator_report. This is a status-only request: do not resume implementation or perform external actions.'
+const WAKE_NOTE = 'Wake-up: the check this ticket\'s worker asked for is due. Read what has arrived since its last turn, '
+  + 'look at what it left running, and report: `waiting` with a new wakeInMinutes while it runs, the result when it does not.'
 
 /**
  * Manages each ticket's lifecycle: creates the ticket for an accept decision with its Mandate, Subscriptions, and first
@@ -346,6 +348,37 @@ export class Tickets extends EnginePart {
     this.repo.tickets.save(ticket)
     this.options.executor.start(ticket, assignment)
     this.emit('ticket.resumed', { ticketId, triggerId: first.triggerId })
+  }
+  /**
+   * The router's own wake-up came due: start a fresh worker on a ticket whose worker parked, on no person's message.
+   * That is what separates this door from `wake` and intake's `resumes`: a timer the router set cannot speak as a
+   * person, so it opens only the two parks a timer is entitled to keep — an open ticket its worker left `waiting`,
+   * and a ticket its own pull requests ended with a check owed to it — and never a stop, nor a ticket asking a
+   * person a question, which is theirs to answer (#1127).
+   * @returns whether a fresh Assignment started.
+   */
+  recall(ticketId: string): boolean {
+    const ticket = this.repo.tickets.get(ticketId)
+    if (!ticket || ticket.attention || mandateWithdrawn(ticket) || runningAssignment(ticket)) return false
+    const latest = latestAssignment(ticket)
+    // A ticket that asks a person a question is theirs to answer, and intake's `resumes` door is a person's — a timer
+    // that walked it would override a stop (#1127).
+    if (!latest || latest.state !== 'ended' || !(waitsForTrigger(ticket) || endedByItsPulls(ticket))) return false
+    const policy = this.policy()
+    if (policy.paused || !policy.revalidate(ticket.mandate)) return false
+    const at = this.now()
+    // The merge ended the ticket, not a stop, and the check its worker asked for is owed to it: the ticket reopens
+    // for that check as it does for a person's message in `wake` — the issue stays open until it reports (#387).
+    if (endedByItsPulls(ticket)) delete ticket.ended
+    // The note goes in as `restart` puts its one in: `addInput` starts the latest Assignment when it is `pending`,
+    // and the launch below is the one that must start it.
+    const assignment = this.newAssignment(ticket)
+    const input: TicketInput = { id: key('input', ticket.id, 'recall', assignment.id), kind: 'text', text: WAKE_NOTE, at }
+    ticket.inputs.push(input); ticket.undelivered.push(input.id); ticket.updatedAt = at
+    this.repo.tickets.save(ticket)
+    this.options.executor.start(ticket, assignment)
+    this.emit('ticket.recalled', { ticketId, assignmentId: assignment.id })
+    return true
   }
   /** The Triggers of a ticket's trigger Inputs, or of those of them whose Input ids are `ids`. */
   private triggersOf(ticket: Ticket, ids?: readonly string[]): Trigger[] {

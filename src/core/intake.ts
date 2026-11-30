@@ -1,7 +1,7 @@
 /** Trigger ingestion, thread correlation, subscription fan-out, evaluation queuing, and the ready sweep. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { isoTime, liveTicket, mandateWithdrawn, threadKey } from './model.ts'
+import { isoTime, liveTicket, mandateWithdrawn, parkedWaiting, threadKey } from './model.ts'
 import type { ActorRef, ChannelRef, ThreadRef, Ticket, Trigger } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Tickets } from './tickets.ts'
@@ -38,12 +38,22 @@ export interface SweepPass {
   /** The per-issue cooldown, read and spent through callbacks because the counter lives in the caller's store. */
   cooled?: (thread: string, day: string) => boolean
   spend?: (thread: string, day: string) => void
+  /**
+   * Whether the thread's parked worker has no wake-up left to wait for (nothing scheduled, or its time passed). The
+   * wake table lives in the caller's store; absent, no parked thread is eligible.
+   */
+  wakePassed?: (thread: string) => boolean
 }
 
 /** What one sweep pass did: `passed` answers why a free slot stayed free, the question the panel gets asked. */
 export interface SweepResult {
   swept?: string
+  /** The sweep re-asked a thread whose worker parked `waiting` by calling its own ticket's worker back: no judge ask. */
+  reasked?: string
+  ticketId?: string
   skipped?: 'no-slots' | 'eval-busy' | 'no-eligible-issue'
+  /** The thread swept was parked on a `waiting` worker past its wake, not an ask nobody has ever been put on. */
+  parked?: boolean
   passed?: { thread: string; reason: string }[]
 }
 
@@ -129,6 +139,8 @@ export class Intake extends EnginePart {
     // An Eval queued or running is a person's ask in the judge's hands: the sweep does not queue behind it.
     if (this.repo.threads.active().length) return { skipped: 'eval-busy' }
     const passed: { thread: string; reason: string }[] = []
+    // The thread swept was a parked one past its wake, not an ask nobody has ever been put on.
+    let parked = false
     for (const candidate of sweepRank(pass.board)) {
       const thread = threadKey(candidate.thread)
       // A public board lists strangers' issues, and the write-access scope is what keeps one from reaching a judge,
@@ -141,11 +153,28 @@ export class Intake extends EnginePart {
       // Newer than the sweep cursor is live conversation: the comment and review paths already heard it.
       if (stored?.lastAt && stored.lastAt > pass.cursor) { passed.push({ thread, reason: 'liveActivity' }); continue }
       const onThread = stored ? this.ticketsOnThread(stored) : []
-      if (onThread.some(ticket => liveTicket(ticket))) { passed.push({ thread, reason: 'liveTicket' }); continue }
-      // A person's stop withdrew the Mandate, so the thread is decided — and any ended ticket is, on work a second
-      // ticket would duplicate.
+      // A person's stop withdrew the Mandate, so the thread is decided: no slot is free for it, however quiet it is.
       if (onThread.some(ticket => mandateWithdrawn(ticket))) { passed.push({ thread, reason: 'ticketStopped' }); continue }
-      if (onThread.length) { passed.push({ thread, reason: 'ticketEnded' }); continue }
+      // A worker that parked itself `waiting` for a trigger, past the wake it asked for, is idle work like an issue
+      // nobody has been on: measured 2026-11-30, 19 threads sat in that state 13 to 58 h with free slots. Anything
+      // else on the thread — a worker running, work reported finished, a standing question — is not the sweep's to
+      // re-ask, and a `blocked` end is a person's to answer.
+      if (onThread.length && onThread.every(parkedWaiting)) {
+        if (!pass.wakePassed?.(thread)) { passed.push({ thread, reason: 'wakePending' }); continue }
+        if (pass.cooled?.(thread, pass.day)) { passed.push({ thread, reason: 'sweptToday' }); continue }
+        // The ticket is still open, so its worker is the one to ask: a judge accept on a thread that already has an
+        // open ticket is overruled, so the ask would spend the day and start nobody. The router calls it back on its
+        // own account, which is what a free slot buys this thread.
+        const open = onThread.find(liveTicket)
+        if (open) {
+          if (!this.tickets.recall(open.id)) { passed.push({ thread, reason: 'parkedRefused' }); continue }
+          pass.spend?.(thread, pass.day)
+          return { reasked: thread, ticketId: open.id, parked: true, passed }
+        }
+        // Ended with that last word: the thread is unowned work again, and the judge decides what it deserves.
+        parked = true
+      } else if (onThread.some(ticket => liveTicket(ticket))) { passed.push({ thread, reason: 'liveTicket' }); continue }
+      else if (onThread.length) { passed.push({ thread, reason: 'ticketEnded' }); continue }
       if (pass.cooled?.(thread, pass.day)) { passed.push({ thread, reason: 'sweptToday' }); continue }
       const trigger: Trigger = {
         // One per issue per day, and stable across a replay of the same pass: the engine dedups ids forever.
@@ -163,7 +192,7 @@ export class Intake extends EnginePart {
       this.receive(trigger)
       pass.spend?.(thread, pass.day)
       this.emit('trigger.swept', { triggerId: trigger.id, threadKey: thread, passed })
-      return { swept: thread, passed }
+      return { swept: thread, ...(parked ? { parked: true } : {}), passed }
     }
     return { skipped: 'no-eligible-issue', passed }
   }

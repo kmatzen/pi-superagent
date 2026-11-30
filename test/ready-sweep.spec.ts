@@ -71,7 +71,24 @@ function harness(options: { policy?: Partial<Policy>, slots?: number, listen?: (
     if (assignment) engine.assignmentStarted(ticketId, assignment.id)
     return engine.report(ticketId, { state: 'ready', summary: 'the keys are rotated' })
   }
-  return { engine, repo, requests, launches, sweep, decide, settle, ask, openTicket, finish, tickets: () => repo.tickets.list() }
+  /**
+   * A worker's `waiting` end: it reported what it waits for and the router freed its worker, which is the panel's
+   * `waitsFor: a trigger` and the state 19 threads sat in for days (agent-inbox#1127).
+   */
+  const park = (ticketId: string, state: 'waiting' | 'blocked' = 'waiting', question?: string) => {
+    const assignment = repo.tickets.get(ticketId)!.assignments.at(-1)!
+    engine.assignmentStarted(ticketId, assignment.id)
+    engine.report(ticketId, { state, summary: 'the run is going', ...(question ? { question } : {}) })
+    engine.release(ticketId, assignment.id)
+    return repo.tickets.get(ticketId)!
+  }
+  /** The ticket's own pull request merges, which ends the ticket on the worker's last word. */
+  const merge = (ticketId: string) => {
+    engine.bindThread(ticketId, { source: 'github', id: 'o/r#1' }, true)
+    engine.threadClosed({ source: 'github', id: 'o/r#1' }, 'merged', at(50))
+    return repo.tickets.get(ticketId)!
+  }
+  return { engine, repo, requests, launches, sweep, decide, settle, ask, openTicket, finish, park, merge, tickets: () => repo.tickets.list() }
 }
 
 describe('the ready sweep asks about the oldest ready issue, and only it', () => {
@@ -241,5 +258,94 @@ describe('the sweep never takes capacity the router does not have', () => {
     expect(h.sweep([], { spend: t => spent.push(t) })).toEqual({ skipped: 'no-eligible-issue', passed: [] })
     h.sweep([issue('9', 1, { waitingOnHuman: true })], { spend: t => spent.push(t) })
     expect(spent).toEqual([])
+  })
+})
+
+// agent-inbox#1127: a worker that ends `waiting` leaves its ticket parked with nothing running on it. The lane used
+// to walk past every such thread — "a thread with a ticket on it is not idle work" — and measured 2026-11-30, 19 of
+// them sat 13 to 58 hours with free slots. Past the wake the park is idle work again, and the pass treats it so.
+describe('a thread parked waiting is idle work once its wake has passed', () => {
+  it('calls the parked worker back when a slot is free, and asks the judge nothing', () => {
+    const h = harness()
+    const ticket = h.openTicket('9')
+    h.park(ticket.id)
+    const out = h.sweep([issue('9', 40)], { cursor: at(50), wakePassed: () => true })
+    expect(out.reasked).toBe('github:#9')
+    expect(out.swept, 'the thread has a ticket, so its own worker is the one to ask').toBeUndefined()
+    expect(out.ticketId).toBe(ticket.id)
+    expect(h.requests, 'a judge accept on this thread would be overruled, so the ask would start nobody').toHaveLength(1)
+    expect(h.launches, 'a fresh worker goes onto the parked ticket').toHaveLength(2)
+  })
+
+  it('leaves a parked thread whose wake is still ahead of it: somebody is watching', () => {
+    const h = harness()
+    const ticket = h.openTicket('9')
+    h.park(ticket.id)
+    const out = h.sweep([issue('9', 40)], { cursor: at(50), wakePassed: () => false })
+    expect(out.reasked).toBeUndefined()
+    expect(out.passed).toEqual([{ thread: 'github:#9', reason: 'wakePending' }])
+    expect(h.launches).toHaveLength(1)
+  })
+
+  it('re-asks nobody when every slot is busy', () => {
+    const h = harness({ slots: 0 })
+    const ticket = h.openTicket('9')
+    h.park(ticket.id)
+    expect(h.sweep([issue('9', 40)], { cursor: at(50), wakePassed: () => true }).skipped).toBe('no-slots')
+    expect(h.launches).toHaveLength(1)
+  })
+
+  it('skips a thread whose last end is blocked, and one that asks a person a question', () => {
+    for (const [how, question] of [['blocked', undefined], ['asking', 'Is a flat curve good enough?']] as const) {
+      const h = harness()
+      const ticket = h.openTicket('9')
+      h.park(ticket.id, 'blocked', question)
+      const out = h.sweep([issue('9', 40)], { cursor: at(50), wakePassed: () => true })
+      expect(out.reasked, how).toBeUndefined()
+      expect(out.passed, `${how}: that waits for the person, not for a slot`).toEqual([{ thread: 'github:#9', reason: 'liveTicket' }])
+      expect(h.launches, how).toHaveLength(1)
+    }
+  })
+
+  it('asks the judge about a thread whose ticket ended on its pull requests with its last word `waiting`', () => {
+    const h = harness()
+    const ticket = h.openTicket('9')
+    h.park(ticket.id)
+    h.merge(ticket.id)
+    const out = h.sweep([issue('9', 40)], { cursor: at(55), wakePassed: () => true })
+    expect(out.swept).toBe('github:#9')
+    expect(out.parked, 'the log and the panel get to say what kind of ask this was').toBe(true)
+    expect(h.requests).toHaveLength(2)
+    expect(h.requests[1]!.triggers[0]!.human, 'the router asks on its own account, never as a person').toBe(false)
+  })
+
+  it('re-asks one thread per pass, oldest first, and spends one day per thread', () => {
+    const days = new Map<string, string>()
+    const cooled = (t: string, day: string) => days.get(t) === day
+    const spend = (t: string, day: string) => void days.set(t, day)
+    const h = harness()
+    const older = h.openTicket('9'); h.park(older.id)
+    h.openTicket('12')
+    const newer = h.tickets().find(t => t.channels[0]?.thread === '#12')!; h.park(newer.id)
+    const board = [issue('12', 30), issue('9', 20)]
+    const over = { cursor: at(40), cooled, spend, wakePassed: () => true }
+    expect(h.sweep(board, over).reasked, 'the oldest park goes first, and one is all a pass does').toBe('github:#9')
+    expect(h.sweep(board, over)).toMatchObject({ reasked: 'github:#12', passed: [{ thread: 'github:#9', reason: 'liveTicket' }] })
+    expect(h.sweep(board, over).reasked, 'the day is spent on both, so a park that parks again is not re-asked today').toBeUndefined()
+    expect(h.sweep(board, { ...over, day: '2026-11-25' }).reasked, 'the re-ask put a worker on each, so they are work in progress now').toBeUndefined()
+    expect(h.launches, 'one fresh worker per re-ask, so a park cannot loop').toHaveLength(4)
+  })
+
+  it('spends its day on a park that parks again, and re-asks it the next day', () => {
+    const days = new Map<string, string>()
+    const over = { cursor: at(50), cooled: (t: string, day: string) => days.get(t) === day,
+      spend: (t: string, day: string) => void days.set(t, day), wakePassed: () => true }
+    const h = harness()
+    const ticket = h.openTicket('9'); h.park(ticket.id)
+    expect(h.sweep([issue('9', 40)], over).reasked).toBe('github:#9')
+    // The woken worker's run is still going, so it ends `waiting` again: the lane asks once a day, not once a tick.
+    h.park(ticket.id)
+    expect(h.sweep([issue('9', 40)], over).passed).toEqual([{ thread: 'github:#9', reason: 'sweptToday' }])
+    expect(h.sweep([issue('9', 40)], { ...over, day: '2026-11-25' }).reasked).toBe('github:#9')
   })
 })

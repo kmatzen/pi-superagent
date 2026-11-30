@@ -270,6 +270,13 @@ export class Engine {
   wake(ticketId: string): void {
     this.repo.atomic(() => { this.tickets.wake(ticketId) })
   }
+  /**
+   * The router's wake-up timer came due (Tickets.recall): start a fresh worker on an open ticket whose worker parked
+   * waiting, without a person's message. @returns whether one started.
+   */
+  recallTicket(ticketId: string): boolean {
+    return this.repo.atomic(() => this.tickets.recall(ticketId))
+  }
 
   assignmentInterrupted(ticketId: string, assignmentId: string): void {
     this.repo.atomic(() => { this.assignments.interrupted(ticketId, assignmentId) })

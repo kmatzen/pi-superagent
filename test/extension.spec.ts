@@ -12,7 +12,7 @@ import type { ChecksState, PullApi, PullState } from '../src/pi/pulls.ts'
 import { unreadablePullError } from '../src/pi/gh-api.ts'
 import { paneKeysScrubbed, scrubPaneEnv } from './setup.ts'
 
-import { PRIORITY_REGRANT_CAP, REGRANT_CAP, regrantable, regrantPlan, standingAskEntitled, sweepReasonCounts } from '../src/pi/extension.ts'
+import { PRIORITY_REGRANT_CAP, REGRANT_CAP, WAKE_DEFAULT_HOURS, regrantable, regrantPlan, standingAskEntitled, sweepReasonCounts, wakeAtOf } from '../src/pi/extension.ts'
 
 const dirs: string[] = []
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'pi-ext-')); dirs.push(d); return d }
@@ -1277,6 +1277,8 @@ describe('startup and recovery', () => {
       .toBe('/s/github-token')
     expect(configFrom({ PI_SUPERAGENT_ROLE: 'router', PI_SUPERAGENT_STATE: '/s', PI_SUPERAGENT_ALLOWED: ' alice, team-* ,' })?.allowed)
       .toEqual(new Set(['alice', 'team-*']))
+    // The hours on a `waiting` end that named no appointment are the operator's to set (#1127).
+    expect(configFrom({ PI_SUPERAGENT_ROLE: 'router', PI_SUPERAGENT_STATE: '/s', PI_SUPERAGENT_WAKE_DEFAULT_HOURS: '2' })?.wakeDefaultHours).toBe(2)
   })
 
   it('refuses a number the operator mistyped rather than running with a broken clock', () => {
@@ -1286,6 +1288,7 @@ describe('startup and recovery', () => {
     expect(() => configFrom({ ...base, PI_SUPERAGENT_MAX_WORKERS: 'four' })).toThrow(/PI_SUPERAGENT_MAX_WORKERS/)
     expect(() => configFrom({ ...base, PI_SUPERAGENT_PANEL_PORT: '0' })).toThrow(/PI_SUPERAGENT_PANEL_PORT/)
     expect(() => configFrom({ ...base, PI_SUPERAGENT_MAX_WORKERS: '-2' })).toThrow(/positive number/)
+    expect(() => configFrom({ ...base, PI_SUPERAGENT_WAKE_DEFAULT_HOURS: 'six' })).toThrow(/PI_SUPERAGENT_WAKE_DEFAULT_HOURS/)
     expect(configFrom({ ...base, PI_SUPERAGENT_MAX_WORKERS: '  ' }), 'an empty value is the operator unsetting it')
       .not.toHaveProperty('maxConcurrent')
     expect(configFrom({ ...base, PI_SUPERAGENT_TICK_MS: '90000', PI_SUPERAGENT_PANEL_PORT: '8799', PI_SUPERAGENT_MAX_WORKERS: '6' }))
@@ -3075,6 +3078,31 @@ describe('the ready sweep: a free slot asks about a quiet issue', () => {
     expect(f.running.load().swept).toBe(1)
   })
 
+  // (`liveTicket` 40, `ticketEnded` 3) readable only by replaying a copy of the state DB (agent-inbox#1084).
+  // agent-inbox#1127 added the third answer: a thread whose worker parked `waiting` with nobody watching it is idle
+  // work, and the pass re-asks it. Measured 2026-11-30: 19 of them, 13 to 58 h each, 3 of 8 slots running.
+  it('re-asks a thread whose worker parked waiting, starts a fresh worker on it, and stops counting it unanswered', async () => {
+    let now = Date.parse('2026-11-05T12:00:00Z')
+    const f = fixture(true, undefined, undefined, undefined, { clock: () => now, issues: [idle(21, 300)] })
+    const log = () => readFileSync(join(f.dir, 'engine.log'), 'utf8')
+    const stores = new SqliteRepositories(`${f.dir}/tickets.db`)
+    f.addComment('21', 'octocat', 'Rotate the staging keys.')
+    await f.running.tick(); await settle(); f.decide('accept'); await f.running.tick()
+    expect(f.workers).toHaveLength(1)
+    expect(f.running.load().unanswered).toBe(0)
+    // The worker's end with no wake of its own on it: the state the lane used to walk past.
+    const parked = stores.tickets.list().find(t => t.channels[0]?.thread === '#21')!
+    f.running.engine.report(parked.id, { state: 'waiting', summary: 'The run finishes near 01:00.' })
+    f.running.engine.release(parked.id, parked.assignments.at(-1)!.id)
+    expect(f.running.load().unanswered, 'a parked worker is nobody on the work').toBe(1)
+    await f.running.tick(); await settle()
+    expect(log(), 'the pass names the thread, the ticket, and the lane').toMatch(/sweep\.reasked thread=github:#21 day=\S+ passed=\d+ ticket=\S+ parked=true/)
+    expect(log(), 'the judge is asked nothing: its accept would be overruled over an open ticket').not.toMatch(/sweep\.emitted thread=github:#21/)
+    await f.running.tick(); await settle()
+    expect(f.workers, 'a fresh worker goes back onto the parked work').toHaveLength(2)
+    expect(f.running.load().unanswered, 'and the board stops counting the ask unanswered').toBe(0)
+  })
+
   it('leaves an issue the board parked under waiting-on-human, and the priority label wins the slot', async () => {
     let now = Date.parse('2026-11-05T12:00:00Z')
     const f = fixture(true, undefined, undefined, undefined,
@@ -3086,7 +3114,6 @@ describe('the ready sweep: a free slot asks about a quiet issue', () => {
   })
 
   // Measured on the box 2026-11-28: zero `sweep.emitted` lines with 43 open asks and 3 free slots, and the reasons
-  // (`liveTicket` 40, `ticketEnded` 3) readable only by replaying a copy of the state DB (agent-inbox#1084).
   it('says in the engine log why a pass started nobody, with the reason counts', async () => {
     let now = Date.parse('2026-11-05T12:00:00Z')
     const f = fixture(true, undefined, undefined, undefined,
@@ -3276,5 +3303,29 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/judge\.stall_reported issue=7/)
     for (let i = 0; i < 5; i++) { await f.running.tick(); await settle() }
     expect(f.feed.posts.filter(p => p.issue === 7), 'the repeat is a log line, not a second comment').toHaveLength(1)
+  })
+})
+
+// agent-inbox#1127: a worker that ends `waiting` says what it is waiting for. The rule that nobody had to name a
+// wake-up for that end is how 19 threads sat unread for 13 to 58 hours with the fleet half idle, each one a park
+// with no appointment — "the comparison run finishes near 01:00 tonight", and nothing came at 01:00.
+describe('the default wake on a `waiting` end (agent-inbox#1127)', () => {
+  const AT = '2026-11-30T09:00:00.000Z'
+  const AFTER = 6 * 3_600_000
+
+  it('keeps the wake its worker named, at the hour the operator set', () => {
+    const named = new Date(Date.parse(AT) + 45 * 60_000).toISOString()
+    expect(wakeAtOf('waiting', named, AT), 'a worker that set an appointment keeps it').toBe(named)
+    expect(wakeAtOf('waiting', undefined, AT), 'and one that set none gets the default').toBe(new Date(Date.parse(AT) + AFTER).toISOString())
+    expect(wakeAtOf('waiting', undefined, AT, 2), 'the knob moves it').toBe(new Date(Date.parse(AT) + 2 * 3_600_000).toISOString())
+    expect(WAKE_DEFAULT_HOURS, 'the default is the six hours the ticket asks for').toBe(6)
+  })
+
+  it('ends the watch on every other report, which is the rule the operator set on 2026-11-12', () => {
+    // A report with no wake-up is the worker saying "nothing more runs": `ready`, `blocked` with its question, and
+    // `failed` all hand the ticket to a person, and a timer that woke them would re-run shipped work.
+    for (const state of ['ready', 'blocked', 'failed', 'progress', 'dropped']) {
+      expect(wakeAtOf(state, undefined, AT), state).toBeUndefined()
+    }
   })
 })

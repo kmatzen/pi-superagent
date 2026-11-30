@@ -48,6 +48,11 @@ export interface RouterConfig {
    */
   workerIdleParkMinutes?: number
   /**
+   * How long from a `waiting` report that names no wake of its own until the router calls a fresh worker back.
+   * Default 6 h. (agent-inbox#1127)
+   */
+  wakeDefaultHours?: number
+  /**
    * Stop a worker after this many consecutive turns that wrote no file, ran no test, made no commit and
    * opened no pull request, quoting its last reasoning block on the ticket. Default 12. (agent-inbox#1085)
    */

@@ -304,7 +304,14 @@ withdraw the replies on a thread you want to keep parked: a parked thread with u
 input re-earns a worker up to twice a day, labelled or not.
 
 A worker that reports `waiting` names a time for the next check, and the router keeps that appointment
-(`wake.scheduled`, then `wake.fired`). When what it waits for is a pull request the router already
+(`wake.scheduled`, then `wake.fired`). A `waiting` report that names no time gets one anyway, six hours out
+(`wake.defaulted`, and `PI_SUPERAGENT_WAKE_DEFAULT_HOURS` moves it): measured 2026-11-30, 19 tickets were sitting on
+that last word 13 to 58 hours, 18 of them with no time named and none of them with an appointment, with the fleet at
+3 slots of 8 (agent-inbox#1127). A park whose appointment has passed is work again, and the ready sweep takes the
+thread back — its own worker returns to an open ticket (`sweep.reasked`), and a thread whose ticket ended on its
+merged pull request is put to the judge (`sweep.emitted … parked=true`). A `blocked` end, a `failed` end, and a
+ticket with a question standing are not: those wait for you, and nothing in this lane re-asks them. When what it
+waits for is a pull request the router already
 reads, the event fires first (`wake.event ticket=… reason=checks_failed|checks_passed`) and the
 appointment is spent. Red checks wake it at once; green with auto-merge armed wake nobody, because the
 merge ends the ticket; green with no auto-merge wakes it, since a person has to merge. The timer stays

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Engine, MemoryRepositories, UserError, followupOwners, key, runningAssignment, ticketOutcome, ticketStage,
-  waitsForPerson } from '../src/core/index.ts'
+  waitsForPerson, waitsForTrigger } from '../src/core/index.ts'
 import type { Assessor, Assignment, Candidate, EngineOptions, Executor, OutboundMessage, Outcome, Policy, Ticket, Trigger } from '../src/core/index.ts'
 
 const member = { source: 'chat', id: 'alice' }
@@ -1753,5 +1753,86 @@ describe('ignores from the card', () => {
     // Accepting an inferred candidate still takes an assessment's matched rules.
     h.engine.receive(trigger('5', { actor: guest })); h.engine.reevaluate('5'); h.pump()
     expect(() => h.engine.decide('5', { kind: 'accept', title: 'Fix', scope: 'small', reason: 'chat' })).toThrow(new UserError('notExplicit'))
+  })
+})
+describe('the router wake-up (agent-inbox#1127)', () => {
+  /** The worker's end: it said what it waits for, then the router freed its worker — the panel's `waitsFor: a trigger`. */
+  const park = (h: ReturnType<typeof harness>, ticketId: string, state: 'waiting' | 'blocked' = 'waiting', question?: string) => {
+    const assignment = h.repo.tickets.get(ticketId)!.assignments.at(-1)!
+    h.engine.assignmentStarted(ticketId, assignment.id)
+    h.engine.report(ticketId, { state, summary: 'the run is going', ...(question ? { question } : {}) })
+    h.engine.release(ticketId, assignment.id)
+  }
+
+  it('names the park: waiting with its assignment ended and no question standing', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    expect(waitsForTrigger(h.repo.tickets.get(ticketId)!), 'a worker on it is work in progress').toBe(false)
+    park(h, ticketId)
+    expect(waitsForTrigger(h.repo.tickets.get(ticketId)!)).toBe(true)
+    h.engine.recallTicket(ticketId); h.settle()
+    h.engine.report(ticketId, { state: 'progress', summary: 'back at it' })
+    expect(waitsForTrigger(h.repo.tickets.get(ticketId)!), 'a worker on it is work in progress').toBe(false)
+  })
+
+  it('recalls the parked worker on no person\'s message, and tells it why it is awake', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    park(h, ticketId)
+    expect(h.engine.recallTicket(ticketId)).toBe(true)
+    h.settle()
+    const ticket = h.repo.tickets.get(ticketId)!
+    expect(ticket.assignments, 'a fresh worker, not the freed one resumed').toHaveLength(2)
+    const note = ticket.inputs.at(-1)!
+    expect(note).toMatchObject({ kind: 'text' })
+    expect(JSON.stringify(note)).toContain('Wake-up')
+    expect(h.delivered, 'the wake note reaches the worker').toContainEqual([ticketId, note.id])
+    expect(h.engine.recallTicket(ticketId), 'a second wake on the same park starts no second worker').toBe(false)
+  })
+
+  it('never recalls a ticket a person stopped, one that asks a person, or one its worker is on', () => {
+    for (const [how, expected] of [['stopped', false], ['asking', false], ['running', false], ['parked', true]] as const) {
+      const h = harness()
+      const ticketId = accepted(h).ticketId!
+      if (how === 'parked') park(h, ticketId)
+      if (how === 'asking') park(h, ticketId, 'blocked', 'Is a flat curve good enough?')
+      if (how === 'stopped') h.engine.stopTicket(ticketId, 'the operator said stop', 'operator')
+      const recalls = h.engine.recallTicket(ticketId)
+      expect(recalls, how).toBe(expected)
+      expect(h.repo.tickets.get(ticketId)!.assignments, how).toHaveLength(expected ? 2 : 1)
+    }
+  })
+
+  it('never recalls a blocked end: the question it leaves standing is a person\'s to answer', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    park(h, ticketId, 'blocked', 'Is a flat curve past 128 steps good enough to ship?')
+    expect(h.engine.recallTicket(ticketId), 'a timer cannot answer for the person, so it starts nobody').toBe(false)
+    expect(h.repo.tickets.get(ticketId)!.assignments).toHaveLength(1)
+  })
+
+  it('refuses every recall while processing is paused, and starts on the resume', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    park(h, ticketId)
+    h.setPaused(true)
+    expect(h.engine.recallTicket(ticketId), 'the pause holds every door').toBe(false)
+    h.setPaused(false)
+    expect(h.engine.recallTicket(ticketId)).toBe(true)
+  })
+
+  it('reopens a ticket its own merge ended, because the check its worker asked for is owed to it', () => {
+    // 2026-11-13, #387: a merge ended the ticket 14 minutes before its check of a prod deploy, and the router dropped
+    // the check. The wake is the router's appointment for that ticket, so the ticket opens again for it.
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    h.engine.bindThread(ticketId, { source: 'github', id: 'o/r#1' }, true)
+    park(h, ticketId)
+    h.engine.threadClosed({ source: 'github', id: 'o/r#1' }, 'merged', new Date(Date.now() + 60_000).toISOString())
+    expect(h.repo.tickets.get(ticketId)!.ended?.outcome).toBe('merged')
+    expect(h.engine.recallTicket(ticketId)).toBe(true)
+    const ticket = h.repo.tickets.get(ticketId)!
+    expect(ticket.ended, 'the check runs on the ticket it was asked for, so the issue stays open until it reports').toBeUndefined()
+    expect(ticket.assignments).toHaveLength(2)
   })
 })
