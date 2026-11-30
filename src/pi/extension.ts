@@ -171,7 +171,7 @@ export interface RunningRouter {
   setPaused(v: boolean): void
   isPaused(): boolean
   /** Workers on a run (against the cap), parked between runs, and queued: the panel's load line. */
-  load(): { running: number; parked: number; queued: number; maxWorkers: number; starved: number; oldestStarvedH: number; unanswered: number; swept: number }
+  load(): { running: number; parked: number; queued: number; maxWorkers: number; starved: number; oldestStarvedH: number; unanswered: number; swept: number, freeGb?: number }
   /** The judge: last decision's age in seconds, its counters, and whether the watchdog calls it stalled. */
   judgeState(): Record<string, unknown>
 }
@@ -200,15 +200,17 @@ export interface TickHealth {
  *  part (exit 4, the check reports and does not restart). It prints the file's first 200 characters, so the
  *  tick block goes second, before the source block, and its `detail` field is short enough to survive the cut.
  *  A healthy tick writes `"state": "ok"`, which fails nothing. */
-function writeHealth(dir: string, source: { state: string; detail?: string } | null, tick?: TickHealth,
+export function writeHealth(dir: string, source: { state: string; detail?: string } | null, tick?: TickHealth,
                      launch?: { state: string; detail: string } | null,
-                     judge?: Record<string, unknown> | null): void {
+                     judge?: Record<string, unknown> | null,
+                     disk?: DiskHealth | null): void {
   writeFileSync(`${dir}/health.json`, JSON.stringify({
     runtime: { state: 'ready', at: new Date().toISOString() },
     ...(tick ? { tick } : {}),
     ...(source ? { source } : {}),
     ...(launch ? { launch } : {}),
     ...(judge ? { judge } : {}),
+    ...(disk ? { disk } : {}),
   }, null, 1))
 }
 
@@ -1037,6 +1039,19 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   }
 
   let diskCritical = false
+  // Trim the previous worker's scratch as this one starts: 17 GB of it, left behind, filled the box (2026-11-28).
+  const capScratchAtLaunch = async (dir: string): Promise<string> => {
+    const scratch = join(dir, WORKER_TMP)
+    const took = existsSync(scratch) ? await capScratch(scratch, scratchCapBytesOf(cfg), deps.sizeOf) : { removed: [], bytes: 0 }
+    if (took.bytes) {
+      log.line('info', 'scratch.capped', {
+        workspace: dir, freedMb: Math.round(took.bytes / 1024 ** 2), names: took.removed.slice(0, 8),
+        capGb: scratchCapBytesOf(cfg) / 1024 ** 3,
+      })
+    }
+    return workerTmp(dir)
+  }
+
   const executor = new PiExecutor(engine, {
     launch: async ({ ticket, report }) => {
       const channel = ticket.channels[0]
@@ -1064,7 +1079,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
             ...(cfg.claimsFile ? { PI_SUPERAGENT_CLAIMS_FILE: cfg.claimsFile } : {}),
             ...(limitBin ? { PATH: `${limitBin}:${process.env.PATH ?? ''}` } : {}),
             // Scratch on the big disk, swept with the ticket: /tmp here is a 512 MB tmpfs that workers filled (2026-11-18).
-            TMPDIR: workerTmp(workspace.dir),
+            TMPDIR: await capScratchAtLaunch(workspace.dir),
           },
         })
       }
@@ -1605,7 +1620,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   void recovered.then(async () => {
     const beganSweep = Date.now()
     const swept = await sweepWorktrees(cfg.worktreeRoot, () => new Set(repos.tickets.open().map(t => t.id)), cfg.keepWorktrees ?? 20,
-      (cfg.workBudgetGb ?? 200) * 1024 ** 3, deps.sizeOf, { minFreeBytes: minFreeBytes(cfg), live: liveTickets(), pushed: onGithub })
+      (cfg.workBudgetGb ?? 200) * 1024 ** 3, deps.sizeOf,
+      { minFreeBytes: minFreeBytes(cfg), live: liveTickets(), pushed: onGithub, merged: mergedDirs(), scratchCapBytes: scratchCapBytesOf(cfg) })
     if (swept.straysRemoved.length) {
       log.line('info', 'worktree.strays_pruned', {
         count: swept.straysRemoved.length, names: swept.straysRemoved.slice(0, 8),
@@ -1631,12 +1647,45 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   let sweeping = false
   let lastPressureSweep = 0
   let lastTmpSweep = 0
+  /** The disk as health.json, the panel and `superagent status` see it; null until the first reading lands. */
+  let diskState: DiskHealth | null = null
+  const DISK_LOW_KEY = 'router:disk-alert'
+  /** One board notice per day, the judge stall's rule: an issue per period is how an alarm stops being read. */
+  const reportLowDisk = (d: DiskHealth): void => {
+    const day = (deps.now ? deps.now() : new Date().toISOString()).slice(0, 10)
+    const said = repos.kv.get<{ day: string; issue?: number }>(DISK_LOW_KEY)
+    if (said?.day === day) return
+    if (!githubApi) { log.line('warn', 'disk.low_unreportable', { reason: 'no github source' }); return }
+    const body = [
+      `**${d.freeGb} GB free on the fleet box is under the ${d.floorGb} GB launch floor.**`,
+      '',
+      `- Work root: \`${cfg.worktreeRoot}\`. Launches pause at ${Math.round(d.floorGb / 2)} GB.`,
+      '- The engine swept settled checkouts, per-ticket scratch and the shared caches; `engine.log` lines',
+      '  `worktree.pressure_sweep` and `worktree.swept` say what each pass took and what it refused to take.',
+      '- `health.json` carries this as its `disk` block, and the panel shows the number beside the worker load.',
+      '- The remedy that worked last time: `superagent remedy`, then check the worktrees of ended tickets.',
+    ].join('\n')
+    const title = `fleet: disk at ${d.freeGb} GB free, under the ${d.floorGb} GB floor (${cfg.githubRepo ?? 'no repo'})`
+    const saidOn = cfg.alertIssue
+      ? githubApi.postComment(cfg.alertIssue, body).then(() => cfg.alertIssue)
+      : githubApi.createIssue?.(title, body) ?? Promise.reject(new Error('this github api cannot file an issue'))
+    void saidOn.then(issue => {
+      repos.kv.set(DISK_LOW_KEY, { day, issue })
+      log.line('info', 'disk.low_reported', { issue, day, freeGb: d.freeGb })
+    }).catch((error: unknown) => log.line('warn', 'disk.low_report_failed', { error: String(error).slice(0, 200) }))
+  }
+  const sayDiskLow = diskLowEmitter(cfg.diskLowEveryMs ?? PRESSURE_SWEEP_MS, d => {
+    log.line('warn', 'disk.low', { ...d, workRoot: cfg.worktreeRoot })
+    reportLowDisk(d)
+  })
   // One statfs per beat. Below half the floor no new worker starts: on 2026-11-18 the box reached 0 bytes with 8
   // workers running and 68 queued, and every launch is a clone plus an install. Launches resume once a sweep frees it.
   const checkDisk = async (): Promise<void> => {
     const min = minFreeBytes(cfg)
     if (min <= 0) return
     const free = await freeBytesOf(cfg.worktreeRoot)
+    diskState = diskHealth(free, min, (deps.now ? deps.now() : new Date().toISOString()))
+    if (diskState) sayDiskLow(diskState)
     const critical = free < min / 2
     if (critical !== diskCritical) {
       diskCritical = critical
@@ -1651,6 +1700,11 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       const after = await statfs(tmpdir()).catch(() => tmp)
       log.line('info', 'tmp.pressure_sweep', { ...swept, freeMb: Math.round(after.bavail * after.bsize / 1024 ** 2) })
     }
+  }
+  /** The ticket directories whose work is on GitHub by its own word: see `mergedWorktrees`. Read at each sweep. */
+  const mergedDirs = (): ((dir: string) => boolean) => {
+    const ids = mergedWorktrees(repos.tickets.list())
+    return (dir: string): boolean => ids.has(dir)
   }
   const pressureSweep = async (): Promise<void> => {
     const min = minFreeBytes(cfg)
@@ -1667,6 +1721,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       const swept = await sweepWorktrees(cfg.worktreeRoot, () => new Set(repos.tickets.open().map(t => t.id)),
         cfg.keepWorktrees ?? 20, Infinity, deps.sizeOf, {
           minFreeBytes: min, live: liveTickets(), inUse: () => ticketsInUse(cfg.worktreeRoot), pushed: onGithub,
+          merged: mergedDirs(), scratchCapBytes: scratchCapBytesOf(cfg),
           running: new Set([...executor.workers().filter(w => w.busy).map(w => w.ticketId), ...(await herdrWorkers?.workingTickets() ?? [])]),
         })
       log.line('info', 'worktree.pressure_sweep', {
@@ -1769,7 +1824,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       ? { state: 'error', detail: `${executor.pendingLaunches} launch(es) waiting with ${free} free slot(s) for ${Math.round((now - since) / 60_000)} min: no worker is starting` }
       : null
   }
-  const publishHealth = (tick?: TickHealth): void => writeHealth(cfg.dataDir, sourceHealth, tick, launchHealth, judgeHealth)
+  const publishHealth = (tick?: TickHealth): void => writeHealth(cfg.dataDir, sourceHealth, tick, launchHealth, judgeHealth, diskState)
 
   // ── The judge watchdog ────────────────────────────────────────────────────
   // Triage stopped deciding for 47 minutes on 2026-11-25 while the engine kept ticking and kept handing prompts
@@ -2004,6 +2059,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       ...starvation(),
       // Work the ready sweep asked the judge about today: the answer to "why is this running?" when nobody asked.
       swept: sweepCount(repos.kv.get<RegrantCounters>(SWEEP_KEY), (deps.now ? deps.now() : new Date().toISOString()).slice(0, 10)),
+      // The number that killed the box on 2026-11-27, beside the worker load the panel already showed.
+      ...(diskState ? { freeGb: diskState.freeGb } : {}),
     }
   }
 
@@ -2044,8 +2101,35 @@ export interface SweepReport {
   venvsDropped: number
   /** Workspaces kept because another workspace's clone borrows their git objects. */
   lent: number
+  /** Scratch bytes taken from ended tickets' `.tmp` by the per-ticket cap. The work inside a checkout is never scratch. */
+  scratchRemoved: number
+  /** Scratch bytes left alone because a worker session sits on that ticket. */
+  scratchKept: number
+  /** Settled directories removed on GitHub's word that its pull request merged, which the git tests called unsaved. */
+  mergedRemoved: number
   /** Free GB on the work root's filesystem at the end of a pressure pass; absent when that pass never ran. */
   freeGb?: number
+}
+
+/** The disk as `superagent status`, the panel and the board see it: one number, its floor, the state word. */
+export interface DiskHealth {
+  /** `error` is where launches pause (half the floor): a part in error fails `superagent status` without restarting the router. */
+  state: 'ok' | 'warn' | 'error'
+  detail: string
+  at: string
+  freeGb: number
+  floorGb: number
+}
+
+/** One reading of the work root's filesystem, in the shape every surface reads it. Null when there is no floor
+ *  to read against, or no filesystem to read: a number invented from a failed `statfs` would alarm on nothing. */
+export function diskHealth(free: number, floorBytes: number, at = new Date().toISOString()): DiskHealth | null {
+  if (!(floorBytes > 0) || !Number.isFinite(free)) return null
+  const [freeGb, floorGb] = [Math.round(free / 1024 ** 3), Math.round(floorBytes / 1024 ** 3)]
+  const state = free < floorBytes / 2 ? 'error' : free < floorBytes ? 'warn' : 'ok'
+  const detail = state === 'ok' ? `${freeGb} GB free, floor ${floorGb} GB`
+    : `${freeGb} GB free is under the ${floorGb} GB floor; launches pause at ${Math.round(floorBytes / 2 / 1024 ** 3)} GB`
+  return { state, detail, at, freeGb, floorGb }
 }
 
 /** The floor a box dies at, not a tuning knob: at 377 MB free (lookbook 2026-11-17) `git clone` fails mid-launch
@@ -2062,6 +2146,18 @@ export const freeBytesOf = async (path: string): Promise<number> => {
 }
 
 export const minFreeBytes = (cfg: { minFreeGb?: number }): number => (cfg.minFreeGb ?? MIN_FREE_DEFAULT_GB) * 1024 ** 3
+
+/** One `disk.low` per period while the floor stays breached; recovery resets it, so the next breach speaks at once. */
+export function diskLowEmitter(everyMs: number, emit: (d: DiskHealth) => void, now: () => number = Date.now): (d: DiskHealth) => boolean {
+  let last = 0
+  return (d: DiskHealth): boolean => {
+    if (d.state === 'ok') { last = 0; return false }
+    if (now() - last < everyMs) return false
+    last = now()
+    emit(d)
+    return true
+  }
+}
 
 /** A worker's TMPDIR, inside its workspace; the `*` ignore keeps it out of `git status` in a checkout. */
 export const WORKER_TMP = '.tmp'
@@ -2125,6 +2221,44 @@ export interface SweepPressure {
   running?: ReadonlySet<string>
   /** Whether GitHub has a checkout's HEAD on its branch (`pushedTo`); unset, only remote-tracking refs count. */
   pushed?: (checkout: string) => Promise<boolean>
+  /**
+   * Whether the ticket that owns this directory ended with its pull request merged. A squash-merge rewrites the
+   * branch into a SHA no local branch carries and GitHub deletes the branch, so the git tests below call that
+   * work unsaved: 24 settled directories, 4 GB, kept forever that way (2026-11-28). Merged says the commits are
+   * on the remote; uncommitted edits, a stash and a worktree outside the workspace are not covered and still keep it.
+   */
+  merged?: (ticketId: string) => boolean
+  /** Per-ticket scratch (`<ticket>/.tmp`) cap in bytes; 0 switches the cap pass off. */
+  scratchCapBytes?: number
+}
+
+/** Per-ticket scratch cap. One live ticket's `.tmp` held 17 GB, three quarters of the box's floor (2026-11-28). */
+export const SCRATCH_CAP_DEFAULT_GB = 4
+
+export const scratchCapBytesOf = (cfg: { scratchCapGb?: number }): number =>
+  (cfg.scratchCapGb ?? SCRATCH_CAP_DEFAULT_GB) * 1024 ** 3
+
+/**
+ * Delete the oldest entries of a ticket's scratch directory until it fits `capBytes`; oldest first, because a
+ * worker reads what it wrote last. The `.gitignore` guard stays, and an entry that refuses to go is kept.
+ */
+export async function capScratch(dir: string, capBytes: number,
+                                 sizeOf: (dir: string) => Promise<number> = dirBytes): Promise<{ removed: string[], bytes: number }> {
+  const removed: string[] = []
+  let bytes = await sizeOf(dir).catch(() => 0)
+  if (!(capBytes > 0) || bytes <= capBytes) return { removed, bytes: 0 }
+  let entries: { name: string; at: number }[]
+  try { entries = readdirSync(dir).filter(n => n !== '.gitignore').map(n => {
+    try { return { name: n, at: lstatSync(join(dir, n)).mtimeMs } } catch { return { name: n, at: Number.POSITIVE_INFINITY } }
+  }) } catch { return { removed, bytes: 0 } }
+  let freed = 0
+  for (const e of entries.sort((a, b) => a.at - b.at)) {
+    if (bytes <= capBytes) break
+    const size = await sizeOf(join(dir, e.name)).catch(() => 0)
+    try { await rm(join(dir, e.name), { recursive: true, force: true }) } catch { continue }
+    removed.push(e.name); bytes -= size; freed += size
+  }
+  return { removed, bytes: freed }
 }
 
 /** A worker pushes to a token URL, which moves no remote-tracking ref, so `--not --remotes` calls its pushed branch
@@ -2140,6 +2274,10 @@ export const pushedTo = (gh: (args: string[]) => Promise<string>) => async (dir:
     return status === 'identical' || status === 'ahead'
   } catch { return false }
 }
+
+/** The tickets whose work is on GitHub by GitHub's own word: the ticket ended with its pull request merged. */
+export const mergedWorktrees = (tickets: readonly Ticket[]): Set<string> =>
+  new Set(tickets.filter(t => t.ended?.outcome === 'merged').map(t => t.id))
 
 const SHELLS = new Set(['bash', 'sh', 'dash', 'zsh', 'fish'])
 /** A shell or the agent itself sits in its workspace while it waits; only what they started is using it. */
@@ -2202,8 +2340,9 @@ function checkoutsIn(dir: string, depth = 3): string[] {
 const realDirectory = (path: string): boolean => { try { return lstatSync(path).isDirectory() } catch { return false } }
 
 /** One checkout that holds work keeps the whole workspace: its clones may be each other's worktrees. */
-async function holdsWork(checkouts: readonly string[], pushed?: (checkout: string) => Promise<boolean>, home?: string): Promise<boolean> {
-  for (const c of checkouts) if (await unsafeCheckout(c, pushed, home)) return true
+async function holdsWork(checkouts: readonly string[], pushed?: (checkout: string) => Promise<boolean>, home?: string,
+                         mergedPull = false): Promise<boolean> {
+  for (const c of checkouts) if (await unsafeCheckout(c, pushed, home, mergedPull)) return true
   return false
 }
 
@@ -2232,8 +2371,9 @@ export function lenders(root: string, names: readonly string[]): Set<string> {
  *  does not ignore (an agent's uncommitted script or note, and the agent may come back for it). Ignored files — the
  *  .venv, build output, downloaded models — do not count: they are rebuilt. A git that cannot answer is unsafe, and
  *  so is a repository with a second worktree: deleting either side breaks the other. */
-async function unsafeCheckout(dir: string, pushed?: (checkout: string) => Promise<boolean>, home?: string): Promise<boolean> {
-  if (await unpushedCommits(dir) > 0 && !(await pushed?.(dir))) return true
+async function unsafeCheckout(dir: string, pushed?: (checkout: string) => Promise<boolean>, home?: string,
+                              mergedPull = false): Promise<boolean> {
+  if (!mergedPull && await unpushedCommits(dir) > 0 && !(await pushed?.(dir))) return true
   for (const args of [['status', '--porcelain'], ['stash', 'list']]) {
     try {
       if ((await runGit('git', ['-C', dir, ...args], { timeout: 20_000 })).stdout.trim().length > 0) return true
@@ -2309,7 +2449,7 @@ export async function sweepWorktrees(root: string, open: ReadonlySet<string> | (
   const isOpen = (name: string): boolean => (typeof open === 'function' ? open() : open).has(name)
   const report: SweepReport = {
     removed: 0, keptWork: 0, checkouts: 0, bare: 0, empty: 0, strays: 0, straysRemoved: [], keptWorkIds: [],
-    clonesDropped: 0, venvsDropped: 0, lent: 0,
+    clonesDropped: 0, venvsDropped: 0, lent: 0, scratchRemoved: 0, scratchKept: 0, mergedRemoved: 0,
   }
   let names: string[]
   try { names = readdirSync(root) } catch { return report }
@@ -2332,9 +2472,24 @@ export async function sweepWorktrees(root: string, open: ReadonlySet<string> | (
     if (!checkouts.length) {
       if (readdirSync(dir).length === 0) report.empty++; else report.bare++
     }
-    if (await holdsWork(checkouts, pressure.pushed, dir)) { report.keptWork++; report.keptWorkIds.push(entry.name); continue }
+    const mergedPull = pressure.merged?.(entry.name) === true
+    if (await holdsWork(checkouts, pressure.pushed, dir, mergedPull)) { report.keptWork++; report.keptWorkIds.push(entry.name); continue }
     if (isOpen(entry.name) || borrowedFrom(entry.name)) continue
-    try { await rm(dir, { recursive: true, force: true }); report.removed++ } catch { /* a busy checkout lives to the next start */ }
+    try { await rm(dir, { recursive: true, force: true }); report.removed++; if (mergedPull) report.mergedRemoved++ } catch { /* a busy checkout lives to the next start */ }
+  }
+  // Scratch lives beside the checkout, inside the ticket directory, so the passes above never touch it. The cap
+  // runs on every sweep and not only under the floor: a box at 25 GB free must not wait for the floor to say so,
+  // while a ticket with a worker on it keeps every byte, because its agent is writing there now.
+  const cap = pressure.scratchCapBytes ?? 0
+  if (cap > 0) {
+    const live = pressure.live ?? new Set<string>()
+    const running = pressure.running ?? live
+    for (const name of dirs) {
+      const scratch = join(root, name, WORKER_TMP)
+      if (!existsSync(scratch)) continue
+      if (live.has(name) || running.has(name)) { report.scratchKept += await sizeOf(scratch).catch(() => 0); continue }
+      report.scratchRemoved += (await capScratch(scratch, cap, sizeOf)).bytes
+    }
   }
   // The count is not the cost: measured 2026-11-11, the kept set was 58 GB because one build tree is 15 GB.
   // Settled checkouts, oldest first, go over the count as well until the root fits the budget.
@@ -2345,10 +2500,11 @@ export async function sweepWorktrees(root: string, open: ReadonlySet<string> | (
   for (const e of kept.filter(e => !isOpen(e.name)).sort((a, b) => a.at - b.at)) {
     if (bytes <= maxBytes) break
     const dir = join(root, e.name)
-    if (await holdsWork(checkoutsIn(dir), pressure.pushed, dir)) { report.keptWork++; report.keptWorkIds.push(e.name); continue }
+    const mergedPull = pressure.merged?.(e.name) === true
+    if (await holdsWork(checkoutsIn(dir), pressure.pushed, dir, mergedPull)) { report.keptWork++; report.keptWorkIds.push(e.name); continue }
     const size = await sizeOf(dir)
     if (isOpen(e.name) || borrowedFrom(e.name)) continue
-    try { await rm(dir, { recursive: true, force: true }); report.removed++; bytes -= size } catch { /* next sweep's problem */ }
+    try { await rm(dir, { recursive: true, force: true }); report.removed++; if (mergedPull) report.mergedRemoved++; bytes -= size } catch { /* next sweep's problem */ }
   }
   // Free space, not the count, is what kills a box. The two passes above touch settled tickets only, and 42 of
   // the 49 workspaces that filled lookbook sat on OPEN tickets, so under a floor the CHECKOUT of a live ticket
@@ -2367,7 +2523,8 @@ export async function sweepWorktrees(root: string, open: ReadonlySet<string> | (
       await rm(join(root, e.name, WORKER_TMP), { recursive: true, force: true }).catch(() => {})
       const checkouts = checkoutsIn(join(root, e.name))
       if (!checkouts.length) continue
-      if (await holdsWork(checkouts, pressure.pushed, join(root, e.name))) {
+      const mergedPull = pressure.merged?.(e.name) === true
+      if (await holdsWork(checkouts, pressure.pushed, join(root, e.name), mergedPull)) {
         // The work stays; its environments do not: a .venv is rebuilt from the lock file, and one was 7.6 GB.
         for (const c of checkouts) {
           if (!existsSync(join(c, '.venv'))) continue
@@ -2541,6 +2698,8 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const panelTokenAll = env.PI_SUPERAGENT_PANEL_TOKEN_ALL === '1'
   const keepWorktrees = positiveNumber('PI_SUPERAGENT_KEEP_WORKTREES', env.PI_SUPERAGENT_KEEP_WORKTREES)
   const minFreeGb = positiveNumber('PI_SUPERAGENT_MIN_FREE_GB', env.PI_SUPERAGENT_MIN_FREE_GB)
+  const scratchCapGb = positiveNumber('PI_SUPERAGENT_SCRATCH_CAP_GB', env.PI_SUPERAGENT_SCRATCH_CAP_GB)
+  const diskLowEveryMs = positiveNumber('PI_SUPERAGENT_DISK_LOW_EVERY_MS', env.PI_SUPERAGENT_DISK_LOW_EVERY_MS)
   const workerTokenFile = env.PI_SUPERAGENT_WORKER_TOKEN_FILE?.trim()
   const claimsFile = env.PI_SUPERAGENT_CLAIMS_FILE?.trim()
   const workerStartMs = positiveNumber('PI_SUPERAGENT_WORKER_START_MS', env.PI_SUPERAGENT_WORKER_START_MS)
@@ -2575,6 +2734,8 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(keepWorktrees === undefined ? {} : { keepWorktrees: Math.floor(keepWorktrees) }),
     ...(positiveNumber('PI_SUPERAGENT_WORK_BUDGET_GB', env.PI_SUPERAGENT_WORK_BUDGET_GB) === undefined ? {} : { workBudgetGb: Math.floor(positiveNumber('PI_SUPERAGENT_WORK_BUDGET_GB', env.PI_SUPERAGENT_WORK_BUDGET_GB)!) }),
     ...(minFreeGb === undefined ? {} : { minFreeGb: Math.floor(minFreeGb) }),
+    ...(scratchCapGb === undefined ? {} : { scratchCapGb }),
+    ...(diskLowEveryMs === undefined ? {} : { diskLowEveryMs }),
     ...(workerTokenFile ? { workerTokenFile } : {}),
     ...(claimsFile ? { claimsFile } : {}),
     ...(workerStartMs ? { workerStartMs } : {}),

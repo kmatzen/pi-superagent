@@ -326,6 +326,34 @@ that hard-code /tmp, a nearly full /tmp (under 10% free) loses this user's entri
 every 15 minutes (`tmp.pressure_sweep`). "Live" for every disk pass now also means any worker record that has not
 ended, tracked by this router or not, so a tab the router lost is never swept out from under its agent.
 
+**A merged pull request is the authority on where the work is (2026-11-28).** The sweeps above kept 69 of 87 ticket
+directories and removed 0, on a box at 18 GB free against a 22 GB floor. 24 of the kept directories, 4 GB, belonged to
+tickets that had **ended with their pull request merged**: a squash-merge rewrites the branch's commits into a SHA no
+local branch carries and GitHub deletes the branch on merge, so `rev-list HEAD --not --remotes` counts that work as
+unsaved and the compare call above answers 404 for a branch GitHub no longer has. Both are correct about the branch
+and wrong about the work. The sweep is now told, per ticket, that its pull request merged (`worktree.merged` in the
+log line names what went on that word), and that releases the unpushed-commits veto only: uncommitted edits, a stash
+and a worktree whose other half lives outside the workspace are facts GitHub's merge says nothing about, and they
+still keep the directory. A closed unmerged pull request gets no such credit — its commits are on no remote, and the
+guard keeps them, which is the rule the ticket asked for read literally.
+
+**Cap one ticket's scratch, and take it before the floor (2026-11-28).** Scratch moved into the workspace and became
+uncapped: one live ticket's `.tmp` held 17 GB, three quarters of the box's whole free-space floor, in model output
+its agent wrote to `$TMPDIR`. The pressure pass took a `.tmp` only under the floor, so 17 GB of dead bytes sat there
+while the box had 25 GB free and no reason to panic. `PI_SUPERAGENT_SCRATCH_CAP_GB` (default 4) caps each ticket's
+`.tmp`: it is trimmed at the next worker's launch, and every sweep caps it for every ticket with no worker on it.
+A ticket with a worker session on it keeps every byte — its agent is writing there now — and is reported as
+`scratchKept` so the number is never a silent omission. Oldest entries go first; the directory's `*` .gitignore stays.
+
+**Publish free space, and say `disk.low` before the router dies (2026-11-28).** The box hit 0 bytes on 2026-11-27
+and stayed down five hours. Everything the engine swept was visible in `engine.log`; the one number that predicted
+it — bytes free — was in no file a person or a monitoring job reads, and the panel showed eight workers and no disk.
+Free space is now `freeGb` in `health.json` (a `disk` block, so `superagent status` fails on it as a part), it is on
+the panel beside the worker load, and the router emits `disk.low` at most once per `PI_SUPERAGENT_DISK_LOW_EVERY_MS`
+(15 min) while the floor stays breached, with one board notice per day, deduplicated the way the judge stall is.
+Under half the floor — the point where launches pause — the block reads `error`, which is the level a health check
+reports without restarting a router that is beating fine.
+
 **Skip, never sweep, a non-directory in the work root (2026-11-11).** A stray log file there made the sweep
 `readdirSync` a file; the sweep runs after every intake, its rejection was unhandled, and every tick died for
 25 minutes. Files in the root are counted as strays, logged once, and left alone.
