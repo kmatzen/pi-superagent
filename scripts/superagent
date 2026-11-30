@@ -175,16 +175,29 @@ pid_live() {
 # The pids running the router loop for this state directory. Two sources, split by what the box can say:
 #   * Linux: the process table, and only it. A pid the panel recorded is not proof of an engine here -- pids
 #     are recycled, and `stop` kills what this list names, so an unproven pid on it is a stranger's process.
-#     The two tests in the scan are load-bearing together: pi rewrites its own argv -- the live router's
-#     /proc/<pid>/cmdline is a padded "pi", with no session id in it -- so the name is the only identity test
-#     available, and the environment alone over-matches, because the router's tab shell (comm=sh) and the MCP
-#     servers pi spawns (comm=node, comm=scout) inherit PI_SUPERAGENT_ROLE=router and PI_SUPERAGENT_STATE.
-#     Measured on the live router, 2026-11-23.
+#     An engine is a process that (a) IS pi and (b) serves THIS state directory, and each half is taken from
+#     every place the kernel records it, because no single field is always there:
+#       - name: the process title (/proc/<pid>/comm) -- pi sets "pi", and a launcher the kernel exec'd by
+#         path gets that path's basename, which is how the suites' engine, a copy of /bin/sleep at
+#         state/bin/pi, answers. A launcher that set its own title, or one reached through a wrapper that
+#         rewrote it, answers with something else, so argv[0]'s basename is the second name proof, and a
+#         copied launcher keeps the copy's name there. Measured on this box, 2026-11-30: a copy of
+#         /bin/sleep at <state>/bin/pi answers comm "pi"; the same /bin/sleep launched with a rewritten
+#         argv[0] (`bash -c 'exec -a pi /bin/sleep'`) answers comm "sleep", argv[0] "pi" -- so the name test
+#         has to read both fields, or a relabelled launcher running this very loop reads as engine: down.
+#       - state directory: PI_SUPERAGENT_STATE in the process's own environment, because the live router's
+#         argv is a padded "pi" with no path in it (measured on the live router, 2026-11-23), and role
+#     PI_SUPERAGENT_ROLE=router beside it. Both are load-bearing together: the router's tab shell (comm=sh)
+#     and the MCP servers pi spawns (comm=node, comm=scout) inherit ROLE and STATE, so the environment alone
+#     over-matches, and a name alone matches every pi on the box, the workers included.
+#     When the environment cannot be read -- /proc/<pid>/environ is 0 bytes for a process this one may not
+#     ptrace (kernel.yama.ptrace_scope, a container without SYS_PTRACE) -- the narrowest proof left is that
+#     argv[0] IS a launcher inside this state directory, and that is what the scan falls back to.
 #   * macOS: no /proc, and a router rewrites its process title, so `ps` shows no environment. The pid the
 #     extension wrote when its panel bound (panel.pid) is all the box has, and `start` already treats it as
 #     the narrowest proof of ownership there, which is what made `restart` refuse to start our own fleet.
 engine_pids() {
-  local found='' pid d comm env
+  local found='' pid d comm argv0 env
   if [ ! -d /proc ]; then
     pid='' ; [ -f "$STATE/panel.pid" ] && pid="$(tr -dc '0-9' < "$STATE/panel.pid")"
     [ -n "$pid" ] && pid_live "$pid" && printf '%s\n' "$pid"
@@ -196,13 +209,25 @@ engine_pids() {
     # its own error to the shell's stderr, where a `2>/dev/null` on the read command never applies -- and
     # `status` prints that noise to an operator reading a health check.
     { read -r comm < "$d/comm"; } 2>/dev/null || continue
-    [ "$comm" = "pi" ] || continue
+    # argv[0] is the first NUL-terminated field of cmdline; `read -d ''` takes it without a subprocess per
+    # process, which matters because this loop runs over the whole table on every health check.
+    argv0=''; { IFS= read -r -d '' argv0 < "$d/cmdline"; } 2>/dev/null || true
+    # (a) is it pi? the title it carries, or the program it was launched as. An interpreter's argv[0] is its
+    # own (node, scout, sh), which is what keeps the tab shell and the MCP servers out of this list.
+    case "$comm" in pi) ;; *) [ "${argv0##*/}" = "pi" ] || continue ;; esac
     pid_live "$pid" || continue
     # The trailing newline is load-bearing: command substitution eats the one `tr` writes, so the last
     # variable in the block has no terminator and every pattern below demands one on both sides.
     env="$(tr '\0' '\n' < "$d/environ" 2>/dev/null)"$'\n'
-    case $'\n'"$env" in *$'\n'"PI_SUPERAGENT_ROLE=router"$'\n'*) ;; *) continue ;; esac
-    case $'\n'"$env" in *$'\n'"PI_SUPERAGENT_STATE=$STATE"$'\n'*) ;; *) continue ;; esac
+    if [ -n "${env%$'\n'}" ]; then
+      case $'\n'"$env" in *$'\n'"PI_SUPERAGENT_ROLE=router"$'\n'*) ;; *) continue ;; esac
+      case $'\n'"$env" in *$'\n'"PI_SUPERAGENT_STATE=$STATE"$'\n'*) ;; *) continue ;; esac
+    elif [ "${argv0#"$STATE"/}" = "$argv0" ]; then
+      # (b) with no environment on this box, the launcher's own path is the only thing that names the state
+      # directory, and a path is only proof when it is inside it: $STATE is quoted, so a state directory
+      # holding a glob character is matched literally and cannot reach outside itself.
+      continue
+    fi
     found="${found:+$found$'\n'}$pid"
   done
   [ -n "$found" ] && printf '%s\n' "$found"

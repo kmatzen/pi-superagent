@@ -34,14 +34,18 @@ const run = (args: string[], extra: Record<string, string> = {}) => spawnSync(SC
 })
 const out = (r: { stdout: string, stderr: string }) => r.stdout + r.stderr
 
-/** A process claiming to be this state directory's engine: `comm` = pi, plus the two naming variables. */
-const fakeEngine = (over: { state?: string, role?: string, name?: string, ignoresTerm?: boolean } = {}): number => {
+/** A process claiming to be this state directory's engine: the pi name, plus the two naming variables. */
+const fakeEngine = (over: {
+  state?: string, role?: string, name?: string, ignoresTerm?: boolean,
+  // execPath + argv0: a launcher whose process title is not its file name, as `exec -a pi` leaves it.
+  execPath?: string, argv0?: string,
+} = {}): number => {
   const bin = join(state, 'bin'); mkdirSync(bin, { recursive: true })
   const file = join(bin, over.name ?? 'pi')
   if (!existsSync(file)) copyFileSync(over.ignoresTerm ? '/bin/bash' : '/bin/sleep', file)
   const args = over.ignoresTerm ? ['-c', 'trap "" TERM INT; while :; do sleep 1; done'] : ['600']
-  const child = spawn(file, args, {
-    detached: true, stdio: 'ignore',
+  const child = spawn(over.execPath ?? file, args, {
+    detached: true, stdio: 'ignore', argv0: over.argv0,
     env: { ...cleanEnv(), PI_SUPERAGENT_ROLE: over.role ?? 'router', PI_SUPERAGENT_STATE: over.state ?? state },
   })
   pids.push(child.pid!)
@@ -80,11 +84,10 @@ afterAll(() => {
 })
 
 
-// These cases need the author's box: on a clean ubuntu-latest runner 42 of the 62 fail (run 45894229219),
-// and on a macOS box running a router, 38 fail, all of them `start` exiting 2 on a panel port that lsof
-// reports as held by nobody. Skipped on Linux with that on record: https://github.com/kmatzen/pi-superagent/issues/160
-// The second suite was `describe.skipIf(!linux)`, Linux-only, so with this gate the file runs on no platform.
-const liveEngine = describe.skipIf(process.platform === 'linux')
+// These cases were gated behind a boot probe that skipped them on Linux, where 42 of the 62 failed
+// (https://github.com/kmatzen/pi-superagent/issues/160): the /proc scan read a live engine as `engine: down`.
+// The gate is gone with the engine-identity fix in scripts/superagent, so they run on every platform now.
+const liveEngine = describe
 
 liveEngine('scripts/superagent: the engine, apart from its tab', { timeout: 30_000 }, () => {
   it('names the engine and the tab as two signals, both up', () => {
@@ -215,5 +218,36 @@ liveEngine('scripts/superagent: the proof that the engine stopped', { timeout: 3
   it('a state directory given with a trailing slash still finds its engine', () => {
     const pid = fakeEngine()
     expect(out(run(['--state', `${state}/`, 'status']))).toContain(`pid ${pid}`)
+  })
+})
+
+// The identity test is in the /proc branch of engine_pids(); macOS has no /proc and asks the narrower
+// question there — is the pid the engine recorded in panel.pid alive? — which needs no name test.
+const procScan = describe.skipIf(process.platform !== 'linux')
+
+procScan('scripts/superagent: what the /proc scan counts as the engine', { timeout: 30_000 }, () => {
+  it('finds the launcher a relabelled start leaves behind: argv[0] names pi, the process title does not', () => {
+    const pid = fakeEngine({ execPath: '/bin/sleep', argv0: 'pi' })
+    expect(readFileSync(`/proc/${pid}/comm`, 'utf8').trim(), 'a process title that is not "pi"').not.toBe('pi')
+    const r = run(['--session', 'ghost', 'status'])
+    expect(r.status, out(r)).toBe(5)
+    expect(r.stderr).toMatch(/engine: up \(pid/)
+    expect(r.stderr).toContain(`pid ${pid}`)
+  })
+
+  it('is not an engine: a node process carrying the state directory in its argv, the MCP server shape', () => {
+    // The over-match the identity test must keep out: the MCP servers pi starts inherit ROLE=router and the
+    // state directory in their own argv, and `stop` kills whatever the scan names.
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', state], {
+      detached: true, stdio: 'ignore',
+      env: { ...cleanEnv(), PI_SUPERAGENT_ROLE: 'router', PI_SUPERAGENT_STATE: state },
+    })
+    pids.push(child.pid!)
+    child.unref()
+    sleep(300)
+    expect(readFileSync(`/proc/${child.pid}/cmdline`, 'utf8'), 'the state directory is in its argv').toContain(state)
+    const r = run(['status'], { FAKE_HERDR_ENGINE: '' })
+    expect(out(r)).toMatch(/engine: down/)
+    expect(r.status, out(r)).toBe(1)
   })
 })

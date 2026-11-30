@@ -33,8 +33,8 @@ const portFree = () => vi.waitFor(() => new Promise<void>((resolve, reject) => {
 }), { timeout: 5000 })
 
 let state: string, herdrDir: string
-// The probe counts an engine by name (`comm`), so the pilot is a copy of /bin/sleep named `pi`: without it
-// every `started()` here is a tab with no engine behind it, which `status` now calls code 2, not healthy.
+// The engine probe needs a process it can name, so the pilot is a copy of /bin/sleep at a path named `pi`:
+// without it every `started()` here is a tab with no engine behind it, which `status` calls code 2.
 const pilotDir = mkdtempSync(join(tmpdir(), 'pi-sa-pilot-'))
 const PILOT = join(pilotDir, 'pi')
 copyFileSync('/bin/sleep', PILOT)
@@ -79,10 +79,10 @@ afterAll(() => {
 // the cases that run several of them need more than the file's 30s when the box is busy.
 const restartCase = { timeout: 90_000 }
 
-// These cases need the author's box: on a clean ubuntu-latest runner 42 of the 62 fail (run 45894229219),
-// and on a macOS box running a router, 38 fail, all of them `start` exiting 2 on a panel port that lsof
-// reports as held by nobody. Skipped on Linux with that on record: https://github.com/kmatzen/pi-superagent/issues/160
-const liveEngine = describe.skipIf(process.platform === 'linux')
+// These cases were gated behind a boot probe that skipped them on Linux, where 32 of the 47 failed
+// (https://github.com/kmatzen/pi-superagent/issues/160): the /proc scan read a live engine as `engine: down`.
+// The gate is gone with the engine-identity fix in scripts/superagent, so they run on every platform now.
+const liveEngine = describe
 
 liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
   it('refuses to kill a process on the panel port that is not this router', async () => {
