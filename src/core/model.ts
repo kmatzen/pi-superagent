@@ -380,3 +380,27 @@ export function waitsForPerson(ticket: Ticket): boolean {
   if (report?.state !== 'blocked' && report?.state !== 'failed') return false
   return !ticket.inputs.some(input => input.kind === 'trigger' && input.human && !input.context && input.at > report.at)
 }
+/**
+ * Whether a ticket's worker parked itself waiting for a trigger — reported `waiting`, its Assignment ended, no question
+ * of its own standing: the panel's `waitsFor: a trigger`, 19 threads of them idle 13 to 58 h on 2026-11-30. The
+ * counterpart of {@link waitsForPerson}, narrower: `blocked`, `failed` and an open question belong to a person.
+ */
+export function waitsForTrigger(ticket: Ticket): boolean {
+  if (ticket.ended || ticket.attention) return false
+  const latest = latestAssignment(ticket)
+  if (latest?.state !== 'ended' || latest.report?.state !== 'waiting') return false
+  return !runningAssignment(ticket)
+}
+/** The ticket ended because its own pull requests closed — a merge, not a stop — so the check its last worker asked
+ * for is owed to a thread that has no ticket of its own any more (2026-11-13, #387). */
+export const endedByItsPulls = (ticket: Ticket): boolean => ticket.ended?.by === 'executor'
+  && (ticket.ended.outcome === 'merged' || ticket.ended.outcome === 'closed')
+/**
+ * {@link waitsForTrigger}, or its ticket ended with that same last word — an **ended-waiting** ticket, the shape a
+ * merge leaves behind when the worker had said "the deploy is rolling out". Nothing on the thread runs, and the
+ * person's answer is the only thing the park is waiting for; a sweep may ask about such a thread, and the ticket
+ * ended, so a new ticket on it is not a duplicate.
+ */
+export const parkedWaiting = (ticket: Ticket): boolean => !!ticket.ended
+  ? !ticket.attention && !mandateWithdrawn(ticket) && !runningAssignment(ticket) && latestAssignment(ticket)?.report?.state === 'waiting'
+  : waitsForTrigger(ticket)

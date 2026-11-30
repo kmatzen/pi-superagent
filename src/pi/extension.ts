@@ -9,7 +9,7 @@ import { promisify } from 'node:util'
 
 const runGit = promisify(execFile)
 import { join, resolve } from 'node:path'
-import { Engine, type AssessmentOutcome, type Assessor, type Candidate, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
+import { Engine, endedByItsPulls, type AssessmentOutcome, type Assessor, type Candidate, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import { SqliteRepositories } from './store.ts'
 import {GithubSource, PRIORITY_GRANTS_PER_POLL, WON_SLOT_KEY, publishBody, wonSlotReason, type GithubApi, type IssueState} from './source-github.ts'
 import { ghApi, ghCall, ghPulls } from './gh-api.ts'
@@ -97,6 +97,17 @@ export const SWEEP_KEY = 'router:sweep'
 export const SWEEP_CURSOR_KEY = 'router:sweep:cursor'
 /** One sweep per issue per day. The sweep is a liveness lane, not a launcher: the judge's answer is not a promise. */
 export const SWEEP_CAP = 1
+/**
+ * The appointment a `waiting` report gets when it names none, in hours (`PI_SUPERAGENT_WAKE_DEFAULT_HOURS`): long
+ * enough for a build or a training run to finish, short enough that a park is found the same day (agent-inbox#1127).
+ */
+export const WAKE_DEFAULT_HOURS = 6
+/**
+ * The appointment a report leaves behind: the one its worker named, the default for a `waiting` end that named none,
+ * and none for any other report, which ends the watch (agent-inbox#1127).
+ */
+export const wakeAtOf = (state: string, wakeAt: string | undefined, at: string, hours = WAKE_DEFAULT_HOURS): string | undefined =>
+  wakeAt ?? (state === 'waiting' ? new Date(Date.parse(at) + hours * 3_600_000).toISOString() : undefined)
 /** Sweeps spent today, from the same day-keyed counter shape the re-grant lane uses: the panel's `swept` number. */
 export const sweepCount = (counters: RegrantCounters | undefined, day: string): number =>
   counters?.day === day ? Object.values(counters.perIssue).reduce((used, n) => used + n, 0) : 0
@@ -357,6 +368,16 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       day,
       board: github.sweepBoard(),
       cooled: (thread, day) => regrantUsed(counters, thread, day) >= SWEEP_CAP,
+      // A worker parked `waiting` with a wake still ahead of it is watched; one whose wake has passed, or that never
+      // got one, is idle work the pass may ask about again (agent-inbox#1127). The wake rides on its ticket, ended
+      // or not — the merge that ends the ticket does not cancel the check the wake is for (#387).
+      wakePassed: thread => {
+        const rows = wakes()
+        const now = deps.now ? Date.parse(deps.now()) : Date.now()
+        // A channel spells its thread `#468`; the sweep's key spells it `github:#468`.
+        return !repos.tickets.list().some(t => rows[t.id] && Date.parse(rows[t.id]!.at) > now
+          && t.channels.some(channel => `${channel.source}:${channel.thread}` === thread))
+      },
       spend: (thread, day) => {
         const next = regrantPlan(counters, thread, day, SWEEP_CAP)
         if (next) repos.kv.set(SWEEP_KEY, next)
@@ -364,15 +385,17 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     })
     // The position advances only over ground a pass read.
     if (!out.skipped) repos.kv.set(SWEEP_CURSOR_KEY, at)
-    if (!out.swept) {
+    const thread = out.swept ?? out.reasked
+    if (!thread) {
       // The sibling of `sweep.emitted`, so a pass that starts nobody explains itself in the same file (agent-inbox#1084).
       log.line('info', 'sweep.passed', { day, skipped: out.skipped,
         passed: out.passed?.length ?? 0, reasons: sweepReasonCounts(out.passed) })
       return
     }
     // Named on the panel's ticket row and in the log, because the question a sweep raises is "why is this running?".
-    repos.kv.set(WON_SLOT_KEY, { ...(repos.kv.get<Record<string, string>>(WON_SLOT_KEY) ?? {}), [out.swept]: 'swept' })
-    log.line('info', 'sweep.emitted', { thread: out.swept, day, passed: out.passed?.length ?? 0 })
+    repos.kv.set(WON_SLOT_KEY, { ...(repos.kv.get<Record<string, string>>(WON_SLOT_KEY) ?? {}), [thread]: 'swept' })
+    log.line('info', out.swept ? 'sweep.emitted' : 'sweep.reasked', { thread, day, passed: out.passed?.length ?? 0,
+      ...(out.ticketId ? { ticket: out.ticketId } : {}), ...(out.parked ? { parked: true } : {}) })
   }
 
   // Judgement prompts go to a headless session. Sending them into this session is what made the operator's
@@ -712,12 +735,16 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   }
   const scheduleWake = (ticketId: string, run: ReportedRun): void => {
     const rows = wakes()
-    if (!run.wakeAt && !rows[ticketId]) return
-    if (run.wakeAt) rows[ticketId] = { at: run.wakeAt, note: run.summary.slice(0, 1200) }
+    // A `waiting` end with no wake of its own is a park with nobody watching it (agent-inbox#1127): the worker said
+    // what it waits for and left no appointment, so the ticket sat unread for days. The default is the appointment.
+    const at = wakeAtOf(run.state, run.wakeAt, deps.now ? deps.now() : new Date().toISOString(), cfg.wakeDefaultHours)
+    if (!at && !rows[ticketId]) return
+    if (at) rows[ticketId] = { at, note: run.summary.slice(0, 1200) }
     else delete rows[ticketId]
     repos.kv.set(WAKES, rows)
-    log.line('info', run.wakeAt ? 'wake.scheduled' : 'wake.cleared', { ticket: ticketId, ...(run.wakeAt ? { at: run.wakeAt } : {}) })
-    if (run.wakeAt) wakeFromKnownChecks(ticketId)
+    log.line('info', at ? (run.wakeAt ? 'wake.scheduled' : 'wake.defaulted') : 'wake.cleared',
+      { ticket: ticketId, ...(at ? { at } : {}), state: run.state })
+    if (at) wakeFromKnownChecks(ticketId)
   }
   const fireWakes = (): void => {
     const rows = wakes()
@@ -730,17 +757,21 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       const channel = ticket?.channels[0]
       // A merge that ends the ticket leaves what its worker started still running, and the issue was promised the check;
       // only a stop by a person or the router cancels it (2026-11-13: #387's check of a prod deploy was dropped).
-      const byItsPulls = ticket?.ended?.by === 'executor' && (ticket.ended.outcome === 'merged' || ticket.ended.outcome === 'closed')
+      const byItsPulls = !!ticket && endedByItsPulls(ticket)
       if (!ticket || !channel || (ticket.ended && !byItsPulls)) { log.line('info', 'wake.dropped', { ticket: ticketId, why: 'the ticket was stopped' }); continue }
+      // Two doors, one voice: a timer is the router, never a person — `human: true` here would walk intake's
+      // `resumes` door, which is how a timer would override a stop (#1127). Both doors call the worker back on the
+      // ticket itself: the open park, and the merge that left a check behind (#387).
       engine.receive({
         id: `wake:${ticketId}:${row.at}`, source: channel.source, threads: [{ source: channel.source, id: channel.thread }],
-        actor: { source: channel.source, id: 'router' }, human: true, at: new Date(now).toISOString(),
+        actor: { source: channel.source, id: 'router' }, human: false, at: new Date(now).toISOString(),
         text: `Wake-up: the last worker on this ticket asked for a check at ${row.at.slice(11, 16)} UTC, and said:\n\n${row.note}\n\n`
           + 'Check on what it left running now. While it still runs, report waiting with a new wakeInMinutes; when it is done, '
           + 'report the result, and stop or release anything still held.',
         channel, meta: { via: 'wake', author: '' },
       })
-      log.line('info', 'wake.fired', { ticket: ticketId, thread: channel.thread, at: row.at })
+      const recalled = engine.recallTicket(ticketId)
+      log.line('info', 'wake.fired', { ticket: ticketId, thread: channel.thread, at: row.at, recalled })
     }
     repos.kv.set(WAKES, rows)
   }
@@ -2717,6 +2748,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const workerQuietMinutes = positiveNumber('PI_SUPERAGENT_WORKER_QUIET_MINUTES', env.PI_SUPERAGENT_WORKER_QUIET_MINUTES)
   const deadlineHours = positiveNumber('PI_SUPERAGENT_WORKER_DEADLINE_HOURS', env.PI_SUPERAGENT_WORKER_DEADLINE_HOURS)
   const idleParkMinutes = positiveNumber('PI_SUPERAGENT_WORKER_IDLE_PARK_MINUTES', env.PI_SUPERAGENT_WORKER_IDLE_PARK_MINUTES)
+  const wakeDefaultHours = positiveNumber('PI_SUPERAGENT_WAKE_DEFAULT_HOURS', env.PI_SUPERAGENT_WAKE_DEFAULT_HOURS)
   const spinTurns = positiveNumber('PI_SUPERAGENT_WORKER_SPIN_TURNS', env.PI_SUPERAGENT_WORKER_SPIN_TURNS)
   const reportCap = positiveNumber('PI_SUPERAGENT_REPORT_CAP', env.PI_SUPERAGENT_REPORT_CAP)
   const regrantCap = positiveNumber('PI_SUPERAGENT_REGRANT_CAP', env.PI_SUPERAGENT_REGRANT_CAP)
@@ -2757,6 +2789,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(workerQuietMinutes === undefined ? {} : { workerQuietMinutes }),
     ...(deadlineHours === undefined ? {} : { workerDeadlineHours: deadlineHours }),
     ...(idleParkMinutes === undefined ? {} : { workerIdleParkMinutes: idleParkMinutes }),
+    ...(wakeDefaultHours === undefined ? {} : { wakeDefaultHours }),
     ...(spinTurns === undefined ? {} : { workerSpinTurns: Math.floor(spinTurns) }),
     ...(reportCap === undefined ? {} : { reportCap: Math.floor(reportCap) }),
     ...(regrantCap === undefined ? {} : { regrantCap: Math.floor(regrantCap) }),

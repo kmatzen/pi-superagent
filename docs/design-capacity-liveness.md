@@ -293,6 +293,8 @@ Two rules carry the weight, and each is pinned twice in code and once in a model
 - **A stopped ticket is terminal, not merely absent.** `mandateWithdrawn` (a `stopped` outcome that did not come
   from the conversation closing) ends the thread's claim on a slot, and so does any ended ticket on it — the lane
   does not re-open work a worker reported finished, which is the churn `standingAskEntitled` exists to prevent.
+  One ticket shape is not finished work: a thread whose every ticket its worker left `waiting` is a park, and the
+  next section is about it.
 
 `formal/Sweep.tla` checks the lane's own rules — capacity at the ask, one per day, the stopped and decided thread
 skipped, quiet-past-cursor required, a quiet issue eventually asked about — and `formal/Intake.tla` checks the
@@ -303,3 +305,30 @@ The panel says so: `swept` joins the load line (issues the sweep asked the judge
 by a swept ask shows `swept` in its `wonSlot` column, which is the answer to "why is this running?". The engine log
 says the other half: a pass that emits nothing writes `sweep.passed` with its `skipped` reason and the issues it
 went by counted per reason, so a `sweep.emitted` count of 0 answers for itself (agent-inbox#1084).
+
+## The park: a `waiting` end is work nobody is holding (2026-11-30, agent-inbox#1127)
+
+Measured 2026-11-30 on the box: 19 open asks sitting at `waitsFor: a trigger` for 13 to 58 hours, the fleet at 3 of
+8 slots. Every one of the 19 had `report.state == "waiting"` — the worker said what it was waiting for, the router
+freed the worker, and the sweep walked past, because a ticket sat on the thread. 18 of the 19 had no `wakeAt` on the
+report, and 0 of the 19 had a row in the wake table: nobody, machine or person, was watching.
+
+- **A `waiting` end that names no appointment gets one.** Six hours out
+  (`wake.defaulted ticket=… at=… state=waiting`, `PI_SUPERAGENT_WAKE_DEFAULT_HOURS`), on top of the wake the
+  worker named. Every other report still ends the watch, which is the 2026-11-20 rule that stopped a ticket being
+  re-read every 30 minutes for two days: `ready`, `blocked`, `failed`, `progress` and `dropped` all clear it.
+- **A park past its wake is idle work.** The pass takes a thread when every ticket on it is parked waiting
+  (`parkedWaiting`: the open park, or a ticket that ended with that last word), the wake has passed
+  (`wakePassed` — the wake rides on the ticket, ended or not), and the thread has not been asked today. A thread
+  with a ticket *open* gets its own worker back — `sweep.reasked thread=… ticket=… parked=true` — because a judge
+  accept on a thread that already has an open ticket is overruled, so asking the judge would spend the day and
+  start nobody. A thread whose ticket **ended** `waiting` is unowned work, and gets the judge ask
+  (`sweep.emitted … parked=true`). One per pass, one per thread per day, oldest first: the same shape as the ask.
+- **A `blocked` end, a `failed` end, and a standing question stay stopped.** They ask a person. The pass reports
+  them as `liveTicket`/`ticketEnded`, and `Tickets.recall` refuses them, so neither lane can answer for the person.
+- **The timer speaks as the router, never as a person.** The wake path used to fire with `human: true`, which is
+  intake's `resumes` door — the one that wakes a ticket its author stopped. It fires with `human: false` and calls
+  `Tickets.recall`, which opens only the two parks a timer is entitled to keep: the open `waiting` park, and a
+  ticket its own pull requests ended with a check owed to it (2026-11-13, #387 — that one reopens, so the issue
+  stays open until the check reports). A stop, a standing question, a running worker: refused, and the log says
+  `wake.fired … recalled=false`.
