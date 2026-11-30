@@ -10,7 +10,7 @@ import { SqliteRepositories } from '../src/pi/store.ts'
 import type { AgentInfo, Herdr } from '../src/pi/herdr.ts'
 import type { ChecksState, PullApi, PullState } from '../src/pi/pulls.ts'
 import { unreadablePullError } from '../src/pi/gh-api.ts'
-import { paneKeysScrubbed, scrubPaneEnv } from './setup.ts'
+import { paneKeysScrubbed, scrubPaneEnv, suiteGhCalls } from './setup.ts'
 
 import { PRIORITY_REGRANT_CAP, REGRANT_CAP, WAKE_DEFAULT_HOURS, regrantable, regrantPlan, standingAskEntitled, sweepReasonCounts, wakeAtOf } from '../src/pi/extension.ts'
 
@@ -888,6 +888,8 @@ describe('the router extension', () => {
     expect(log.match(/worker\.adopt_refused/g), 'the second survivor is outside the one slot').toHaveLength(1)
     expect(log, 'the other is refused, with the numbers a person reads').toMatch(/worker\.adopt_refused .*cap=1/)
     expect(c.running.load().running, 'the cap bounds the restarted router too').toBeLessThanOrEqual(c.running.load().maxWorkers)
+    // The retire path awaits herdr, so this lands after the tick — the #161 race on the call list, at the file's window.
+    await until(() => h.calls.includes('tabClose'))
     expect(h.calls, 'the retired worker leaves no process behind: its tab closes').toContain('tabClose')
     const retired = new SqliteRepositories(`${a.dir}/tickets.db`).tickets.open()
       .find(t => t.assignments.some(a => /worker slots? full/.test(a.report?.summary ?? '')))
@@ -1223,6 +1225,14 @@ describe('startup and recovery', () => {
     const seen = spawnSync(process.execPath,
       ['-e', 'console.log(Object.keys(process.env).filter(k=>k.startsWith("HERDR_")).join(" "))'], { encoding: 'utf8' })
     expect(seen.stdout.trim(), `no pane environment survives into a spawned process (this run scrubbed ${paneKeysScrubbed.length})`).toBe('')
+  })
+
+  it('the suite cannot reach the real gh: its token-less refusal is a subprocess inside the tick under test', () => {
+    // 2026-11-26 (issue 161): on a token-less job the real `gh` refusal landed inside the tick a test read logs on — d3e07c5f2 failed attempt 1, passed attempt 2.
+    const run = spawnSync('gh', ['api', 'repos/o/r/pulls/1'], { encoding: 'utf8' })
+    expect(run.status, 'the stand-in answers with the code a token-less runner gives').toBe(4)
+    expect(run.stderr).toContain('set the GH_TOKEN environment variable')
+    expect(readFileSync(suiteGhCalls, 'utf8'), 'the call reached the stand-in, and is counted').toContain('gh api repos/o/r/pulls/1')
   })
 
   it('a herdr failure during the startup sweep does not stop the router from working', async () => {
@@ -3276,6 +3286,8 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     // A decision lands: the alarm clears, and the number goes back to the clock.
     f.decide('accept')
     await f.running.tick()
+    // The clear is published on a later beat, not this tick — the #161 race again; a 2000 ms window expired here under load.
+    await until(() => /judge\.stall_cleared/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')))
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/judge\.stall_cleared/)
     expect(f.running.judgeState().stalled).toBe(false)
   })
