@@ -21,10 +21,15 @@ export interface PullState {
   draft?: boolean
   mergeableState?: string
   mergedBy?: string
-  /** The commit the checks run on; it comes free with the pull read, and it is the key a check state belongs to. */
+  /** The commit the checks run on, and the commit a review is about: the same head is the same work. It comes
+   *  free with the pull read, and it is the key a check state belongs to. */
   headSha?: string
   /** Auto-merge is armed, so green checks land the pull request by themselves. */
   autoMergeArmed?: boolean
+  /** Comments people left on it: the conversation count, inline review comments included. */
+  comments?: number
+  /** GitHub's own last-touch stamp, which a submitted review moves. */
+  updatedAt?: string
   /** The last check state this router saw and the SHA it belongs to: remembered so a finished CI cannot fire twice. */
   checks?: { sha: string; state: ChecksState }
 }

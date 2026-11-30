@@ -48,6 +48,17 @@ PR is merged or closed.
 A comment or submitted review on a PR without a ticket goes to the judge. The router replies in
 that PR’s conversation.
 
+A ticket that is waiting on your decision is quiet on purpose. Once its report is *ready* or
+*blocked* on a PR, the router re-reads that PR (state, head, comments) and the last person who
+answered the issue before it starts another worker. When neither has moved it starts nothing and
+logs `dispatch.stale` — your last receipt is still the truth. To run the ticket again anyway,
+comment on the issue; an answer is a change, and so is a push, a comment on the PR, a submitted
+review, a merge. Every settled ticket also gets one worker a day regardless
+(`PI_SUPERAGENT_FRESHNESS_REDISPATCH_HOURS`), and a PR the router cannot read is never a reason to
+withhold work: that says `dispatch.freshness_unreadable`, once per ticket, and starts the worker.
+Nothing here delays a worker you were promised: a check the last worker asked for, and the callback
+it set for itself, start a worker on the pass they arrive.
+
 ### Choose the GitHub accounts
 
 Workers open PRs as the account signed in through the local `gh` CLI. Blocking `gh` with
@@ -346,6 +357,13 @@ landed. The grant needs no restart — the router re-asks each repository on a 1
 blind becomes a fact on its own. Check the repository's collaborator list rather than the intention behind it:
 measured 2026-11-09, an operator answered the ask with "addressed" while the account still had no access, and the
 running router went on answering 404 to a ticket whose receipt said the door was open.
+
+**A ticket that has settled stops getting workers while nothing moves.** After a ready/blocked report on a pull
+request the router opened, each pass that finds that pull request at the same head with no new comment or review,
+and no new answer from a person on the ask, withholds the dispatch: no session, no tab, no receipt. While it
+waits, `grep dispatch.stale ~/.pi/superagent/engine.log | tail` names the ticket and the pull request it is held
+on, and `PI_SUPERAGENT_FRESHNESS_REDISPATCH_HOURS` (default 24) gives it a worker on the unchanged state so a
+quiet ticket is never muted for good. A comment on the issue starts a worker on the pass it lands in.
 
 **Status exits 2.** Read `~/.pi/superagent/health.json` to identify the failing component. For a
 GitHub source error, check `gh auth status`. The next successful poll clears the error.
