@@ -9,12 +9,13 @@ import { promisify } from 'node:util'
 
 const runGit = promisify(execFile)
 import { join, resolve } from 'node:path'
-import { Engine, endedByItsPulls, type AssessmentOutcome, type Assessor, type Candidate, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
+import { Engine, endedByItsPulls, latestReport, type AssessmentOutcome, type Assessor, type Candidate, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import { SqliteRepositories } from './store.ts'
 import {GithubSource, PRIORITY_GRANTS_PER_POLL, WON_SLOT_KEY, publishBody, wonSlotReason, type GithubApi, type IssueState} from './source-github.ts'
 import { ghApi, ghCall, ghPulls } from './gh-api.ts'
 import { followedPulls, parsePull, parseThread, pullUrl, PullFollower, threadOfPull, wakeOnChecks, type ChecksState, type CheckWakePorts, type PullApi, type PullRef, type PullState, type ReconcileReport } from './pulls.ts'
 import { PullTracker } from './tracker.ts'
+import { FreshnessGate } from './freshness.ts'
 import { CommentOutbox } from './outbox.ts'
 import { ACK_FORMAT, ACK_LEAD_WORDS, ACK_REFUSED, MAX_ACK_REFUSALS, fallbackAcknowledgement, runOnProblems } from './firstpost.ts'
 import { voiceProblems } from './voice.ts'
@@ -176,6 +177,10 @@ export interface ExtensionDeps {
   sizeOf?: (dir: string) => Promise<number>
   /** Tests: caps every worker together (the default sets the slice's limits through systemctl). */
   capWorkerGroup?: (group: GroupLimits) => boolean
+  /** Tests set the freshness gate's read window to zero so one tick is one read; production leaves it alone. */
+  freshnessTiming?: { memoMs?: number }
+  /** Tests read a followed pull request every pass instead of every 120 s; production leaves it alone. */
+  pullTiming?: { everyMs?: number }
 }
 
 export interface RunningRouter {
@@ -519,12 +524,48 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   const assessor: SessionAssessor = new SessionAssessor(() => engine, pilot, { render: renderCandidateFor(cfg.githubRepo), memo: ignoredMemo })
   // The engine calls its executor from inside its commands. Each call runs once the command has committed,
   // so a worker never acts on a write that could still roll back.
-  const afterCommit = (what: string, run: () => void): void => {
+  const afterCommit = (what: string, run: () => void | Promise<void>): void => {
     setImmediate(() => {
-      try { run() } catch (error) { log.line('error', 'executor.port_failed', { what, error: String(error).slice(0, 200) }) }
+      // A gate that reads GitHub is a promise: a rejection here must cost a dispatch, never the whole pass.
+      try { Promise.resolve(run()).catch(error => log.line('error', 'executor.port_failed', { what, error: String(error).slice(0, 200) })) }
+      catch (error) { log.line('error', 'executor.port_failed', { what, error: String(error).slice(0, 200) }) }
     })
   }
   const policy = (): Policy => ({ ...policyOf(cfg), ...(paused ? { paused: true } : {}) })
+
+  const home = cfg.githubRepo ?? ''
+  const pullApi = deps.pullApi ?? ghPulls(accounts.pulls)
+  /**
+   * The pre-dispatch freshness gate (#311): a ticket whose last receipt is `ready`/`blocked` on a pull request it
+   * opened gets two reads before it gets a session. Measured on the live router 2026-11-09: `#213` ran seven
+   * workers in 15 hours and `#289` thirteen, each woken by an intake trigger whose only novelty was the
+   * `updated_at` the router's own receipt had just written on the issue, with the pull request unreviewed at the
+   * same head and nobody answering the ask.
+   */
+  const freshness = new FreshnessGate({
+    home,
+    api: {
+      pull: (repo, number) => pullApi.pull(repo, number),
+      // The watched repository answers its own threads; a pull request in another answers its own comments.
+      comments: async (issue, repo) => !repo || repo.toLowerCase() === home.toLowerCase()
+        ? await githubApi?.commentsFor?.(issue, repo) ?? []
+        : await pullApi.comments(repo, issue),
+    },
+    positions: repos.kv, self: cfg.githubSelf ?? cfg.self, bots: cfg.bots,
+    warn: (event, fields) => log.line('warn', event, fields),
+    now: () => Date.parse((deps.now ?? (() => new Date().toISOString()))()),
+    ...(deps.freshnessTiming?.memoMs === undefined ? {} : { memoMs: deps.freshnessTiming.memoMs }),
+    ...(cfg.freshnessRedispatchHours ? { redispatchHours: cfg.freshnessRedispatchHours } : {}),
+  })
+  /** Whether to hold this dispatch, said in the log so a quiet ticket has a reason a person can read. */
+  const staleDispatch = async (ticket: Ticket, via: string): Promise<boolean> => {
+    if (!(await freshness.stale(ticket))) return false
+    log.line('info', 'dispatch.stale', {
+      ticket: ticket.id, thread: ticket.channels[0]?.thread ?? ticket.id, via,
+      state: latestReport(ticket)?.state, pulls: freshness.urls(ticket).join(','),
+    })
+    return true
+  }
 
   engine = new Engine({
     repo: repos,
@@ -535,11 +576,15 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     // and a watchdog keyed on the tool alone alarms on a fleet that is deciding fine.
     emit: event => { if (event.type === 'decision.recorded') noteDecision(event.data.kind) },
     executor: {
-      start: (ticket, assignment) => afterCommit('start', () => {
+      start: (ticket, assignment) => afterCommit('start', async () => {
         // A poll can launch the assignment before this callback, and a crash can already have replaced it.
         const fresh = repos.tickets.get(ticket.id)
         const latest = fresh?.assignments.at(-1)
-        if (fresh && !fresh.ended && latest?.id === assignment.id && latest.state === 'pending') executorRef?.start(fresh, latest)
+        if (!fresh || !latest || fresh.ended || latest.id !== assignment.id || latest.state !== 'pending') return
+        // Withheld, not dropped: the Assignment stays pending, the Inputs stay queued, and the first move on the
+        // pull request or a new answer on the ask starts it on a later pass.
+        if (await staleDispatch(fresh, 'engine')) return
+        executorRef?.start(fresh, latest)
       }),
       deliver: (ticket, assignment) => afterCommit('deliver', () => {
         const fresh = repos.tickets.get(ticket.id)
@@ -656,9 +701,18 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     pullEnded(ticket.id)
     // The report the person reads has gone out; these two bound what a finished ticket can do next.
     if (origin === 'worker') capRepeats(repos.tickets.get(ticket.id) ?? ticket, run)
+    // A settled report writes the freshness baseline down at the moment it lands, so the FIRST dispatch that
+    // repeats it is the withheld one. Measured 2026-11-09: #213's three sessions in 25 minutes and #289's
+    // thirteen were runs 2 and onward — a ticket whose receipt says "the pull request waits for a merge", with
+    // that pull request untouched and nobody answering, is in the state its own receipt reported.
+    if (origin === 'worker' && (awaitsAHuman(run.state) || run.state === 'ready')) {
+      // Synchronous on purpose: `note` registers the baseline it is about to read before it awaits anything, so a
+      // pass that lands in this same tick measures itself against this report and not against a missing record.
+      const settled = repos.tickets.get(ticket.id)
+      if (settled && !settled.ended) void freshness.note(settled)
+    }
     finishIssue(ticket.id)
   }
-  const home = cfg.githubRepo ?? ''
   // A worker's working notes go to the next worker on its ticket and never to the issue: told to put what to check next in
   // the summary, a worker posted its to-do list as the ticket's update (2026-11-13).
   const NOTES = 'router:notes'
@@ -706,6 +760,9 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         : `The checks on ${pullUrl(pull)} finished PASSED at head ${short}, and auto-merge is not armed, so a person has `
           + 'to merge it. Report the result, or make the follow-on change the pull request needs.'
       const note = wakes()[ticket.id]?.note ?? ''
+      // Checks settling at an unchanged head is news the gate's two reads cannot see, and the event wake exists
+      // to spend a timer on it: the gate that withholds this dispatch would mute the wake it was built after.
+      freshness.disturb(ticket.id)
       engine.receive({
         id: `wake:${ticket.id}:checks:${checks.sha}:${reason}`, source: channel.source,
         threads: [{ source: channel.source, id: channel.thread }],
@@ -762,6 +819,9 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       // Two doors, one voice: a timer is the router, never a person — `human: true` here would walk intake's
       // `resumes` door, which is how a timer would override a stop (#1127). Both doors call the worker back on the
       // ticket itself: the open park, and the merge that left a check behind (#387).
+      // The appointment is the promise, so the freshness gate holds nothing on this pass: it compares a pull
+      // request, and a timer expiring moves nothing on one.
+      freshness.disturb(ticketId)
       engine.receive({
         id: `wake:${ticketId}:${row.at}`, source: channel.source, threads: [{ source: channel.source, id: channel.thread }],
         actor: { source: channel.source, id: 'router' }, human: false, at: new Date(now).toISOString(),
@@ -775,7 +835,6 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     }
     repos.kv.set(WAKES, rows)
   }
-  const pullApi = deps.pullApi ?? ghPulls(accounts.pulls)
 
   const closer = new IssueCloser({
     tickets: repos.tickets, kv: repos.kv, pullApi, home, log, pendingCheck: ticketId => !!wakes()[ticketId],
@@ -914,6 +973,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     // cadence (measured 2026-11-09: 41 follows due at once, 12.1 s per pass).
     ...(cfg.pullReadsPerTick === undefined ? {} : { maxReads: cfg.pullReadsPerTick }),
     ...(cfg.pullReadBudgetMs === undefined ? {} : { budgetMs: cfg.pullReadBudgetMs }),
+    ...(deps.pullTiming?.everyMs === undefined ? {} : { everyMs: deps.pullTiming.everyMs }),
     receive: trigger => { engine.receive(trigger) },
     warn: (event, fields) => log.line('warn', event, fields),
     // A pull request this account can never read is the operator's to unblock, and the ticket is where they read.
@@ -1488,11 +1548,17 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     enter('launch')
     for (const ticket of repos.tickets.open()) {
       const assignment = ticket.assignments.at(-1)
-      if (assignment && assignment.state === 'pending') executor.start(ticket, assignment)
+      if (assignment && assignment.state === 'pending') {
+        if (!(await staleDispatch(ticket, 'poll'))) executor.start(ticket, assignment)
+      }
       // The answer to a released worker is the request that starts the next one (formal/Ticket.tla R2): wake
       // appends the fresh Assignment and the resumed marker, and the next poll launches it.
       else if (assignment && assignment.state === 'ended' && assignment.endedReason === 'released'
-        && ticket.undelivered.length && !executor.workers().some(w => w.ticketId === ticket.id)) engine.wake(ticket.id)
+        && ticket.undelivered.length && !executor.workers().some(w => w.ticketId === ticket.id)) {
+        // Asked and not answered, delivered and not moved: the ask is still what the last receipt said it was, so
+        // this pass does not wake it, and the Inputs wait where they are.
+        if (!(await staleDispatch(ticket, 'wake'))) engine.wake(ticket.id)
+      }
     }
     // The other half of the conversation door. Intake attaches a person's message to a ticket the router stopped
     // because its conversation closed, and `wake` starts a worker on it — but the loop above visits open tickets
@@ -2751,6 +2817,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const wakeDefaultHours = positiveNumber('PI_SUPERAGENT_WAKE_DEFAULT_HOURS', env.PI_SUPERAGENT_WAKE_DEFAULT_HOURS)
   const spinTurns = positiveNumber('PI_SUPERAGENT_WORKER_SPIN_TURNS', env.PI_SUPERAGENT_WORKER_SPIN_TURNS)
   const reportCap = positiveNumber('PI_SUPERAGENT_REPORT_CAP', env.PI_SUPERAGENT_REPORT_CAP)
+  const freshnessHours = positiveNumber('PI_SUPERAGENT_FRESHNESS_REDISPATCH_HOURS', env.PI_SUPERAGENT_FRESHNESS_REDISPATCH_HOURS)
   const regrantCap = positiveNumber('PI_SUPERAGENT_REGRANT_CAP', env.PI_SUPERAGENT_REGRANT_CAP)
   const priorityRegrantCap = positiveNumber('PI_SUPERAGENT_PRIORITY_REGRANT_CAP', env.PI_SUPERAGENT_PRIORITY_REGRANT_CAP)
   const workerMemoryGb = positiveNumber('PI_SUPERAGENT_WORKER_MEMORY_GB', env.PI_SUPERAGENT_WORKER_MEMORY_GB)
@@ -2801,6 +2868,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
       ...(workerTasks === undefined ? {} : { tasks: workerTasks }),
     },
     ...(env.PI_SUPERAGENT_KEEP_ISSUES_OPEN === '1' ? { keepIssuesOpen: true } : {}),
+    ...(freshnessHours === undefined ? {} : { freshnessRedispatchHours: freshnessHours }),
     ...(env.PI_SUPERAGENT_WATCH_REPO_ASKS === '1' ? { watchRepoIsAsks: true } : {}),
     bots: new Set((env.PI_SUPERAGENT_BOTS ?? 'pi-*,fleet-*').split(',').map(s => s.trim()).filter(Boolean)),
     ...(env.PI_SUPERAGENT_PREPARE ? { prepare: env.PI_SUPERAGENT_PREPARE } : {}),
