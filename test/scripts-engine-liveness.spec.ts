@@ -34,6 +34,11 @@ const run = (args: string[], extra: Record<string, string> = {}) => spawnSync(SC
 })
 const out = (r: { stdout: string, stderr: string }) => r.stdout + r.stderr
 
+// The pilot is a copy of the shell named `pi`, so comm, argv[0] and exe all read `pi`. A copy of /bin/sleep is
+// no pilot: ubuntu-latest's is the uutils multi-call binary, and `pi 600` there names no utility and exits 1.
+const PILOT = '/bin/bash'
+const PILOT_LOOP = 'trap "exit" TERM INT; while :; do sleep 10 & wait; done'
+
 /** A process claiming to be this state directory's engine: the pi name, plus the two naming variables. */
 const fakeEngine = (over: {
   state?: string, role?: string, name?: string, ignoresTerm?: boolean,
@@ -42,8 +47,8 @@ const fakeEngine = (over: {
 } = {}): number => {
   const bin = join(state, 'bin'); mkdirSync(bin, { recursive: true })
   const file = join(bin, over.name ?? 'pi')
-  if (!existsSync(file)) copyFileSync(over.ignoresTerm ? '/bin/bash' : '/bin/sleep', file)
-  const args = over.ignoresTerm ? ['-c', 'trap "" TERM INT; while :; do sleep 1; done'] : ['600']
+  if (!existsSync(file)) copyFileSync(PILOT, file)
+  const args = ['-c', over.ignoresTerm ? 'trap "" TERM INT; while :; do sleep 1; done' : PILOT_LOOP]
   const child = spawn(over.execPath ?? file, args, {
     detached: true, stdio: 'ignore', argv0: over.argv0,
     env: { ...cleanEnv(), PI_SUPERAGENT_ROLE: over.role ?? 'router', PI_SUPERAGENT_STATE: over.state ?? state },
@@ -70,13 +75,13 @@ beforeEach(() => {
   const root = mkdtempSync(join(tmpdir(), 'pi-sa-engine-')); dirs.push(root)
   state = join(root, 'state'); herdrDir = join(root, 'herdr')
   mkdirSync(join(state, 'bin'), { recursive: true })
-  copyFileSync('/bin/sleep', join(state, 'bin', 'pi'))
+  copyFileSync(PILOT, join(state, 'bin', 'pi'))
   mkdirSync(herdrDir, { recursive: true })
 })
 
 afterAll(() => {
   for (const pid of pids) { for (const sig of ['SIGTERM', 'SIGKILL'] as const) { try { process.kill(pid, sig) } catch { /* gone */ } } }
-  // The fixture's engine pid lives only in the file it records, and leaving it runs a `sleep` per test.
+  // The fixture's engine pid lives only in the file it records, and leaving it runs a shell per test.
   for (const d of dirs) {
     try { process.kill(Number(readFileSync(join(d, 'herdr', 'engine.pid'), 'utf8')), 'SIGKILL') } catch { /* never started */ }
     rmSync(d, { recursive: true, force: true })
@@ -227,7 +232,7 @@ const procScan = describe.skipIf(process.platform !== 'linux')
 
 procScan('scripts/superagent: what the /proc scan counts as the engine', { timeout: 30_000 }, () => {
   it('finds the launcher a relabelled start leaves behind: argv[0] names pi, the process title does not', () => {
-    const pid = fakeEngine({ execPath: '/bin/sleep', argv0: 'pi' })
+    const pid = fakeEngine({ execPath: PILOT, argv0: 'pi' })
     expect(readFileSync(`/proc/${pid}/comm`, 'utf8').trim(), 'a process title that is not "pi"').not.toBe('pi')
     const r = run(['--session', 'ghost', 'status'])
     expect(r.status, out(r)).toBe(5)

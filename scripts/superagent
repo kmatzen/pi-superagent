@@ -178,13 +178,14 @@ pid_live() {
 #     An engine is a process that (a) IS pi and (b) serves THIS state directory, and each half is taken from
 #     every place the kernel records it, because no single field is always there:
 #       - name: the process title (/proc/<pid>/comm) -- pi sets "pi", and a launcher the kernel exec'd by
-#         path gets that path's basename, which is how the suites' engine, a copy of /bin/sleep at
+#         path gets that path's basename, which is how the suites' engine, a copy of the shell at
 #         state/bin/pi, answers. A launcher that set its own title, or one reached through a wrapper that
 #         rewrote it, answers with something else, so argv[0]'s basename is the second name proof, and a
-#         copied launcher keeps the copy's name there. Measured on this box, 2026-11-30: a copy of
-#         /bin/sleep at <state>/bin/pi answers comm "pi"; the same /bin/sleep launched with a rewritten
-#         argv[0] (`bash -c 'exec -a pi /bin/sleep'`) answers comm "sleep", argv[0] "pi" -- so the name test
-#         has to read both fields, or a relabelled launcher running this very loop reads as engine: down.
+#         launcher invoked by path keeps that path there. Measured on this box, 2026-11-30: a copy of
+#         /bin/bash at <state>/bin/pi answers comm "pi" and argv[0] "<state>/bin/pi"; the same binary
+#         launched with a rewritten argv[0] (`bash -c 'exec -a pi /bin/bash -c <loop>'`) answers comm
+#         "bash", argv[0] "pi" -- so the name test has to read both fields, or a relabelled launcher running
+#         this very loop reads as engine: down.
 #       - state directory: PI_SUPERAGENT_STATE in the process's own environment, because the live router's
 #         argv is a padded "pi" with no path in it (measured on the live router, 2026-11-23), and role
 #     PI_SUPERAGENT_ROLE=router beside it. Both are load-bearing together: the router's tab shell (comm=sh)

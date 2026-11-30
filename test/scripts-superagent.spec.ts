@@ -33,11 +33,11 @@ const portFree = () => vi.waitFor(() => new Promise<void>((resolve, reject) => {
 }), { timeout: 5000 })
 
 let state: string, herdrDir: string
-// The engine probe needs a process it can name, so the pilot is a copy of /bin/sleep at a path named `pi`:
-// without it every `started()` here is a tab with no engine behind it, which `status` calls code 2.
+// Pilot: a copy of the shell at a path named `pi`, the process the engine probe names; without it every `started()`
+// is a tab with no engine (code 2). Not /bin/sleep: ubuntu-latest's is the multi-call uutils binary, dead at `pi 600`.
 const pilotDir = mkdtempSync(join(tmpdir(), 'pi-sa-pilot-'))
 const PILOT = join(pilotDir, 'pi')
-copyFileSync('/bin/sleep', PILOT)
+copyFileSync('/bin/bash', PILOT)
 // Every run of this file takes its env through here, so a case that needs its own setting says so in one
 // place — and so the guard's cases can run the same command from a binary of their choosing.
 const envFor = (extra: Record<string, string> = {}) => ({
@@ -66,7 +66,7 @@ beforeEach(() => {
   for (const key of Object.keys(process.env)) if (key.startsWith('PI_SUPERAGENT_GITHUB')) delete process.env[key]
 })
 afterAll(() => {
-  // The fixture's engine names itself only in the file it records, and a `sleep 600` left per case is a leak.
+  // The fixture's engine names itself only in the file it records, and a live shell left per case is a leak.
   for (const d of dirs) {
     try { process.kill(Number(readFileSync(join(d, 'herdr', 'engine.pid'), 'utf8')), 'SIGKILL') } catch { /* never started */ }
     rmSync(d, { recursive: true, force: true })

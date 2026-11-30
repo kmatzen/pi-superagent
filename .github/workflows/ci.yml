@@ -16,31 +16,6 @@ jobs:
       # silently, which is how the integration was only ever proven by hand at publish time (audit 2026-11-11).
       - run: npm install -g @earendil-works/pi-coding-agent
       - run: npx tsc --noEmit
-      # Temporary, issue #160: the runner's own /proc numbers for an engine-shaped process, which no Linux box
-      # that reads /proc/<pid>/environ has reproduced. Drop this step when #160 closes.
-      - name: /proc probe for the engine scan (issue #160)
-        run: |
-          set -u
-          root="$(mktemp -d)"; S="$root/state"; H="$root/herdr"
-          mkdir -p "$S/bin" "$H"; cp /bin/sleep "$S/bin/pi"
-          export PI_SUPERAGENT_STATE="$S" FAKE_HERDR_DIR="$H"
-          export PI_SUPERAGENT_HERDR="$GITHUB_WORKSPACE/test/fixtures/fake-herdr" FAKE_HERDR_ENGINE="$S/bin/pi"
-          chmod +x "$PI_SUPERAGENT_HERDR"
-          "$PI_SUPERAGENT_HERDR" workspace create --label superagent --cwd "$S" --no-focus >/dev/null
-          "$PI_SUPERAGENT_HERDR" tab create --workspace w1 --cwd "$S" --label engine --no-focus >/dev/null
-          "$PI_SUPERAGENT_HERDR" agent start superagent --kind pi --pane w1:p1 >/dev/null
-          P="$(cat "$H/engine.pid")"
-          echo "probe: kernel=$(uname -r) yama=$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo none) lsm=$(cat /sys/kernel/security/lsm 2>/dev/null || echo none) user=$(id -un)"
-          echo "probe: tmpdir=${TMPDIR:-unset} state=$S"
-          echo "probe: comm=[$(cat /proc/$P/comm 2>&1)]"
-          echo "probe: argv0=[$(tr '\0' '\n' < /proc/$P/cmdline 2>/dev/null | head -1)]"
-          echo "probe: environ_bytes=$(wc -c < "/proc/$P/environ" 2>/dev/null || echo unreadable) mode=$(stat -c '%a:%U' "/proc/$P/environ" 2>&1)"
-          echo "probe: environ_sa=[$(tr '\0' '\n' < "/proc/$P/environ" 2>/dev/null | grep '^PI_SUPERAGENT_' | tr '\n' ' ')]"
-          echo "probe: exe=[$(readlink "/proc/$P/exe" 2>&1)]"
-          echo "probe: ps_eww=[$(ps eww -p "$P" -o command= 2>&1 | head -c 200)]"
-          echo "probe: status=$(PI_SUPERAGENT_PANEL_PORT=39467 scripts/superagent status 2>&1 | head -2 | tr '\n' '|')"
-          kill -KILL "$P" 2>/dev/null
-          rm -rf "$root"
       - run: npx vitest run
   # About 17 minutes: nightly and on demand, so the private repo's Actions minutes last the month.
   formal:
