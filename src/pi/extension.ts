@@ -24,6 +24,7 @@ import { PiExecutor } from './executor.ts'
 import { renderCandidateFor, SessionAssessor, type SessionPilot } from './assessor.ts'
 import { openJudge, type Judge } from './judge.ts'
 import { openLog } from './log.ts'
+import { armRouterSignals } from './signal-guard.ts'
 import { openWorkerView } from './worker-view.ts'
 import { herdrCli, type Herdr } from './herdr.ts'
 import { HerdrWorkers } from './herdr-workers.ts'
@@ -2934,12 +2935,22 @@ export default function superagent(pi: PiLike): void {
   // `ready` is what `superagent start` waits for: a session that has booted is not yet a router that
   // listens, and the health check must not report 0 between the two.
   writeFileSync(`${config.dataDir}/ready`, JSON.stringify({ at: new Date().toISOString(), githubRepo: config.githubRepo ?? null }))
-  // pi emits this before /reload loads the new copy, so the reloaded router may claim the process again.
-  pi.on('session_shutdown', () => {
+  const log = openLog(config.dataDir)
+  // A worker shares this uid, so its `kill` reaches the engine: the guard answers it, not the brief.
+  const disarmSignals = armRouterSignals({
+    stateDir: config.dataDir,
+    log: (event, fields) => log.line('warn', event, fields),
+    onStop: () => { shutDown('stop-marker'); process.exit(0) },
+  })
+  const shutDown = (why: string): void => {
+    log.line('info', `router.shutdown.${why}`, { pid: process.pid })
+    disarmSignals()
     running.stop()
     host[ACTIVE] = false
     rmSync(`${config.dataDir}/ready`, { force: true })
-  })
+  }
+  // pi emits this before /reload loads the new copy, so the reloaded router may claim the process again.
+  pi.on('session_shutdown', () => shutDown('session-shutdown'))
 }
 
 export type { RouterConfig }
