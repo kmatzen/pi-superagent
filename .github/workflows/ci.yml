@@ -16,7 +16,8 @@ jobs:
       # silently, which is how the integration was only ever proven by hand at publish time (audit 2026-11-11).
       - run: npm install -g @earendil-works/pi-coding-agent
       - run: npx tsc --noEmit
-      - run: npx vitest run
+      # 4 forks on the runner's 4 cores stall the main thread past vitest's fixed rpc timeout once the engine suites run: runs 46549408215, 46551143114 and 46551961365 passed 971 tests, then exited 1.
+      - run: npx vitest run --maxWorkers=2
   # About 17 minutes: nightly and on demand, so the private repo's Actions minutes last the month.
   formal:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
