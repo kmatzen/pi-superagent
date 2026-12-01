@@ -71,6 +71,11 @@ const waitDead = (pid: number, ms = 10_000) => {
 const calls = () => (existsSync(join(herdrDir, 'calls')) ? readFileSync(join(herdrDir, 'calls'), 'utf8') : '')
 const tabCreates = () => (calls().match(/tab create/g) ?? []).length
 
+// The pilot backgrounds a sleep and leads its own group: a pid-only kill leaves the sleep holding the fork's stdout, which starves vitest's worker into "Timeout calling onTaskUpdate".
+const killGroup = (pid: number, sig: 'SIGTERM' | 'SIGKILL') => {
+  try { process.kill(-pid, sig) } catch { try { process.kill(pid, sig) } catch { /* gone */ } }
+}
+
 beforeEach(() => {
   const root = mkdtempSync(join(tmpdir(), 'pi-sa-engine-')); dirs.push(root)
   state = join(root, 'state'); herdrDir = join(root, 'herdr')
@@ -80,10 +85,10 @@ beforeEach(() => {
 })
 
 afterAll(() => {
-  for (const pid of pids) { for (const sig of ['SIGTERM', 'SIGKILL'] as const) { try { process.kill(pid, sig) } catch { /* gone */ } } }
+  for (const pid of pids) { killGroup(pid, 'SIGTERM'); killGroup(pid, 'SIGKILL') }
   // The fixture's engine pid lives only in the file it records, and leaving it runs a shell per test.
   for (const d of dirs) {
-    try { process.kill(Number(readFileSync(join(d, 'herdr', 'engine.pid'), 'utf8')), 'SIGKILL') } catch { /* never started */ }
+    try { killGroup(Number(readFileSync(join(d, 'herdr', 'engine.pid'), 'utf8')), 'SIGKILL') } catch { /* never started */ }
     rmSync(d, { recursive: true, force: true })
   }
 })

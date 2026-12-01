@@ -26,10 +26,12 @@ printf '%s\n' "$*" >> "$DIR/calls"
 fail() { printf '{"error":{"code":"%s","message":"%s"}}\n' "$1" "$2" >&2; exit 1; }
 [ -n "${FAKE_HERDR_DOWN:-}" ] && fail server_unreachable "no herdr server"
 arg() { local want="$1"; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { echo "$2"; return; }; shift; done; }
+sig() { local s="$1" e="$2"; kill -"$s" -"$e" 2>/dev/null || kill -"$s" "$e" 2>/dev/null || true; }
 die_engine() {
   [ -f "$DIR/engine.pid" ] || return 0
   local e; e="$(cat "$DIR/engine.pid")"
-  { kill -TERM "$e" 2>/dev/null; sleep 0.3; kill -KILL "$e" 2>/dev/null; } || true
+  # The pilot is a shell with a backgrounded sleep: a pid-only kill leaves that sleep holding the fork's stdout.
+  sig TERM "$e"; sleep 0.3; sig KILL "$e"
   rm -f "$DIR/engine.pid"
 }
 
