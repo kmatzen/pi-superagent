@@ -3,7 +3,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createServer, type AddressInfo } from 'node:net'
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const dirs: string[] = []
 const SCRIPT = join(import.meta.dirname, '..', 'scripts', 'superagent')
@@ -65,12 +65,21 @@ beforeEach(() => {
   mkdirSync(state, { recursive: true }); mkdirSync(herdrDir, { recursive: true })
   for (const key of Object.keys(process.env)) if (key.startsWith('PI_SUPERAGENT_GITHUB')) delete process.env[key]
 })
-afterAll(() => {
-  // The fixture's engine names itself only in the file it records, and a live shell left per case is a leak.
+// The pilot leads its own group and backgrounds a sleep: the group is the pilot, a pid-only kill leaves the sleep.
+const killGroup = (pid: number, sig: 'SIGTERM' | 'SIGKILL') => {
+  try { process.kill(-pid, sig) } catch { try { process.kill(pid, sig) } catch { /* gone */ } }
+}
+const killEngines = (dirs: string[]) => {
   for (const d of dirs) {
-    try { process.kill(Number(readFileSync(join(d, 'herdr', 'engine.pid'), 'utf8')), 'SIGKILL') } catch { /* never started */ }
-    rmSync(d, { recursive: true, force: true })
+    try { killGroup(Number(readFileSync(join(d, 'herdr', 'engine.pid'), 'utf8')), 'SIGKILL') } catch { /* never started */ }
   }
+}
+
+// Each `start` leaves a pilot: cleaning up only in afterAll leaves a shell and a sleep per case on the runner's 4 cores.
+afterEach(() => killEngines(dirs))
+afterAll(() => {
+  killEngines(dirs)
+  for (const d of dirs) rmSync(d, { recursive: true, force: true })
   rmSync(pilotDir, { recursive: true, force: true })
 })
 

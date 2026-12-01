@@ -85,10 +85,12 @@ case "$1 $2" in
       # the stale-panel.pid fault the probe defends against. pi writes this file when its panel binds.
       # The loop is what keeps the pilot alive: a plain `sleep` would replace it and rename the process, and
       # `sleep & wait` (not `sleep`) so a trapped SIGTERM lands at once instead of after the child returns.
+      # 3600, not 10: a suite leaves dozens of pilots alive, and a wake-up per pilot every 10s is load the
+      # 4-core runner spends on fixtures instead of on the main thread that has a 60s reply window to keep.
       local_detach=(); command -v setsid >/dev/null 2>&1 && local_detach=(setsid)   # macOS has no setsid(1)
       "${local_detach[@]}" sh -c 'echo "$$" > "$2"; [ -n "$3" ] && echo "$$" > "$3"; exec env PI_SUPERAGENT_ROLE=router "$1" -c "$4"' \
         sh "$FAKE_HERDR_ENGINE" "$DIR/engine.pid" "${PI_SUPERAGENT_STATE:+${PI_SUPERAGENT_STATE%/}/panel.pid}" \
-        'trap "exit" TERM INT; while :; do sleep 10 & wait; done' \
+        'trap "exit" TERM INT; while :; do sleep 3600 & wait; done' \
         > "$DIR/engine.log" 2>&1 < /dev/null &
       for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$DIR/engine.pid" ] && break; sleep 0.1; done
       # A pilot that dies at launch left 42 cases reading `engine: down` on the runner with nothing to say why,
