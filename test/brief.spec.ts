@@ -25,6 +25,10 @@ describe('the worker brief', () => {
       .toMatch(/Someone always watches what you start[\s\S]*report waiting\s+with wakeInMinutes/)
     expect(briefFor({ id: 'T2', title: 'close', channels: [] } as unknown as Ticket, '/wt/T2'), 'the router closes the issue')
       .toMatch(/Never write a closing keyword for this ticket's issue[\s\S]*Write "Part of"/)
+    expect(briefFor({ id: 'T2', title: 'signals', channels: [] } as unknown as Ticket, '/wt/T2'), 'a worker may not end the router it did not start')
+      .toMatch(/Signal only a process you started in this run[\s\S]*never pkill a process by name/)
+    expect(briefFor({ id: 'T2', title: 'state dir', channels: [] } as unknown as Ticket, '/wt/T2'), 'the live state directory is not the worker\'s to drive')
+      .toMatch(/never run superagent status,[\s\S]*start, stop, restart or remedy against it/)
   })
 })
 
