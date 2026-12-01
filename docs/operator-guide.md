@@ -124,14 +124,20 @@ In a checkout, the same script is `scripts/superagent`.
 
 A third failure shows up in neither word: the **judge** — the headless session that decides every new request —
 takes a prompt and starts no run. Measured 2026-11-25: 182 prompts, 80 runs, 69 settles, and triage decided
-nothing for 47 minutes with `engine: up` the whole time. The router now probes the judge with its first prompt;
-a session that starts no run inside `PI_SUPERAGENT_JUDGE_READY_MS` (120 s) is disposed, its evals are re-asked,
-and judgements go to the operator pane until `superagent restart` opens a fresh session. A judge that was
-healthy and stops deciding fails `status` with a `judge` part (`no decision for 47 min while 6 eval(s) were
-delivered`), puts the age of the last decision in `health.json` and on the panel as `lastDecisionAgeSec`, writes
-`judge.stalled` to `engine.log` every five minutes, and posts one board comment per day. That part is a 4, so
-`remedy` leaves it alone and the comment names the fix: `superagent restart`. A quiet board never raises it —
-deliveries with no decision behind them are what it measures. `start` also closes the tabs a dead pi left
+nothing for 47 minutes with `engine: up` the whole time. Every prompt the judge takes is watched for the run it
+owes: a session that starts none inside `PI_SUPERAGENT_JUDGE_READY_MS` (120 s) is disposed, its evals are
+re-asked, and the router opens a fresh session in its place — its own form of `superagent restart`, three attempts
+per healthy run. Only when those are spent do judgements fall back to the operator pane, and `superagent restart`
+is the last resort.
+
+The stall a person hears about is measured on the request, not the clock: the oldest eval the judge owes an answer
+to. Past `PI_SUPERAGENT_JUDGE_STALL_MS` (15 min) it fails `status` with a `judge` part (`no answer for 47 min
+on 6 eval(s) the judge owes`), publishes `unansweredAgeSec` and `lastDecisionAgeSec` in `health.json` and on the
+panel, writes `judge.stalled` to `engine.log` every five minutes, reaps and reopens the session, and posts one
+board comment per day. That part is a 4, so `remedy` leaves it alone. A quiet board never raises it: an idle fleet
+has no unanswered eval at any age, whatever the age of its last decision says — the old rule read that age, and a
+board idle for 26 minutes raised the alarm in the tick its first new eval arrived, 44 s before the judge answered
+it (agent-inbox#1281). `start` also closes the tabs a dead pi left
 behind: 10 labelled `engine` with no pi in them survived the restart that day, and each `start` added one.
 
 Settings live in `~/.pi/superagent/config.env`. [`config.example.env`](../config.example.env), shipped

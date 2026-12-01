@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { Engine, MemoryRepositories, type Candidate, type OutboundMessage, type Policy } from '../src/core/index.ts'
+import { Engine, MemoryRepositories, UserError, type Candidate, type OutboundMessage, type Policy } from '../src/core/index.ts'
 import { SessionAssessor, renderCandidate, renderCandidateFor, type SessionPilot } from '../src/pi/assessor.ts'
 import type { Trigger } from '../src/core/index.ts'
 
@@ -87,6 +87,41 @@ describe('SessionAssessor', () => {
     f.tick(60)
     f.tick(60)
     expect(f.assessor.waiting()).toHaveLength(0)
+  })
+
+  it('an answer the engine refuses still frees the slot: a refused verdict is not a permanent jam', () => {
+    // The one in-flight slot is the assessor's whole capacity. Left held by a refusal — a replaced eval, an
+    // inferred accept on unnamed rules — every later candidate queues behind it forever (#1281).
+    const delivered: string[] = []
+    const engine = { decide: () => { throw new UserError('notExplicit') }, candidateDelivered: () => {} }
+    const assessor = new SessionAssessor(() => engine as never, { deliver: (_t, m) => { delivered.push(m.evalId) } })
+    const candidate = (id: string): Candidate => ({
+      evalId: id, policyVersion: 'v1', strength: 'explicit', thread: { key: `github:#${id}` },
+      triggers: [{ id: `github:#${id}:abc`, source: 'github', threads: [{ source: 'github', id: `#${id}` }],
+        actor: { source: 'github', id: 'octocat' }, human: true, at: '2026-11-05T09:00:00Z', text: 'work',
+        channel: { source: 'github', thread: `#${id}`, address: { issue: id } }, meta: {} }], tickets: [],
+    }) as never
+    assessor.request(candidate('e1'))
+    assessor.request(candidate('e2'))
+    expect(delivered).toEqual(['e1'])
+    expect(() => assessor.decide('e1', { kind: 'accept', title: 't', scope: 's', reason: 'r' })).toThrow(/explicit requests/)
+    expect(delivered, 'the next ask goes out on the freed slot').toEqual(['e1', 'e2'])
+    expect(assessor.inFlightEval).toBe('e2')
+  })
+
+  it('a delivery that throws frees the slot, says so, and does not cascade', () => {
+    const stuck: Array<{ where: string; eval: string }> = []
+    const assessor = new SessionAssessor(() => ({ candidateDelivered: () => {} }) as never,
+      { deliver: () => { throw new Error('no session') } },
+      { onStuck: (where, evalId) => { stuck.push({ where, eval: evalId }) } })
+    const candidate = (id: string): Candidate => ({ evalId: id, policyVersion: 'v1', strength: 'explicit',
+      thread: { key: `github:#${id}` }, triggers: [{ id: id, actor: { source: 'github', id: 'octocat' }, human: true,
+        at: '2026-11-05T09:00:00Z', text: 'work', meta: {} }], tickets: [] }) as never
+    assessor.request(candidate('e1'))
+    expect(stuck).toEqual([{ where: 'deliver', eval: 'e1' }])
+    expect(assessor.inFlightEval, 'the queue is free for the next ask').toBeNull()
+    assessor.request(candidate('e2'))
+    expect(stuck, 'the second ask is tried too, and reported on its own').toHaveLength(2)
   })
 
   it('waiting() names the eval the panel should put in front of a person', () => {

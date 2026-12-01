@@ -69,7 +69,7 @@ export interface RouterConfig {
    * open; past it the session is wedged, so its evals go back for a retry and its tab is reaped.
    */
   judgeReadyMs?: number
-  /** No decision for this long while evals keep arriving is a stalled judge (default 15 min). */
+  /** An eval the judge owes an answer to, unanswered this long, is a stalled judge (default 15 min). */
   judgeStallMs?: number
   /** How often one judge stall is repeated into the log and the board. Default 5 min. */
   judgeStallReportMs?: number
