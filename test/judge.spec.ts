@@ -18,9 +18,10 @@ interface FakeSession {
   [key: string]: unknown
 }
 
-/** A judge session that answers what it is told to: `starts` decides whether a prompt ever becomes a run. */
-function fakeSdk(over: { starts?: boolean; hangs?: boolean } = {}) {
+/** A judge session that answers what it is told to: `starts` = prompts that become runs (a number = a session that goes deaf). */
+function fakeSdk(over: { starts?: boolean | number; hangs?: boolean } = {}) {
   const sessions: FakeSession[] = []
+  const runs = typeof over.starts === 'number' ? over.starts : over.starts ? Number.POSITIVE_INFINITY : 0
   const sdk = {
     createAgentSession: async () => {
       if (over.hangs) return new Promise<{ session: never }>(() => {})
@@ -29,7 +30,7 @@ function fakeSdk(over: { starts?: boolean; hangs?: boolean } = {}) {
         sessionId: `judge-${sessions.length + 1}`, prompts: [], disposed: false,
         prompt: async (text: string) => {
           session.prompts.push(text)
-          if (over.starts) for (const l of listeners) l({ type: 'agent_start' })
+          if (session.prompts.length <= runs) for (const l of listeners) l({ type: 'agent_start' })
         },
         subscribe: (l: (event: { type: string }) => void) => { listeners.push(l); return () => {} },
         abort: () => {},
@@ -85,6 +86,38 @@ describe('the judge readiness probe', () => {
     expect(judge.ready).toBe(true)
     expect(sessions[0]!.prompts).toEqual(['Assess eval e1', 'Assess eval e2'])
     expect(logOf(dir)).toMatch(/judge\.ready session=judge-1/)
+  })
+
+  it('a session that goes deaf after its first run fails the same probe, and is fed nothing more', async () => {
+    // Measured 2026-11-30 22:18 (#1281): 2 prompts fed, 1 run started, 1 eval delivered with no verdict, at
+    // `ready=true, wedged=false` — the probe retired at the first run and never looked again.
+    const dir = tmp()
+    const { sdk, sessions } = fakeSdk({ starts: 1 })
+    const unready: string[] = []
+    const judge = await openJudge(sdk, { cwd: dir, tools: [], log: openLog(dir), readyTimeoutMs: 40, onUnready: r => unready.push(r) })
+    judge.prompt('Assess eval e1')
+    await until(() => judge.ready)
+    sessions[0]!.emit('agent_end')
+    judge.prompt('Assess eval e2')
+    await until(() => unready.length > 0)
+    expect(unready, 'the run a prompt is owed is the probe, at any age of the session').toHaveLength(1)
+    expect(judge.wedged).toBe(true)
+    judge.prompt('Assess eval e3')
+    expect(sessions[0]!.prompts, 'a deaf session is fed nothing more').toEqual(['Assess eval e1', 'Assess eval e2'])
+    expect(logOf(dir)).toMatch(/judge\.unready session=judge-1 ms=40 prompts=2 runs=1/)
+  })
+
+  it('a prompt steered into a live turn is not a wedge: it is watched from the end of that turn', async () => {
+    // A 59-minute judge turn is measured: watching a prompt that a live turn already holds would reap a busy judge.
+    const dir = tmp()
+    const { sdk } = fakeSdk({ starts: true })
+    const unready: string[] = []
+    const judge = await openJudge(sdk, { cwd: dir, tools: [], log: openLog(dir), readyTimeoutMs: 30, onUnready: r => unready.push(r) })
+    judge.prompt('Assess eval e1')
+    await settle()
+    judge.prompt('Assess eval e2')
+    await new Promise(resolve => setTimeout(resolve, 80))
+    expect(unready, 'the session is on a run, so nothing is overdue').toEqual([])
   })
 
   it('an open that never answers is a failed open, not a judge that owns the process for its life', async () => {

@@ -19,6 +19,8 @@ export interface AssessorOptions {
    * of truth: a new trigger id on the thread is a new question and goes to the judge.
    */
   memo?: { get(key: string): string | undefined; set(key: string, reason: string): void }
+  /** Where a delivery or an answer threw. The slot is freed either way; this only says so in the log. */
+  onStuck?: (where: 'deliver' | 'decide', evalId: string, error: unknown) => void
 }
 
 /** What a judge sees is the trigger set and the strength; that is what an answer belongs to. */
@@ -91,8 +93,14 @@ export class SessionAssessor implements Assessor {
 
   private send(candidate: Candidate): void {
     this.inFlight = candidate.evalId
-    this.pilot.deliver(this.options.render?.(candidate) ?? renderCandidate(candidate), { evalId: candidate.evalId })
-    this.engine().candidateDelivered(candidate.evalId)
+    try {
+      this.pilot.deliver(this.options.render?.(candidate) ?? renderCandidate(candidate), { evalId: candidate.evalId })
+      this.engine().candidateDelivered(candidate.evalId)
+    } catch (error) {
+      // Left held, this slot jams every later candidate behind it, and an undelivered eval has no deadline to expire on.
+      this.options.onStuck?.('deliver', candidate.evalId, error)
+      this.release(candidate.evalId)
+    }
   }
 
   /** The next question goes out only after the current one is answered, so a turn carries one eval. */
@@ -121,8 +129,15 @@ export class SessionAssessor implements Assessor {
     const trigger = candidate.triggers[0]
     if (!trigger) throw new UserError('notAdmissible', { reason: 'this eval carries no trigger' })
     if (this.options.memo && outcome.kind === 'ignore') this.options.memo.set(memoKey(candidate), typeof outcome.reason === 'string' ? outcome.reason : 'the same triggers were ignored before')
-    this.engine().decide(trigger.id, { ...outcome, evalId })
-    if (this.inFlight === evalId) { this.inFlight = null; this.drain() }
+    // The answer is spent whether the engine takes it or refuses it; rethrow the refusal, free the slot on the way out.
+    try {
+      this.engine().decide(trigger.id, { ...outcome, evalId })
+    } catch (error) {
+      this.options.onStuck?.('decide', evalId, error)
+      throw error
+    } finally {
+      this.release(evalId)
+    }
   }
 
   /** The panel's waiting list: who has not answered, and how big the ask is. */

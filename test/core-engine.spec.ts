@@ -143,6 +143,19 @@ describe('eval', () => {
     expect(h.repo.threads.get('chat:t1')).toMatchObject({ evaluating: { id: evalId }, subscriptions: [] })
     expect(h.outbox).toEqual([])
   })
+  it('expires an Eval whose candidate was never sent, so a stuck assessor cannot hold a Thread for the life of the process', () => {
+    // #1281: an Eval that is never delivered has no delivery deadline, and the assessor's one in-flight slot can
+    // be left held by a throw. 15 minutes is far past a real queue (~15 s an ask, 41 measured), and under it.
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const evalId = h.requests[0]!.evalId
+    h.tick(14 * 60); h.pump()
+    expect(h.engine.candidate('1')?.evalId, 'a queued candidate is not a jam').toBe(evalId)
+    h.tick(61); h.pump()
+    expect(h.assessor.release, 'the slot is freed, so the assessor asks again').toHaveBeenCalledWith(evalId)
+    expect(h.requests.map(item => item.triggers.map(each => each.id)), 'and the Trigger is asked again').toEqual([['1'], ['1']])
+  })
+
   it('records unavailable when the policy version changed during assessment', async () => {
     const h = harness()
     h.engine.receive(trigger('1')); h.pump()

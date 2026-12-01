@@ -17,6 +17,8 @@ const reasonOf = (reason: string | Reason): Reason[] => [typeof reason === 'stri
 const stronger = (a: Strength, b: Strength): Strength => a === 'explicit' || b === 'explicit' ? 'explicit' : 'inferred'
 /** How many times in a row an expired Eval queues its Triggers again before it is recorded unavailable. */
 const REQUEUES = 2
+/** An Eval's candidate costs ~15 s to send and its queue is one slot deep, so a long queue drains in minutes: past this, it is a leaked slot. */
+const UNDELIVERED_MS = 15 * 60_000
 /** The outcomes an Eval can end with. Anything else is a malformed answer, never an accept. */
 const OUTCOME_KINDS: ReadonlySet<string> = new Set(['accept', 'ignore', 'stop', 'unavailable'])
 
@@ -32,7 +34,7 @@ export class Evals extends EnginePart {
   /**
    * Expire a Thread's Eval past its deadline (see `expire`), unless processing is paused: then the Eval notes when the
    * processing pause began, and once processing resumes its deadline moves forward by the pause's length. An Eval whose
-   * candidate has not reached the assessor's Session does not expire.
+   * candidate has not reached the assessor's Session gets `UNDELIVERED_MS` to be sent, and expires as a jam after it.
    */
   due(thread: Thread, policy: Policy): void {
     const evaluation = thread.evaluating
@@ -43,6 +45,7 @@ export class Evals extends EnginePart {
       evaluation.deadline = new Date(Date.parse(evaluation.deadline) + Date.parse(now) - Date.parse(evaluation.pausedAt)).toISOString()
       delete evaluation.pausedAt
     } else if (evaluation.delivered && evaluation.deadline <= now) { this.expire(thread); return }
+    else if (!evaluation.delivered && new Date(Date.parse(evaluation.startedAt) + UNDELIVERED_MS).toISOString() <= now) { this.expire(thread); return }
     else return
     this.repo.threads.save(thread)
   }

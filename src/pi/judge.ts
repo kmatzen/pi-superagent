@@ -60,32 +60,36 @@ export async function openJudge(sdk: SdkSurface, options: JudgeOptions): Promise
   let ready = false
   let wedged = false
   let prompts = 0
+  let runs = 0
   let probe: NodeJS.Timeout | undefined
   const stopProbe = (): void => { if (probe) { clearTimeout(probe); probe = undefined } }
-  // The first run is the only readiness a headless session proves without spending a turn on a dummy prompt.
+  // Every prompt is owed a run, for the session's whole life: the old probe retired at the first run, and a judge
+  // deaf after it took prompts forever (#1281). Watched from a turn's `agent_end`, so a busy judge is not a dead one.
   const armProbe = (): void => {
-    if (ready || wedged || probe) return
+    if (wedged || probe || run !== null || prompts <= runs) return
     probe = setTimeout(() => {
       probe = undefined
-      if (ready || wedged) return
+      if (wedged) return
       wedged = true
-      options.log.line('error', 'judge.unready', { session: session.sessionId, ms: limit, prompts })
-      options.onUnready?.(`no run within ${limit} ms of its first prompt (${prompts} prompt(s) delivered)`)
+      options.log.line('error', 'judge.unready', { session: session.sessionId, ms: limit, prompts, runs })
+      options.onUnready?.(`no run within ${limit} ms of a prompt (${prompts} prompt(s) delivered, ${runs} run(s) started)`)
     }, limit)
     probe.unref?.()
   }
   session.subscribe(event => {
     if (event.type === 'agent_start') {
       run = Date.now()
+      runs += 1
+      stopProbe()
       if (!ready) {
         ready = true
-        stopProbe()
         options.log.line('info', 'judge.ready', { session: session.sessionId, ms: Date.now() - started })
       }
     }
     if (event.type === 'agent_end') {
       options.log.line('info', 'judge.run_end', { ms: run ? Date.now() - run : -1 })
       run = null
+      armProbe()
       options.onActivity?.('run_end')
     }
     if (event.type === 'agent_settled') {

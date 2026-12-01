@@ -3359,7 +3359,7 @@ describe('the judge wedges (agent-inbox#1022)', () => {
 
     const health = JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8'))
     expect(health.judge.state).toBe('error')
-    expect(health.judge.detail).toMatch(/no decision for \d+ min while \d+ eval\(s\) were delivered/)
+    expect(health.judge.detail).toMatch(/no answer for \d+ min on \d+ eval\(s\) the judge owes/)
     expect(typeof health.judge.lastDecisionAgeSec, 'the stall as one number').toBe('number')
     expect(health.judge.lastDecisionAgeSec).toBeGreaterThanOrEqual(0)
 
@@ -3389,6 +3389,45 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     const health = JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge
     expect(health.state, 'the age is published every beat, so the alarm is not the only way to see it').toBe('ok')
     expect(typeof health.lastDecisionAgeSec).toBe('number')
+  })
+
+  it('a quiet board handed one fresh eval is not a stalled judge (agent-inbox#1281)', async () => {
+    // Measured 2026-11-30: the last decision was 26 minutes old and there was nothing to judge for all of it. The
+    // first new eval landed at 22:18:56.787; the alarm fired at 22:18:57.044, on the rule "the last decision is
+    // old, and something was delivered since". The judge answered it 44 s later. The issue it filed is this test.
+    const f = fixture(true, undefined, undefined, undefined, { judgeStallMs: 250, judgeStallReportMs: 200 })
+    f.addComment('1281', 'octocat', 'rotate the staging keys tonight')
+    await f.running.tick()
+    await settle()
+    f.decide('accept')
+    await f.running.tick()
+    await new Promise(resolve => setTimeout(resolve, 600))
+    f.addComment('1282', 'octocat', 'and rotate the production keys too', '2026-11-05T09:20:00Z')
+    await f.running.tick()
+    await settle()
+    await f.running.tick()
+    const log = readFileSync(join(f.dir, 'engine.log'), 'utf8')
+    expect(log, 'the age of the last decision is not the judge being behind').not.toMatch(/judge\.stalled/)
+    expect(f.created, 'and no alarm reaches the board, which is how this ticket began').toHaveLength(0)
+    const health = JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge
+    expect(health.state).toBe('ok')
+    expect(health.unansweredAgeSec, 'what is published is the age of the answer the judge owes').toBeLessThan(5)
+  })
+
+  it('a judge that is owed an answer and gives none is recovered by the router, not only announced', async () => {
+    const f = fixture(true, undefined, undefined, undefined, { judgeStallMs: 250, judgeStallReportMs: 200 })
+    f.addComment('1283', 'octocat', 'rotate the staging keys tonight')
+    await f.running.tick()
+    await settle()
+    // The eval is delivered and nobody answers it: that, and not a quiet board, is the stall.
+    await until(() => /judge\.stalled/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')), 3000)
+    const log = readFileSync(join(f.dir, 'engine.log'), 'utf8')
+    expect(log, 'the alarm names the owed answer and its age').toMatch(/judge\.stalled.*unansweredSec=\d+ unanswered=1/)
+    expect(log, 'the router runs its own restart before asking a person to run one').toMatch(/judge\.reaped reason="no answer for [\d.]+ min on 1 eval\(s\)"/)
+    expect(log).toMatch(/judge\.reopen attempt=1/)
+    const health = JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge
+    expect(health.state).toBe('error')
+    expect(health.unanswered, 'the panel reads the same measurement the alarm does').toBeGreaterThanOrEqual(1)
   })
 
   it('the alert goes to the named issue, and one stall is one alert per day', async () => {
