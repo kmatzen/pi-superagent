@@ -13,6 +13,13 @@
 # `remedy` is that mapping as a command, for the job that runs on a schedule, and it exits with the code the
 # router reports AFTER the remedy: 0 recovered, 1 the remedy did not bring the router back. Each code keeps one
 # meaning, so a scheduled check can act on it without reading prose.
+#
+# Two more codes, both from the fault where a worker's probe killed the live router (2026-11-30, 5 minutes down):
+#   77 a worker session asked to drive the live state directory -> the mandate's rule 3, enforced in the script
+# The router itself refuses SIGTERM/SIGHUP/SIGQUIT (src/pi/signal-guard.ts) unless this file's own `stop` wrote
+# the stop marker first, which is why `stop` writes $STATE/stopped before it signals anything, and why the
+# one-minute health job (systemd/superagent-router-watch.timer, launchd/ on macOS) is what brings back a router
+# that met a SIGKILL, the one signal no process can refuse.
 set -uo pipefail
 
 usage() { echo "usage: superagent [--session NAME] [--state DIR] [--respect-stop] [--allow-dirty] {init OWNER/REPO|start|stop|stop-ticket ID [REASON]|abandon-pull ID THREAD [REASON]|restart|status|remedy|backup}"; }
@@ -141,6 +148,27 @@ if [ "$CMD" = init ]; then
   exit 0
 fi
 mkdir -p "$STATE" "$WORKTREES"
+
+# ---- a worker may not drive the router it runs under -------------------------------------------------
+# The brief tells a worker to signal only what it started, and a brief is not a block: a worker session runs as
+# this same uid, so the kernel answers its `kill` and its `superagent stop` the same way it answers the
+# operator's. The state directory in a worker's own environment is the live one — the router that started it —
+# so naming that directory is the tell, and the verbs that change anything are refused here (exit 77).
+# A directory this run made (`--state "$TMPDIR/router-test"`) stays allowed, which is how a test drives a router.
+worker_refusal() {
+  [ "${PI_SUPERAGENT_ROLE:-}" = worker ] || return 0
+  local live="${PI_SUPERAGENT_STATE:-$HOME/.pi/superagent}"
+  case "$live" in ??*/) live="${live%/}" ;; esac
+  [ "$STATE" = "$live" ] || return 0
+  case "$CMD" in
+    start|stop|restart|remedy|status|backup|stop-ticket|abandon-pull)
+      echo "refused: a worker session does not drive the router it runs under (here: $CMD on the live state dir $STATE)." >&2
+      echo "Signal only a process you started in this run — never one found by pgrep/ps, and never this router. To" >&2
+      echo "work with a router of your own, make one: superagent --state \"\$TMPDIR/router-test\" <verb>" >&2
+      exit 77 ;;
+  esac
+}
+worker_refusal
 
 # herdr answers in JSON; node is already a dependency of pi, so it reads the fields.
 field() { node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{let v=JSON.parse(d);for(const k of process.argv.slice(1))v=v?.[k];process.stdout.write(v==null?"":String(v))}catch{}})' "$@"; }
@@ -359,6 +387,12 @@ git_credential_guard() {
 # -- the tick block first, the other blocks second -- because the two faults want different remedies: a wedged
 # beat is cleared by a restart, an offline source is not. `node`, because health.json is JSON and a grep for
 # `"state": "error"` cannot say which block the line sits in.
+# What src/pi/signal-guard.ts recorded since this engine booted, in the one line `status` prints. "not armed"
+# means the running engine predates the guard, so the operator knows a restart is what arms it.
+guard_state() {
+  node -e 'try{const g=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(`guard: armed (pid ${g.pid}, ${g.refused} stop signal(s) refused since ${g.armedAt})`)}catch{console.log("guard: not armed (the running engine predates this build; a restart arms it)")}' "$STATE/signal-guard.json" 2>/dev/null
+}
+
 beat_and_parts() {
   [ -f "$STATE/health.json" ] || { echo "0 0"; return; }
   node -e 'const fs=require("fs");let beat=0,parts=0;try{const h=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));beat=h&&h.tick&&h.tick.state==="error"?1:0;parts=Object.keys(h||{}).filter(k=>k!=="runtime"&&k!=="tick"&&h[k]&&h[k].state==="error").length}catch{parts=1}console.log(beat,parts)' "$STATE/health.json" 2>/dev/null || echo "0 1"
@@ -585,6 +619,9 @@ status() {
   else
     signals="engine: down"
   fi
+  # The engine's own answer to a signal: a worker shares the uid, so this is the only thing that refuses its
+  # `kill`. Read from the guard's receipt, so the claim is the engine's record and not this script's hope.
+  signals="$signals; $(guard_state)"
   if [ "$tab" -eq 1 ]; then
     signals="$signals; tab: up (herdr agent $SESSION in workspace $WORKSPACE_LABEL)"
   else
