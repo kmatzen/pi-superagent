@@ -3,7 +3,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 // The engine is a process and the tab is a terminal; the measured fault (2026-11-23 19:15) is the two disagreeing.
 const dirs: string[] = []
@@ -34,14 +34,23 @@ const run = (args: string[], extra: Record<string, string> = {}) => spawnSync(SC
 })
 const out = (r: { stdout: string, stderr: string }) => r.stdout + r.stderr
 
-/** A process claiming to be this state directory's engine: `comm` = pi, plus the two naming variables. */
-const fakeEngine = (over: { state?: string, role?: string, name?: string, ignoresTerm?: boolean } = {}): number => {
+// The pilot is a copy of the shell named `pi`, so comm, argv[0] and exe all read `pi`. A copy of /bin/sleep is
+// no pilot: ubuntu-latest's is the uutils multi-call binary, and `pi 600` there names no utility and exits 1.
+const PILOT = '/bin/bash'
+const PILOT_LOOP = 'trap "exit" TERM INT; while :; do sleep 3600 & wait; done'
+
+/** A process claiming to be this state directory's engine: the pi name, plus the two naming variables. */
+const fakeEngine = (over: {
+  state?: string, role?: string, name?: string, ignoresTerm?: boolean,
+  // execPath + argv0: a launcher whose process title is not its file name, as `exec -a pi` leaves it.
+  execPath?: string, argv0?: string,
+} = {}): number => {
   const bin = join(state, 'bin'); mkdirSync(bin, { recursive: true })
   const file = join(bin, over.name ?? 'pi')
-  if (!existsSync(file)) copyFileSync(over.ignoresTerm ? '/bin/bash' : '/bin/sleep', file)
-  const args = over.ignoresTerm ? ['-c', 'trap "" TERM INT; while :; do sleep 1; done'] : ['600']
-  const child = spawn(file, args, {
-    detached: true, stdio: 'ignore',
+  if (!existsSync(file)) copyFileSync(PILOT, file)
+  const args = ['-c', over.ignoresTerm ? 'trap "" TERM INT; while :; do sleep 1; done' : PILOT_LOOP]
+  const child = spawn(over.execPath ?? file, args, {
+    detached: true, stdio: 'ignore', argv0: over.argv0,
     env: { ...cleanEnv(), PI_SUPERAGENT_ROLE: over.role ?? 'router', PI_SUPERAGENT_STATE: over.state ?? state },
   })
   pids.push(child.pid!)
@@ -53,38 +62,51 @@ const procState = (pid: number) => {
   try { return readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]?.split(' ')[0] ?? '' } catch { return '' }
 }
 const alive = (pid: number) => { try { process.kill(pid, 0) } catch { return false }; return procState(pid) !== 'Z' }
-const sleep = (ms: number) => spawnSync('sleep', [String(ms / 1000)])
-const waitDead = (pid: number, ms = 10_000) => {
+// Awaits, never spawnSync: a worker blocked in its own loop misses the fixed 60s reply window of vitest's
+// worker->main rpc, and the run dies on "Timeout calling onTaskUpdate" with all 971 tests passed (46560447063).
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+const waitDead = async (pid: number, ms = 10_000) => {
   const until = Date.now() + ms
-  while (alive(pid) && Date.now() < until) sleep(200)
+  while (alive(pid) && Date.now() < until) await sleep(100)
   return !alive(pid)
 }
 const calls = () => (existsSync(join(herdrDir, 'calls')) ? readFileSync(join(herdrDir, 'calls'), 'utf8') : '')
 const tabCreates = () => (calls().match(/tab create/g) ?? []).length
 
+const killGroup = (pid: number, sig: 'SIGTERM' | 'SIGKILL') => {
+  try { process.kill(-pid, sig) } catch { try { process.kill(pid, sig) } catch { /* gone */ } }
+}
+
+// The pilot leads its own group and backgrounds a sleep: the group is the pilot, a pid-only kill leaves the sleep.
+const killAllEngines = () => {
+  for (const pid of pids.splice(0)) { killGroup(pid, 'SIGTERM'); killGroup(pid, 'SIGKILL') }
+  // A fixture engine's pid lives only in the file it records, so a per-case kill has to read the file.
+  for (const d of dirs) {
+    try { killGroup(Number(readFileSync(join(d, 'herdr', 'engine.pid'), 'utf8')), 'SIGKILL') } catch { /* never started */ }
+  }
+}
+
 beforeEach(() => {
   const root = mkdtempSync(join(tmpdir(), 'pi-sa-engine-')); dirs.push(root)
   state = join(root, 'state'); herdrDir = join(root, 'herdr')
   mkdirSync(join(state, 'bin'), { recursive: true })
-  copyFileSync('/bin/sleep', join(state, 'bin', 'pi'))
+  copyFileSync(PILOT, join(state, 'bin', 'pi'))
   mkdirSync(herdrDir, { recursive: true })
 })
 
+// Each `start` leaves a pilot: cleaning up only in afterAll leaves a shell and a sleep per case on the runner's 4 cores.
+afterEach(killAllEngines)
+
 afterAll(() => {
-  for (const pid of pids) { for (const sig of ['SIGTERM', 'SIGKILL'] as const) { try { process.kill(pid, sig) } catch { /* gone */ } } }
-  // The fixture's engine pid lives only in the file it records, and leaving it runs a `sleep` per test.
-  for (const d of dirs) {
-    try { process.kill(Number(readFileSync(join(d, 'herdr', 'engine.pid'), 'utf8')), 'SIGKILL') } catch { /* never started */ }
-    rmSync(d, { recursive: true, force: true })
-  }
+  killAllEngines()
+  for (const d of dirs) rmSync(d, { recursive: true, force: true })
 })
 
 
-// These cases need the author's box: on a clean ubuntu-latest runner 42 of the 62 fail (run 45894229219),
-// and on a macOS box running a router, 38 fail, all of them `start` exiting 2 on a panel port that lsof
-// reports as held by nobody. Skipped on Linux with that on record: https://github.com/kmatzen/pi-superagent/issues/160
-// The second suite was `describe.skipIf(!linux)`, Linux-only, so with this gate the file runs on no platform.
-const liveEngine = describe.skipIf(process.platform === 'linux')
+// These cases were gated behind a boot probe that skipped them on Linux, where 42 of the 62 failed
+// (https://github.com/kmatzen/pi-superagent/issues/160): the /proc scan read a live engine as `engine: down`.
+// The gate is gone with the engine-identity fix in scripts/superagent, so they run on every platform now.
+const liveEngine = describe
 
 liveEngine('scripts/superagent: the engine, apart from its tab', { timeout: 30_000 }, () => {
   it('names the engine and the tab as two signals, both up', () => {
@@ -138,11 +160,11 @@ liveEngine('scripts/superagent: the engine, apart from its tab', { timeout: 30_0
     expect(tabCreates(), 'a refusal must not open the tab it refused').toBe(0)
   })
 
-  it('the health job restarts an engine that has no tab, because starting over it is the fault', () => {
+  it('the health job restarts an engine that has no tab, because starting over it is the fault', async () => {
     const pid = fakeEngine()
     const r = run(['--session', 'ghost', 'remedy'])
     expect(out(r)).toMatch(/restarting the router/)
-    expect(waitDead(pid), 'the health job stopped the engine it found').toBe(true)
+    expect(await waitDead(pid), 'the health job stopped the engine it found').toBe(true)
   })
 
   it('a start clears the stop marker its own restart wrote, so the box is not left reading as a manual stop', () => {
@@ -155,29 +177,29 @@ liveEngine('scripts/superagent: the engine, apart from its tab', { timeout: 30_0
 })
 
 liveEngine('scripts/superagent: the proof that the engine stopped', { timeout: 30_000 }, () => {
-  it('stop proves the engine died and takes back the ready file a kill leaves behind', () => {
+  it('stop proves the engine died and takes back the ready file a kill leaves behind', async () => {
     expect(run(['start']).status).toBe(0)
     const pid = Number(readFileSync(join(herdrDir, 'engine.pid'), 'utf8'))
     writeFileSync(join(state, 'ready'), JSON.stringify({ at: new Date().toISOString(), githubRepo: 'o/r' }))
     const r = run(['stop'])
     expect(r.status, out(r)).toBe(0)
-    expect(waitDead(pid), 'the engine process is gone').toBe(true)
+    expect(await waitDead(pid), 'the engine process is gone').toBe(true)
     expect(existsSync(join(state, 'ready')), 'a ready file a kill leaves behind lies about a start').toBe(false)
   })
 
-  it('the proof escalates past an engine that ignores SIGTERM', () => {
+  it('the proof escalates past an engine that ignores SIGTERM', async () => {
     const pid = fakeEngine({ ignoresTerm: true })
     const r = run(['--session', 'ghost', 'stop'])
     expect(r.status, out(r)).toBe(0)
-    expect(waitDead(pid), 'SIGKILL ended what SIGTERM did not').toBe(true)
+    expect(await waitDead(pid), 'SIGKILL ended what SIGTERM did not').toBe(true)
   })
 
-  it('restart heals the measured fault: engine up, herdr has no agent, tab opens only after the engine dies', () => {
+  it('restart heals the measured fault: engine up, herdr has no agent, tab opens only after the engine dies', async () => {
     const pid = fakeEngine()
     const before = tabCreates()
     const r = run(['--session', 'ghost', 'restart'])
     expect(r.status, out(r)).toBe(0)
-    expect(waitDead(pid), 'the old engine is dead before the new one is asked for').toBe(true)
+    expect(await waitDead(pid), 'the old engine is dead before the new one is asked for').toBe(true)
     expect(tabCreates(), 'a session was started').toBeGreaterThan(before)
     expect(out(r)).toMatch(/engine: up/)
   })
@@ -193,14 +215,14 @@ liveEngine('scripts/superagent: the proof that the engine stopped', { timeout: 3
     expect(r.stderr).toMatch(/panel port .* is still held by pid/)
     expect(r.stderr).toMatch(/no new session was started/)
     expect(tabCreates(), 'a restart that stopped nothing opens no tab').toBe(before)
-    expect(waitDead(held), 'the engine it could own was still stopped').toBe(true)
+    expect(await waitDead(held), 'the engine it could own was still stopped').toBe(true)
   })
 
-  it('a stale panel.pid that names a dead process is not an engine', () => {
+  it('a stale panel.pid that names a dead process is not an engine', async () => {
     const pid = fakeEngine()
     writeFileSync(join(state, 'panel.pid'), `${pid}\n`)
     process.kill(pid, 'SIGKILL')
-    expect(waitDead(pid)).toBe(true)
+    expect(await waitDead(pid)).toBe(true)
     expect(out(run(['status']))).toMatch(/engine: down/)
   })
 
@@ -215,5 +237,36 @@ liveEngine('scripts/superagent: the proof that the engine stopped', { timeout: 3
   it('a state directory given with a trailing slash still finds its engine', () => {
     const pid = fakeEngine()
     expect(out(run(['--state', `${state}/`, 'status']))).toContain(`pid ${pid}`)
+  })
+})
+
+// The identity test is in the /proc branch of engine_pids(); macOS has no /proc and asks the narrower
+// question there — is the pid the engine recorded in panel.pid alive? — which needs no name test.
+const procScan = describe.skipIf(process.platform !== 'linux')
+
+procScan('scripts/superagent: what the /proc scan counts as the engine', { timeout: 30_000 }, () => {
+  it('finds the launcher a relabelled start leaves behind: argv[0] names pi, the process title does not', () => {
+    const pid = fakeEngine({ execPath: PILOT, argv0: 'pi' })
+    expect(readFileSync(`/proc/${pid}/comm`, 'utf8').trim(), 'a process title that is not "pi"').not.toBe('pi')
+    const r = run(['--session', 'ghost', 'status'])
+    expect(r.status, out(r)).toBe(5)
+    expect(r.stderr).toMatch(/engine: up \(pid/)
+    expect(r.stderr).toContain(`pid ${pid}`)
+  })
+
+  it('is not an engine: a node process carrying the state directory in its argv, the MCP server shape', async () => {
+    // The over-match the identity test must keep out: the MCP servers pi starts inherit ROLE=router and the
+    // state directory in their own argv, and `stop` kills whatever the scan names.
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', state], {
+      detached: true, stdio: 'ignore',
+      env: { ...cleanEnv(), PI_SUPERAGENT_ROLE: 'router', PI_SUPERAGENT_STATE: state },
+    })
+    pids.push(child.pid!)
+    child.unref()
+    await sleep(300)
+    expect(readFileSync(`/proc/${child.pid}/cmdline`, 'utf8'), 'the state directory is in its argv').toContain(state)
+    const r = run(['status'], { FAKE_HERDR_ENGINE: '' })
+    expect(out(r)).toMatch(/engine: down/)
+    expect(r.status, out(r)).toBe(1)
   })
 })

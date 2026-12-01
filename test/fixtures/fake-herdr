@@ -9,11 +9,16 @@
 #   FAKE_HERDR_DOWN          every call fails: no herdr server on this box
 #   FAKE_HERDR_BUSY=n        the tab's shell is still starting for the first n `agent start` attempts
 #   FAKE_HERDR_READY=FILE    an `agent start` writes FILE, standing in for pi writing $STATE/ready
-#   FAKE_HERDR_ENGINE=PILOT  an `agent start` spawns the engine too: PILOT is exec'd detached with
-#                            PI_SUPERAGENT_ROLE=router, recording its own pid in $DIR/engine.pid and, when
-#                            PI_SUPERAGENT_STATE is set, in $STATE/panel.pid — the file pi's extension writes
-#                            when its panel binds. PILOT must be an executable the engine probe can name: on
-#                            Linux the probe tests comm, and a copy of /bin/sleep is named `pi`.
+#   FAKE_HERDR_ENGINE=PILOT  an `agent start` spawns the engine too: PILOT is exec'd detached as
+#                            `PILOT -c <sleep loop>` with PI_SUPERAGENT_ROLE=router, recording its own pid in
+#                            $DIR/engine.pid and, when PI_SUPERAGENT_STATE is set, in $STATE/panel.pid — the
+#                            file pi's extension writes when its panel binds. PILOT must be a copy of the SHELL
+#                            at a path named `pi`, so the kernel records `pi` in comm, argv[0] and exe, which
+#                            is every field scripts/superagent's scan can name it by. It must NOT be a copy of
+#                            /bin/sleep: on Ubuntu 25.10+ (GitHub's ubuntu-latest since) that is the uutils
+#                            multi-call binary, which names its utility by argv[0] and, finding no utility
+#                            called `pi`, takes the `600` after it as the utility and exits 1 — measured on the
+#                            runner 2026-11-30, every engine in the suite died at launch this way.
 #   FAKE_HERDR_STUCK=1       pi ignores ctrl+c, so `stop` has to close the tab
 DIR="${FAKE_HERDR_DIR:?}"
 mkdir -p "$DIR"
@@ -21,10 +26,12 @@ printf '%s\n' "$*" >> "$DIR/calls"
 fail() { printf '{"error":{"code":"%s","message":"%s"}}\n' "$1" "$2" >&2; exit 1; }
 [ -n "${FAKE_HERDR_DOWN:-}" ] && fail server_unreachable "no herdr server"
 arg() { local want="$1"; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { echo "$2"; return; }; shift; done; }
+sig() { local s="$1" e="$2"; kill -"$s" -"$e" 2>/dev/null || kill -"$s" "$e" 2>/dev/null || true; }
 die_engine() {
   [ -f "$DIR/engine.pid" ] || return 0
   local e; e="$(cat "$DIR/engine.pid")"
-  { kill -TERM "$e" 2>/dev/null; sleep 0.3; kill -KILL "$e" 2>/dev/null; } || true
+  # The pilot is a shell with a backgrounded sleep: a pid-only kill leaves that sleep holding the fork's stdout.
+  sig TERM "$e"; sleep 0.3; sig KILL "$e"
   rm -f "$DIR/engine.pid"
 }
 
@@ -76,10 +83,25 @@ case "$1 $2" in
       [ -x "$FAKE_HERDR_ENGINE" ] || { printf 'fake-herdr: FAKE_HERDR_ENGINE=%s is no executable\n' "$FAKE_HERDR_ENGINE" >&2; exit 97; }
       # The engine names its OWN pid: `setsid` can fork, and a pid naming a process that exited at once is
       # the stale-panel.pid fault the probe defends against. pi writes this file when its panel binds.
-      setsid sh -c 'echo "$$" > "$2"; [ -n "$3" ] && echo "$$" > "$3"; exec env PI_SUPERAGENT_ROLE=router "$1" 600' \
+      # The loop is what keeps the pilot alive: a plain `sleep` would replace it and rename the process, and
+      # `sleep & wait` (not `sleep`) so a trapped SIGTERM lands at once instead of after the child returns.
+      # 3600, not 10: a suite leaves dozens of pilots alive, and a wake-up per pilot every 10s is load the
+      # 4-core runner spends on fixtures instead of on the main thread that has a 60s reply window to keep.
+      local_detach=(); command -v setsid >/dev/null 2>&1 && local_detach=(setsid)   # macOS has no setsid(1)
+      "${local_detach[@]}" sh -c 'echo "$$" > "$2"; [ -n "$3" ] && echo "$$" > "$3"; exec env PI_SUPERAGENT_ROLE=router "$1" -c "$4"' \
         sh "$FAKE_HERDR_ENGINE" "$DIR/engine.pid" "${PI_SUPERAGENT_STATE:+${PI_SUPERAGENT_STATE%/}/panel.pid}" \
-        >/dev/null 2>&1 < /dev/null &
+        'trap "exit" TERM INT; while :; do sleep 3600 & wait; done' \
+        > "$DIR/engine.log" 2>&1 < /dev/null &
       for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$DIR/engine.pid" ] && break; sleep 0.1; done
+      # A pilot that dies at launch left 42 cases reading `engine: down` on the runner with nothing to say why,
+      # because the launcher's own words went to /dev/null. A fixture that cannot produce its engine says so.
+      eng="$(cat "$DIR/engine.pid" 2>/dev/null)"
+      engstate="$(ps -o state= -p "${eng:-0}" 2>/dev/null | tr -d '[:space:]')"
+      if [ -z "$eng" ] || [ -z "$engstate" ] || [ "${engstate#Z}" != "$engstate" ]; then
+        printf 'fake-herdr: the engine pilot %s (pid %s) is not alive after `agent start`; it said: %s\n' \
+          "$FAKE_HERDR_ENGINE" "${eng:-none}" "$(tr '\n' ' ' < "$DIR/engine.log" 2>/dev/null)" >&2
+        exit 96
+      fi
     fi
     printf '{"result":{"type":"agent_started","agent":{"name":"%s","pane_id":"%s","agent":"pi","agent_status":"idle"},"argv":[]}}\n' "$name" "$pane" ;;
   "agent get")

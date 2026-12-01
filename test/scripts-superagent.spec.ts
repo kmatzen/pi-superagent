@@ -3,7 +3,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createServer, type AddressInfo } from 'node:net'
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const dirs: string[] = []
 const SCRIPT = join(import.meta.dirname, '..', 'scripts', 'superagent')
@@ -33,11 +33,11 @@ const portFree = () => vi.waitFor(() => new Promise<void>((resolve, reject) => {
 }), { timeout: 5000 })
 
 let state: string, herdrDir: string
-// The probe counts an engine by name (`comm`), so the pilot is a copy of /bin/sleep named `pi`: without it
-// every `started()` here is a tab with no engine behind it, which `status` now calls code 2, not healthy.
+// Pilot: a copy of the shell at a path named `pi`, the process the engine probe names; without it every `started()`
+// is a tab with no engine (code 2). Not /bin/sleep: ubuntu-latest's is the multi-call uutils binary, dead at `pi 600`.
 const pilotDir = mkdtempSync(join(tmpdir(), 'pi-sa-pilot-'))
 const PILOT = join(pilotDir, 'pi')
-copyFileSync('/bin/sleep', PILOT)
+copyFileSync('/bin/bash', PILOT)
 // Every run of this file takes its env through here, so a case that needs its own setting says so in one
 // place — and so the guard's cases can run the same command from a binary of their choosing.
 const envFor = (extra: Record<string, string> = {}) => ({
@@ -65,12 +65,21 @@ beforeEach(() => {
   mkdirSync(state, { recursive: true }); mkdirSync(herdrDir, { recursive: true })
   for (const key of Object.keys(process.env)) if (key.startsWith('PI_SUPERAGENT_GITHUB')) delete process.env[key]
 })
-afterAll(() => {
-  // The fixture's engine names itself only in the file it records, and a `sleep 600` left per case is a leak.
+// The pilot leads its own group and backgrounds a sleep: the group is the pilot, a pid-only kill leaves the sleep.
+const killGroup = (pid: number, sig: 'SIGTERM' | 'SIGKILL') => {
+  try { process.kill(-pid, sig) } catch { try { process.kill(pid, sig) } catch { /* gone */ } }
+}
+const killEngines = (dirs: string[]) => {
   for (const d of dirs) {
-    try { process.kill(Number(readFileSync(join(d, 'herdr', 'engine.pid'), 'utf8')), 'SIGKILL') } catch { /* never started */ }
-    rmSync(d, { recursive: true, force: true })
+    try { killGroup(Number(readFileSync(join(d, 'herdr', 'engine.pid'), 'utf8')), 'SIGKILL') } catch { /* never started */ }
   }
+}
+
+// Each `start` leaves a pilot: cleaning up only in afterAll leaves a shell and a sleep per case on the runner's 4 cores.
+afterEach(() => killEngines(dirs))
+afterAll(() => {
+  killEngines(dirs)
+  for (const d of dirs) rmSync(d, { recursive: true, force: true })
   rmSync(pilotDir, { recursive: true, force: true })
 })
 
@@ -79,10 +88,10 @@ afterAll(() => {
 // the cases that run several of them need more than the file's 30s when the box is busy.
 const restartCase = { timeout: 90_000 }
 
-// These cases need the author's box: on a clean ubuntu-latest runner 42 of the 62 fail (run 45894229219),
-// and on a macOS box running a router, 38 fail, all of them `start` exiting 2 on a panel port that lsof
-// reports as held by nobody. Skipped on Linux with that on record: https://github.com/kmatzen/pi-superagent/issues/160
-const liveEngine = describe.skipIf(process.platform === 'linux')
+// These cases were gated behind a boot probe that skipped them on Linux, where 32 of the 47 failed
+// (https://github.com/kmatzen/pi-superagent/issues/160): the /proc scan read a live engine as `engine: down`.
+// The gate is gone with the engine-identity fix in scripts/superagent, so they run on every platform now.
+const liveEngine = describe
 
 liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
   it('refuses to kill a process on the panel port that is not this router', async () => {
