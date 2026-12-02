@@ -57,6 +57,8 @@ export function armRouterSignals(opts: {
         fix: 'a person stops the router with `superagent stop`, which writes the marker before it signals',
       })
     }
+    // Node runs every listener, and pi's own handler for these signals exits the process.
+    process.removeAllListeners(signal)
     process.on(signal, onSignal)
     handlers.push([signal, onSignal])
   }

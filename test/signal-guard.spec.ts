@@ -1,11 +1,12 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { armRouterSignals, readReceipt, stopAuthorised, type RefusedSignal } from '../src/pi/signal-guard.ts'
 
-const PROBE = 'SIGUSR1' as unknown as RefusedSignal
+// Arming strips every listener of the signal it guards, so the probe must not be one vitest listens on.
+const PROBE = 'SIGUSR2' as unknown as RefusedSignal
 
 describe('the router refuses a stop signal it did not authorise', () => {
   let stateDir = ''
@@ -77,4 +78,57 @@ describe('a worker session cannot drive the router it runs under', () => {
     expect(run('router', 'status').status, 'the operator keeps working').not.toBe(77)
     expect(run('worker', 'status').status).toBe(77)
   })
+})
+
+// An in-process signal cannot show which listener wins, because the runner keeps the process up: this child is the router.
+const GUARD_MODULE = join(__dirname, '..', 'src', 'pi', 'signal-guard.ts')
+
+const childSource = (guardModule: string): string => `
+import { armRouterSignals } from ${JSON.stringify(guardModule)}
+process.on('SIGTERM', () => { process.stdout.write('pi-handler-ran\\n'); process.exit(0) })
+const disarm = armRouterSignals({
+  stateDir: process.argv[2],
+  log: () => {},
+  onStop: () => { disarm(); process.stdout.write('guard-stop\\n'); process.exit(0) },
+})
+process.stdout.write('armed\\n')
+setInterval(() => {}, 1000)
+`
+
+const waitFor = async (predicate: () => boolean, ms = 5000): Promise<boolean> => {
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) {
+    if (predicate()) return true
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  return predicate()
+}
+
+describe('armed, the guard is the only listener, so the refusal is one the process survives', () => {
+  let stateDir = ''
+  let victim: ReturnType<typeof spawn> | null = null
+  beforeEach(() => { stateDir = mkdtempSync(join(tmpdir(), 'guard-child-')) })
+  afterEach(() => { victim?.kill('SIGKILL'); victim = null; rmSync(stateDir, { recursive: true, force: true }) })
+
+  it('a SIGTERM from outside dies at the guard, and only the stop marker ends the process', async () => {
+    const file = join(stateDir, 'child.ts')
+    writeFileSync(file, childSource(GUARD_MODULE))
+    const child = spawn('node', [file, stateDir], { stdio: ['ignore', 'pipe', 'inherit'] })
+    victim = child
+    const out: string[] = []
+    child.stdout?.on('data', (chunk: Buffer) => out.push(...chunk.toString().split('\n').filter(Boolean)))
+
+    expect(await waitFor(() => out.includes('armed')), 'the child armed its guard').toBe(true)
+    process.kill(child.pid as number, 'SIGTERM')
+    expect(await waitFor(() => readReceipt(stateDir)?.refused === 1), 'the guard answered the signal').toBe(true)
+    expect(child.exitCode, 'the refusal held: SIGTERM did not end the process').toBeNull()
+    expect(out, "pi's own handler never ran").not.toContain('pi-handler-ran')
+    expect(readReceipt(stateDir)?.last).toMatchObject({ signal: 'SIGTERM', authorised: false })
+
+    writeFileSync(join(stateDir, 'stopped'), '')
+    process.kill(child.pid as number, 'SIGTERM')
+    expect(await waitFor(() => out.includes('guard-stop')), 'the marker authorises the same signal').toBe(true)
+    expect(await waitFor(() => child.exitCode !== null), 'and the process shuts down on it').toBe(true)
+    expect(out, 'and it exits by the guard, not by pi').not.toContain('pi-handler-ran')
+  }, 30_000)
 })
