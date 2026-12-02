@@ -372,7 +372,7 @@ export class HerdrWorkers {
         try {
           report(String(r.state), String(r.summary), typeof r.question === 'string' ? r.question : null, r.origin === 'silent' ? 'silent' : 'worker',
             pulls.length ? pulls : undefined, typeof r.wakeInMinutes === 'number' ? r.wakeInMinutes : undefined,
-            typeof r.notes === 'string' ? r.notes : undefined)
+            typeof r.notes === 'string' ? r.notes : undefined, typeof r.branch === 'string' ? r.branch : undefined)
         } catch (error) {
           log.line('warn', 'worker.report_refused', { agent: record.agent, error: String(error).slice(0, 200) })
         }

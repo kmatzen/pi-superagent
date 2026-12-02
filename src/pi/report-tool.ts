@@ -22,7 +22,8 @@ export type ReportOrigin = 'worker' | 'crash' | 'silent' | 'launch'
 export type ReportOutcome = 'recorded' | 'dropped'
 
 export type Reporter = (state: string, summary: string, question?: string | null, origin?: ReportOrigin,
-                        pullRequests?: readonly string[], wakeInMinutes?: number, notes?: string) => ReportOutcome | void
+                        pullRequests?: readonly string[], wakeInMinutes?: number, notes?: string,
+                        branch?: string) => ReportOutcome | void
 
 /** How soon a fresh worker may be called back to check what a worker left running, in minutes. */
 export const WAKE_MIN = 5
@@ -49,18 +50,20 @@ export function reportTool(report: Reporter): ReportTool {
       + 'plain words, then at most three short lines, then "Details (skippable):" and at most six bullets. notes is private: what the next '
       + 'worker on this ticket needs (where things are, commands, what to check). It is never posted. '
       + 'pullRequests lists the URLs of the pull requests this work opened; leave it out when the work changed no repository. '
-      + 'Every entry must be the URL gh pr create printed, on github.com — an entry the router cannot follow refuses the report.',
+      + 'Every entry must be the URL gh pr create printed, on github.com — an entry the router cannot follow refuses the report. '
+      + 'branch names the local branch carrying committed work the fleet could not push, so the receipt can hand it to a person.',
     parameters: {
       type: 'object',
       properties: {
         state: { type: 'string', enum: ['ready', 'waiting', 'blocked', 'failed', 'cancelled'] }, summary: { type: 'string' }, question: { type: 'string' },
         pullRequests: { type: 'array', items: { type: 'string' } },
         wakeInMinutes: { type: 'number' }, notes: { type: 'string' },
+        branch: { type: 'string' },
       },
       required: ['state', 'summary'],
     },
     execute: (_id, args) => {
-      const a = args as unknown as { state: string; summary: string; question?: string; pullRequests?: unknown; wakeInMinutes?: unknown; notes?: unknown }
+      const a = args as unknown as { state: string; summary: string; question?: string; pullRequests?: unknown; wakeInMinutes?: unknown; notes?: unknown; branch?: unknown }
       const pulls = Array.isArray(a.pullRequests) ? a.pullRequests.filter((p): p is string => typeof p === 'string') : []
       const unreadable = pulls.filter(url => !parsePull(url))
       if (unreadable.length) {
@@ -89,7 +92,8 @@ export function reportTool(report: Reporter): ReportTool {
       const problems = voiceProblems(String(a.summary ?? ''), a.question)
       if (problems.length) return { isError: true, content: [{ type: 'text', text: VOICE_REFUSED(problems) }] }
       const notes = typeof a.notes === 'string' && a.notes.trim() ? a.notes.trim().slice(0, 8000) : undefined
-      const outcome = report(a.state, a.summary, a.question ?? null, undefined, pulls.length ? pulls : undefined, wake, notes)
+      const branch = typeof a.branch === 'string' && a.branch.trim() ? a.branch.trim().slice(0, 200) : undefined
+      const outcome = report(a.state, a.summary, a.question ?? null, undefined, pulls.length ? pulls : undefined, wake, notes, branch)
       // A reporter that answers nothing (the worker pane's file bridge) cannot know the verdict; say the plain
       // thing. The router process says `dropped` loudly in its own log, which is where the operator reads it.
       return { content: [{ type: 'text', text: outcome === 'dropped' ? NOT_RECORDED : 'reported' }] }

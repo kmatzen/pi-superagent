@@ -37,6 +37,7 @@ import { workerRole } from './worker-role.ts'
 import { createPanelServer } from './server.ts'
 import { checkoutRepository, guardExtension, prepareWorkspace, setupProblems } from './workspace.ts'
 import { briefFor, ghAccounts, loadSdk, policyOf, pullBrief, scopeOf, type RouterConfig, type SdkSurface } from './router.ts'
+import { ghPushProbe, namedRepos, parseTokenMap, preflightRefusal, pushAccessCache, selectTokenFile, type PullMode } from './push-access.ts'
 import { escapeControlTokens, unescapeControlTokens } from './chatml.ts'
 
 /**
@@ -687,11 +688,13 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     const channel = ticket.channels[0]
     if (!channel) return
     const said = origin === 'launch' ? ''
-      : createHash('sha1').update(JSON.stringify([run.state, run.summary, run.question ?? null, run.pullRequests ?? []])).digest('hex').slice(0, 12)
+      : createHash('sha1').update(JSON.stringify([run.state, run.summary, run.question ?? null, run.pullRequests ?? [], run.branch ?? null])).digest('hex').slice(0, 12)
     outbox.send({ id: `report:${assignmentId}:${origin}:${said}`, channel, kind: 'reply', ticketId: ticket.id,
       // The receipt is egress to a human-facing issue: restore control tokens the boundary escaped, so
       // quoted context reads as its author wrote it (agent-inbox#1085).
-      text: unescapeControlTokens(receiptText(channel.thread, origin, run, relaunched, tracker.url(ticket.id), checksPending(ticket))) })
+      text: unescapeControlTokens(receiptText(channel.thread, origin,
+        { ...run, ...(run.branch ? { workspace: `${cfg.worktreeRoot}/${ticket.id}` } : {}) },
+        relaunched, tracker.url(ticket.id), checksPending(ticket))) })
   }
   // One fresh worker per crash, per ticket per process; the engine's retry requeues comments the dead one never read.
   const relaunched = new Set<string>()
@@ -1190,11 +1193,46 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     return workerTmp(dir)
   }
 
+  // One credential per target repository, and one probe of what it can do: measured 2026-12-01, five tickets on a
+  // personal repository ran to completion and then stalled at a push the deployment already knew was refused.
+  const tokenRules = parseTokenMap(cfg.workerTokenMap)
+  const targetRepo = (ticket: Ticket): string | undefined => {
+    const channel = ticket.channels[0]
+    const repo = channel?.source === 'github' ? (channel.address as { repo?: string } | undefined)?.repo : undefined
+    return repo ?? cfg.githubRepo
+  }
+  const probeAccess = pushAccessCache(ghPushProbe(cfg.ghBin))
+  const modes = new Map<string, PullMode>()
+  const preflight = async (ticket: Ticket): Promise<string | undefined> => {
+    const repo = targetRepo(ticket)
+    const file = selectTokenFile(repo, tokenRules, cfg.workerTokenFile)
+    if (cfg.blockedCommands?.includes('gh')) return undefined
+    const access = await probeAccess(repo ?? '', file)
+    // The channel's repository is the ask board; the repository the worker pushes to is the one the ticket names, so
+    // probe both. A name that 404s (prose, a path) is no candidate: only a repository GitHub knows can set the mode.
+    const named = namedRepos([ticket.title, ticket.mandate?.scope]).filter(r => r !== repo)
+    const checked = [access]
+    for (const candidate of named) {
+      const found = await probeAccess(candidate, selectTokenFile(candidate, tokenRules, cfg.workerTokenFile))
+      if (found.verdict !== 'unreachable') checked.push(found)
+    }
+    const mode: PullMode | undefined = checked.every(c => c.push === true) ? 'pull-request'
+      : checked.some(c => c.push === false) ? 'patch-and-receipt' : undefined
+    if (mode) modes.set(ticket.id, mode)
+    log.line('info', 'worker.preflight', {
+      ticket: ticket.id, repo: repo ?? null, mode: mode ?? 'unchanged',
+      repos: checked.map(c => `${c.repo}:${c.verdict}`),
+      credential: file ? file.split('/').pop() ?? null : null, detail: access.detail.slice(0, 200),
+    })
+    return preflightRefusal(repo, access)
+  }
+
   const executor = new PiExecutor(engine, {
     launch: async ({ ticket, report }) => {
       const channel = ticket.channels[0]
       // A ticket with no workspace is the ticket's failure, with the command's own output as the summary.
-      const token = cfg.workerTokenFile ? workerToken(cfg.workerTokenFile, (event, fields) => log.line('warn', event, fields)) : undefined
+      const tokenFile = selectTokenFile(targetRepo(ticket), tokenRules, cfg.workerTokenFile)
+      const token = tokenFile ? workerToken(tokenFile, (event, fields) => log.line('warn', event, fields)) : undefined
       const workspace = prepareWorkspace({
         root: cfg.worktreeRoot, ticketId: ticket.id, stateDir: cfg.dataDir,
         ...(cfg.prepare ? { prepare: cfg.prepare } : {}),
@@ -1209,7 +1247,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
           env: {
             // The bot's token is the worker's `gh` identity (operator, 2026-11-10), named by its file: the worker
             // role reads it, because the arguments of `herdr tab create` are readable by every local user.
-            ...(token && cfg.workerTokenFile ? { PI_SUPERAGENT_WORKER_TOKEN_FILE: cfg.workerTokenFile } : {}),
+            ...(token && tokenFile ? { PI_SUPERAGENT_WORKER_TOKEN_FILE: tokenFile } : {}),
             ...(cfg.blockedCommands?.length ? { PI_SUPERAGENT_BLOCKED: cfg.blockedCommands.join(',') } : {}),
             ...(cfg.allowDelegation ? { PI_SUPERAGENT_ALLOW_DELEGATION: '1' } : {}),
             // The board's repository, whose issues only the router closes: the worker role refuses a closing keyword for one.
@@ -1268,6 +1306,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     },
   }, {
     worktreeFor: ticket => `${cfg.worktreeRoot}/${ticket.id}`,
+    preflight,
     briefFor: ticket => {
       const left = notesLeft()[ticket.id]
       const words = personWords(ticket) + (left
@@ -1283,10 +1322,11 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       const repo = address?.repo ?? cfg.githubRepo
       // Without gh the worker cannot open a pull request, so it is not asked to. Without a token of its own it
       // cannot push either, and the old brief sent it to try: measured, gh answers "please run gh auth login".
+      // With a token that reads the repository but cannot push to it, the preflight's mode says so at the start.
       const pulls = cfg.blockedCommands?.includes('gh') ? ''
-        : `\n${cfg.workerTokenFile
-          ? pullBrief(issue && repo ? `${repo}#${issue}` : undefined)
-          : pullBrief(undefined, false)}`
+        : !selectTokenFile(repo, tokenRules, cfg.workerTokenFile) ? `\n${pullBrief(undefined, false)}`
+        : `\n${pullBrief(issue && repo ? `${repo}#${issue}` : undefined,
+          modes.get(ticket.id) ?? (cfg.workerTokenFile ? 'pull-request' : false))}`
       // The mandate scope, the title, the person's words, the last worker's notes and its failure summary all
       // ride out here, so the whole rendered brief is armored in one place: idempotent, so the engine's own
       // prose (which carries no control tokens) passes through untouched (agent-inbox#1085).
@@ -2865,6 +2905,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const scratchCapGb = positiveNumber('PI_SUPERAGENT_SCRATCH_CAP_GB', env.PI_SUPERAGENT_SCRATCH_CAP_GB)
   const diskLowEveryMs = positiveNumber('PI_SUPERAGENT_DISK_LOW_EVERY_MS', env.PI_SUPERAGENT_DISK_LOW_EVERY_MS)
   const workerTokenFile = env.PI_SUPERAGENT_WORKER_TOKEN_FILE?.trim()
+  const workerTokenMap = env.PI_SUPERAGENT_WORKER_TOKEN_FILES?.trim()
   const claimsFile = env.PI_SUPERAGENT_CLAIMS_FILE?.trim()
   const workerStartMs = positiveNumber('PI_SUPERAGENT_WORKER_START_MS', env.PI_SUPERAGENT_WORKER_START_MS)
   const workerQuietMinutes = positiveNumber('PI_SUPERAGENT_WORKER_QUIET_MINUTES', env.PI_SUPERAGENT_WORKER_QUIET_MINUTES)
@@ -2903,6 +2944,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(scratchCapGb === undefined ? {} : { scratchCapGb }),
     ...(diskLowEveryMs === undefined ? {} : { diskLowEveryMs }),
     ...(workerTokenFile ? { workerTokenFile } : {}),
+    ...(workerTokenMap ? { workerTokenMap } : {}),
     ...(claimsFile ? { claimsFile } : {}),
     ...(workerStartMs ? { workerStartMs } : {}),
     ...(judgeReadyMs === undefined ? {} : { judgeReadyMs }),
