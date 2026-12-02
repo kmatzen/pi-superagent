@@ -612,8 +612,7 @@ status() {
   local engines tab signals
   engines="$(engine_list)"
   tab=0; running && tab=1
-  # Two signals, said apart. `running` alone means only that a herdr tab exists, and the one hint the old
-  # output gave that the tab and the engine disagreed was "running and not beating", 15 minutes late.
+  # Say the two signals apart: a herdr tab existing does not mean the engine is beating, and the old "running and not beating" hint caught that disagreement 15 minutes late.
   if [ -n "$engines" ]; then
     signals="engine: up ($(engine_says "$engines"))"
   else
