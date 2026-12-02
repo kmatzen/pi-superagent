@@ -1811,15 +1811,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     const said = repos.kv.get<{ day: string; issue?: number }>(DISK_LOW_KEY)
     if (said?.day === day) return
     if (!githubApi) { log.line('warn', 'disk.low_unreportable', { reason: 'no github source' }); return }
-    const body = [
-      `**${d.freeGb} GB free on the fleet box is under the ${d.floorGb} GB launch floor.**`,
-      '',
-      `- Work root: \`${cfg.worktreeRoot}\`. Launches pause at ${Math.round(d.floorGb / 2)} GB.`,
-      '- The engine swept settled checkouts, per-ticket scratch and the shared caches; `engine.log` lines',
-      '  `worktree.pressure_sweep` and `worktree.swept` say what each pass took and what it refused to take.',
-      '- `health.json` carries this as its `disk` block, and the panel shows the number beside the worker load.',
-      '- The remedy that worked last time: `superagent remedy`, then check the worktrees of ended tickets.',
-    ].join('\n')
+    const body = diskLowAlertBody(d, cfg.worktreeRoot)
     const title = `fleet: disk at ${d.freeGb} GB free, under the ${d.floorGb} GB floor (${cfg.githubRepo ?? 'no repo'})`
     const saidOn = cfg.alertIssue
       ? githubApi.postComment(cfg.alertIssue, body).then(() => cfg.alertIssue)
@@ -2015,9 +2007,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       `- Evals delivered since the last decision: ${s.deliveriesSinceDecision}.`,
       `- Oldest eval the judge owes an answer to: ${s.unansweredAgeSec}s, with ${s.unanswered} unanswered.`,
       '',
-      'The panel shows the same numbers at `/api/state` (`lastDecisionAgeSec`), and `health.json` carries them as a failing part.',
-      'The router has already reaped the judge session and opened a new one; its unanswered evals went back for a fresh ask.',
-      'If it stalls again, the remedy that worked last time is `superagent restart`: it rebuilds the judge session and adopts every worker.',
+      JUDGE_STALL_ALERT_TAIL,
     ].join('\n')
     const title = `fleet: the judge decided nothing for ${Math.round(ageSec / 60)} minutes (${cfg.githubRepo ?? 'no repo'})`
     const saidOn = cfg.alertIssue
@@ -2412,6 +2402,35 @@ export const SCRATCH_CAP_DEFAULT_GB = 4
 
 export const scratchCapBytesOf = (cfg: { scratchCapGb?: number }): number =>
   (cfg.scratchCapGb ?? SCRATCH_CAP_DEFAULT_GB) * 1024 ** 3
+
+/**
+ * The disk alarm's own text, exported so a test can read it. It is posted on the alert issue every fleet
+ * worker is dispatched on, and until agent-inbox#1357 its last line told that worker to run
+ * `superagent remedy` — a verb the worker's brief forbids ("never run status, stop, start, restart or
+ * remedy against" the live state directory) and its own guard refuses (pi-harness
+ * `extensions/worker-signal-guard.ts`, `SUPERAGENT_VERBS`), so the alarm's remedy was a guaranteed
+ * mid-ticket refusal. The alert states the operator's repair instead of ordering the worker into it.
+ */
+export const diskLowAlertBody = (d: DiskHealth, worktreeRoot: string): string => [
+  `**${d.freeGb} GB free on the fleet box is under the ${d.floorGb} GB launch floor.**`,
+  '',
+  `- Work root: \`${worktreeRoot}\`. Launches pause at ${Math.round(d.floorGb / 2)} GB.`,
+  '- The engine swept settled checkouts, per-ticket scratch and the shared caches; `engine.log` lines',
+  '  `worktree.pressure_sweep` and `worktree.swept` say what each pass took and what it refused to take.',
+  '- `health.json` carries this as its `disk` block, and the panel shows the number beside the worker load.',
+  `- A worker's part is to report the number in \`ticket_report\` and keep big downloads off the box: a worker`,
+  '  session is refused by its own guard if it runs `superagent status/stop/start/restart/remedy` against the',
+  `  live state directory. \`superagent remedy\` is an operator command, run from the operator's own shell.`,
+].join('\n')
+
+/** The judge-stall alarm's last lines, exported for the same test (the same hazard, second instance). */
+export const JUDGE_STALL_ALERT_TAIL = [
+  'The panel shows the same numbers at `/api/state` (`lastDecisionAgeSec`), and `health.json` carries them as a failing part.',
+  'The router has already reaped the judge session and opened a new one; its unanswered evals went back for a fresh ask.',
+  '`superagent restart` rebuilds the judge session and adopts every worker; it is an operator command, and a',
+  'worker session is refused by its own guard for running it, so a worker reports the numbers above in',
+  '`ticket_report` instead.',
+].join('\n')
 
 /**
  * Delete the oldest entries of a ticket's scratch directory until it fits `capBytes`; oldest first, because a
