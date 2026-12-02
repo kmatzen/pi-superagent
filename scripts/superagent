@@ -692,11 +692,7 @@ restart_router() {
   start
 }
 
-# The remedy for a stall, and the only one: `start` refuses a router that is running, so a health job built on
-# `status || start` printed "already running" every five minutes forever over a router that was up and not
-# beating. A restart costs the router's tab and nothing else -- the workers are their own herdr sessions and the
-# new router adopts them -- so it is allowed here, once per cooldown, so a fault a restart cannot fix cannot
-# restart the router for the rest of the day.
+# A stalled router still answers "already running" to `start`, so a health job needs this restart: it costs only the router's tab, since the workers are their own herdr sessions that the new router adopts, and it is allowed once per cooldown so a fault a restart cannot fix cannot cycle the router all day.
 restart_on_stall() {
   local why="$1" now last
   now="$(date +%s)"
