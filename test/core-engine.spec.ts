@@ -1849,3 +1849,35 @@ describe('the router wake-up (agent-inbox#1127)', () => {
     expect(ticket.assignments).toHaveLength(2)
   })
 })
+
+describe('the accept gate: a mandate needs a pass bar (agent-inbox#1313)', () => {
+  it('refuses an accept whose ask yields no pass bar: no mandate, no ticket, no worker', () => {
+    const h = harness()
+    h.engine.receive(trigger('1', { text: '' })); h.pump()
+    const decision = h.decide(h.requests.at(-1)!, { kind: 'accept', title: 'Fix', scope: 'small', reason: 'requested', acknowledgement: 'ok' })
+    expect(decision).toMatchObject({ kind: 'unavailable', reason: [{ code: 'noPassBar' }] })
+    expect(decision.mandate, 'nothing authorizes work').toBeUndefined()
+    expect(decision.ticketId).toBeUndefined()
+    expect(h.repo.tickets.list()).toEqual([])
+    expect(h.executor.start, 'no worker launches on a mandate with no bar').not.toHaveBeenCalled()
+    expect(h.outbox, 'the asker is not told work started').toEqual([])
+  })
+
+  it('writes the bar the accept names into the mandate', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const decision = h.decide(h.requests.at(-1)!, { kind: 'accept', title: 'Fix', scope: 'small', reason: 'requested', bar: 'the board paints in under a second' })
+    h.settle()
+    expect(h.repo.tickets.get(decision.ticketId!)!.mandate.bar).toBe('the board paints in under a second')
+  })
+
+  it('derives the bar from the ask for a plain ask that states none, by the pass that writes the scope', () => {
+    const h = harness()
+    h.engine.receive(trigger('1', { text: 'Retry the deploy when the runner is busy' })); h.pump()
+    const decision = h.decide(h.requests.at(-1)!, { kind: 'accept', title: 'Fix', scope: 'small', reason: 'requested' })
+    h.settle()
+    const mandate = h.repo.tickets.get(decision.ticketId!)!.mandate
+    expect(mandate.scope, 'the scope is still the judge\'s words').toBe('small')
+    expect(mandate.bar, 'a plain ask is measured against its own words').toContain('Retry the deploy when the runner is busy')
+  })
+})

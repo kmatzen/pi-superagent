@@ -1,6 +1,7 @@
 /** The router's shared surface: config, the SDK seam, the worker brief, and the admissibility policy. */
 import { isListed } from './authors.ts'
 import { POST_STRUCTURE } from './firstpost.ts'
+import { mandateBar } from '../core/index.ts'
 import type { Policy, SourceScope, Ticket } from '../core/index.ts'
 import type { GhOptions } from './gh-api.ts'
 
@@ -179,6 +180,8 @@ export async function loadSdk(config: RouterConfig): Promise<SdkSurface> {
 export const briefFor = (ticket: Ticket, worktree: string): string => [
   `You are a worker on ${ticket.channels[0]?.thread ?? ticket.id}: ${ticket.title}.`,
   `Mandate: ${ticket.mandate?.scope ?? '(the ticket text)'}`,
+  `Pass bar: ${mandateBar(ticket.mandate) || '(the ticket text)'}`,
+  'The pass bar is what your report is judged against: say in the summary how each part of it is met, by name.',
   `Worktree: ${worktree}. Work there; do not touch the primary checkout.`,
   `Finish with the ticket_report tool: state one of ready, blocked, failed, cancelled; summary = what`,
   `the person who asked reads, posted on the issue; notes = what the next worker on this ticket needs (where things are, commands,`,

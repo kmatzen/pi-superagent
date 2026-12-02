@@ -11,6 +11,17 @@ describe('the worker brief', () => {
     expect(brief).not.toContain('[object Object]')
   })
 
+  it('prints the pass bar beside the scope, so the worker reads the bar its report is judged against', () => {
+    const withBar = { ...mandate, bar: '`npm run check` green' } as unknown as Mandate
+    const brief = briefFor({ id: 'T1', title: 'open the proxy', channels: [{ thread: '#7' }], mandate: withBar } as unknown as Ticket, '/wt/T1')
+    expect(brief).toMatch(/Mandate: open the proxy on 8080 only\nPass bar: `npm run check` green/)
+    expect(brief).toMatch(/Pass bar: `npm run check` green\nThe pass bar is what your report is judged against/)
+  })
+
+  it('says so when a mandate written before bars carries none', () => {
+    expect(briefFor({ id: 'T1', title: 'x', channels: [], mandate } as unknown as Ticket, '/wt/T1')).toContain('Pass bar: (the ticket text)')
+  })
+
   it('still briefs a ticket whose mandate is missing', () => {
     expect(briefFor({ id: 'T2', title: 'no mandate', channels: [] } as unknown as Ticket, '/wt/T2')).toContain('Mandate: (the ticket text)')
     expect(briefFor({ id: 'T2', title: 'x', channels: [] } as unknown as Ticket, '/wt/T2'), 'reports in plain words')

@@ -3302,6 +3302,66 @@ describe('the first post on a thread (agent-inbox#1005)', () => {
   })
 })
 
+describe('the pass bar at the accept gate (agent-inbox#1313)', () => {
+  /** A fresh ask on the board, as a person's own request rather than the sweep's. */
+  const ask = (f: { feed: Feed }, issue: number, title: string, body?: string) => {
+    f.feed.issues.push({ issue, title, author: 'octocat', association: 'OWNER',
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), ...(body ? { body } : {}) })
+  }
+  const answer = (f: { judge: Spy, pi: FakePi }) => (bar?: string) => {
+    const evalId = /Assess eval (\S+)/.exec(f.judge.prompts.at(-1) ?? f.pi.sent.at(-1) ?? '')?.[1]!
+    return invoke0(f.pi, 'ticket_decide', { evalId, kind: 'accept', reason: 'the operator asked', title: 'Fix it',
+      scope: 'the named change', acknowledgement: 'on it', ...(bar ? { bar } : {}) }).content[0]!.text
+  }
+
+  it('refuses an accept that yields no pass bar, and parks the ask with the reason on its issue', async () => {
+    const f = fixture()
+    await f.running.tick()
+    // An ask with nothing in it to aim at: no bar stated, and no bar its text can yield.
+    ask(f, 902, 'Fix')
+    await f.running.tick()
+    await settle()
+    const judge = answer(f)
+    expect(judge(), 'the judge is told the rule, in the rule\'s own words').toContain('no pass bar')
+    expect(judge(), 'a second ask, the same refusal').toContain('no pass bar')
+    expect(f.feed.posts, 'nothing reaches the person while the accept is refused').toHaveLength(0)
+    expect(judge(), 'the third is parked for a person, not decided').toContain('Not accepted')
+    for (let pass = 0; pass < 3; pass++) { await f.running.tick(); await settle() }
+    expect(f.workers, 'a mandate with no bar launches no worker').toHaveLength(0)
+    expect(f.receipts('902'), 'the asker reads why nothing started, on their own issue')
+      .toMatch(/I started no worker on this ask[\s\S]*Add a pass bar/)
+    expect(f.closes, 'the ask stays open for them to write one').not.toContain(902)
+    expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/accept\.no_pass_bar eval=\w+ thread=github:#902/)
+  })
+
+  it('starts the work on the bar the ask states, and briefs the worker with it', async () => {
+    const f = fixture()
+    await f.running.tick()
+    ask(f, 903, 'Retry the deploy when the runner is busy',
+      'A queued run dies on the first slot race.\n\n## Pass bar\n\n`npm run check` green on the change.')
+    await f.running.tick()
+    await settle()
+    expect(answer(f)(), 'an ask that wrote its own bar needs none from the judge').toBe('decided accept')
+    for (let pass = 0; pass < 3; pass++) { await f.running.tick(); await settle() }
+    expect(f.workers).toHaveLength(1)
+    expect(f.workers[0]!.prompts.join('\n'), 'the worker reads the bar its report is judged against')
+      .toContain('Pass bar: `npm run check` green on the change.')
+  })
+
+  it('takes the bar the judge names over the one the ask\'s text yields', async () => {
+    const f = fixture()
+    await f.running.tick()
+    ask(f, 904, 'Rotate the staging keys')
+    await f.running.tick()
+    await settle()
+    expect(answer(f)('the new key serves, and the old one is revoked')).toBe('decided accept')
+    for (let pass = 0; pass < 3; pass++) { await f.running.tick(); await settle() }
+    const brief = f.workers[0]!.prompts.join('\n')
+    expect(brief).toContain('Pass bar: the new key serves, and the old one is revoked')
+    expect(brief, 'the bar the judge wrote, not a paraphrase of the title').not.toContain('Done when the change the ask names')
+  })
+})
+
 describe('the judge wedges (agent-inbox#1022)', () => {
   // Measured on the fleet box 2026-11-25: triage decided nothing for 47 minutes while the engine kept ticking
   // and kept feeding prompts to one judge session — 182 prompts, 80 runs, 69 settles. Every existing check read

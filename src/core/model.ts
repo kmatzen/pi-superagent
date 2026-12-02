@@ -135,7 +135,15 @@ export interface Mandate {
   basis: MandateBasis
   actor: ActorRef
   scope: string
+  /**
+   * The pass bar: what done looks like, in the words a report is judged against. The accept gate refuses an
+   * accept that yields none; a Mandate stored before bars existed has none (agent-inbox#1313).
+   */
+  bar?: string
 }
+
+/** The pass bar a Mandate carries; blank for one written before bars existed. */
+export const mandateBar = (mandate: Pick<Mandate, 'bar'> | undefined): string => mandate?.bar?.trim() ?? ''
 
 /** Active trigger evaluation on a thread; at most one exists per thread. */
 export interface Evaluation {
