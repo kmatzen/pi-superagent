@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The evidence for merging the judge: replays real fleet reports and shows what it would have refused.
-//   node --experimental-strip-types scripts/judge-eval.mjs [count] [--model provider/id] [--repo o/r] [--all-states]
+//   PI_BOARD_REPO=o/r PI_BOARD_AUTHOR=bot node --experimental-strip-types scripts/judge-eval.mjs [count] [--model id] [--repo o/r] [--all-states]
 import { execFileSync } from 'node:child_process'
 import { judgePrompt, parseVerdict } from '../src/pi/report-judge.ts'
 
@@ -9,13 +9,16 @@ const num = (args.find(a => /^\d+$/.test(a)) ? Number(args.find(a => /^\d+$/.tes
 const modelIndex = args.indexOf('--model')
 const model = modelIndex >= 0 ? String(args[modelIndex + 1] ?? '') : (args.find(a => a.startsWith('--model=')) ?? '').replace('--model=', '')
 const repoIndex = args.indexOf('--repo')
-const repo = repoIndex >= 0 ? String(args[repoIndex + 1]) : 'matzen_adobe/agent-inbox'
+const repo = repoIndex >= 0 ? String(args[repoIndex + 1]) : (process.env.PI_BOARD_REPO ?? '')
+if (!repo) { console.error('name the board: --repo owner/name or PI_BOARD_REPO'); process.exit(2) }
 const states = args.includes('--all-states') ? ['ready', 'blocked', 'waiting'] : ['ready']
+// Only the fleet's own reports carry the `#<n> state:` lead, so the author filter names the writer account.
+const author = process.env.PI_BOARD_AUTHOR ?? ''
 const gh = (...a) => JSON.parse(execFileSync('gh', ['api', ...a, '--jq', '.'], { encoding: 'utf8', maxBuffer: 1 << 26 }))
 
 const recent = gh(`repos/${repo}/issues/comments?per_page=100&sort=created&direction=desc`, '--jq', '.')
   .map(c => ({ issue: Number(c.issue_url.split('/').pop()), author: c.user?.login ?? '', at: c.created_at, body: c.body }))
-  .filter(c => /^#\d+ (ready|blocked|waiting)\b/.test(c.body.trim()) && c.author.endsWith('_adobe'))
+  .filter(c => /^#\d+ (ready|blocked|waiting)\b/.test(c.body.trim()) && (!author || c.author === author))
 const seen = new Set()
 const picked = []
 for (const c of recent) {
