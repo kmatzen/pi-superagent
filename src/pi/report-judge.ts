@@ -147,11 +147,18 @@ export const JUDGE_READING = 'The report judge is reading the issue page as its 
 
 /** The tool_call hook is synchronous, so the judge runs behind it: a report is held while the page is
  *  being read, and the same draft is judged once. Gaps come back as the operator's own words. */
+export const MAX_JUDGE_REFUSALS = 2
+
+export type Review = { block?: string; reading?: boolean; gaps?: string[]; refusals?: number }
+
+/** The tool_call hook is synchronous, so the judge runs behind it: a report is held while the page is being
+ *  read, and the same draft is judged once. The caller keeps the draft: a worker that ends its turn during a
+ *  hold must not lose the report, which is the defect the operator named on 2026-12-03. */
 export function reportReviewer(judge: ((draft: JudgeDraft) => Promise<JudgeVerdict>) | undefined, maxRefusals = 2) {
   let slot: { key: string; settled: boolean; verdict?: JudgeVerdict; error?: string } | undefined
   let refusals = 0
   const keyOf = (d: JudgeDraft): string => `${d.state}|${d.summary}|${d.question ?? ''}`
-  return (draft: JudgeDraft): { block?: string } => {
+  return (draft: JudgeDraft): Review => {
     if (!judge) return {}
     const key = keyOf(draft)
     if (!slot || slot.key !== key) {
@@ -159,15 +166,14 @@ export function reportReviewer(judge: ((draft: JudgeDraft) => Promise<JudgeVerdi
       judge(draft).then(
         verdict => { if (slot?.key === key) { slot.verdict = verdict; slot.settled = true } },
         error => { if (slot?.key === key) { slot.error = String(error); slot.settled = true } })
-      return { block: JUDGE_READING }
+      return { block: JUDGE_READING, reading: true }
     }
-    if (!slot.settled) return { block: JUDGE_READING }
-    // A judge that could not run must not silence the fleet, and one that never agrees must not trap the worker.
+    if (!slot.settled) return { block: JUDGE_READING, reading: true }
     if (slot.error) return {}
     const verdict = slot.verdict!
     if (verdict.enough) return {}
-    if (refusals >= maxRefusals) return {}
+    if (refusals >= maxRefusals) return { gaps: verdict.missing, refusals }
     refusals += 1
-    return { block: JUDGE_REFUSED(verdict.missing) }
+    return { block: JUDGE_REFUSED(verdict.missing), gaps: verdict.missing, refusals }
   }
 }

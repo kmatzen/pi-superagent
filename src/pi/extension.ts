@@ -1214,6 +1214,10 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
             ...(cfg.allowDelegation ? { PI_SUPERAGENT_ALLOW_DELEGATION: '1' } : {}),
             // The board's repository, whose issues only the router closes: the worker role refuses a closing keyword for one.
             ...(cfg.githubRepo ? { PI_SUPERAGENT_HOME_REPO: cfg.githubRepo } : {}),
+            // The judge reads the ticket's own page, so it needs the number the router already knows. A
+            // number scraped from the mandate text can belong to another ticket the mandate quotes.
+            ...((channel?.address as { issue?: string } | undefined)?.issue && channel?.source === 'github'
+              ? { PI_SUPERAGENT_ISSUE: (channel.address as { issue: string }).issue } : {}),
             ...(cfg.claimsFile ? { PI_SUPERAGENT_CLAIMS_FILE: cfg.claimsFile } : {}),
             ...(limitBin ? { PATH: `${limitBin}:${process.env.PATH ?? ''}` } : {}),
             // Scratch on the big disk, swept with the ticket: /tmp here is a 512 MB tmpfs that workers filled (2026-11-18).
