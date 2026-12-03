@@ -332,3 +332,24 @@ report, and 0 of the 19 had a row in the wake table: nobody, machine or person, 
   ticket its own pull requests ended with a check owed to it (2026-11-13, #387 — that one reopens, so the issue
   stays open until the check reports). A stop, a standing question, a running worker: refused, and the log says
   `wake.fired … recalled=false`.
+
+## The lease: silence returns the slot, not the worker (2026-12-03, pi-superagent#192)
+
+Measured 2026-12-03T00:03Z on the box: `running=4 cap=4 parked=0 open=121 starved=62 oldestStarvedH=53.8`, the daily
+sweep `skipped=no-slots`, and the machine's load average 2.95. Four assignments counted as on-a-run and none parked,
+so nothing launched, while the box sat mostly idle. The runs were `busy: true` and silent, which is the one shape
+nothing reclaims: `quiet(15)` and `overdue(6)` report and leave the worker bound, and `idleParked(20)` only sees a
+parked worker, `busy: false`.
+
+- **A silent run gives its slot back.** `executor.lease(minutes)`, `PI_SUPERAGENT_WORKER_LEASE_MINUTES`, default 20,
+  clears `busy` on a run that has emitted nothing for that long, so the launch gate opens. The worker keeps its
+  session, tab, subscription, and checkout.
+- **The lease moves the slot, never the worker.** This is what separates it from `release`, and the reason it exists:
+  2026-11-11 measured 6 of 10 late reports lost by a released worker, 4 of them `ready`. A report filed after the
+  lease is still read, which the tests pin.
+- **The worker takes its slot back on its next event**, and the lease clock restarts, so a long build that keeps
+  emitting never loses anything.
+- **A leased run is exempt from `idleParked`.** Releasing a mid-turn run is the loss that rule was written to avoid,
+  and the lease now owns that case.
+- **`running` can exceed `cap` while a leased run wakes.** The gate bounds launches; it does not cancel a worker
+  resuming its own work. The alternative is a router that kills legitimate long runs, which the 2026-11 rules forbid.

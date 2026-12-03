@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import { PiExecutor, type WorkerEvent, type WorkerSession } from '../src/pi/executor.ts'
 import type { Reporter } from '../src/pi/report-tool.ts'
 import type { Assignment, Ticket, TicketInput } from '../src/core/index.ts'
@@ -76,6 +76,56 @@ const assignment = (id = 'A1', report?: { state: string; summary: string }): Ass
   ({ id, ticketId: 'T1', state: 'pending', ...(report ? { report: { ...report, at: '2026-11-10T00:00:00Z' } } : {}) }) as unknown as Assignment
 
 describe('PiExecutor', () => {
+  describe('the slot lease', async () => {
+    const silentFor = async (minutes: number) => {
+      const f = fixture()
+      f.executor.start(ticket(), assignment())
+      await f.executor.idle()
+      const at = Date.parse(f.executor.workers()[0]!.lastEventAt) + minutes * 60_000
+      vi.useFakeTimers(); vi.setSystemTime(at)
+      return f
+    }
+    afterAll(() => vi.useRealTimers())
+
+    it('gives a silent run\'s slot back to the lane and keeps its session', async () => {
+      const f = await silentFor(20)
+      expect(f.executor.running).toBe(1)
+      expect(f.executor.lease(20).map(w => w.ticketId)).toEqual(['T1'])
+      expect(f.executor.running).toBe(0)
+      expect(f.sessions[0]!.disposed).toBe(0)
+      expect(f.sessions[0]!.aborted).toBe(0)
+    })
+
+    it('reads a report filed after the lease, which is what releasing loses', async () => {
+      const f = await silentFor(20)
+      f.executor.lease(20)
+      f.sessions[0]!.report('ready', 'done while leased')
+      expect(f.calls_of('reported').map(c => c.args[2])).toEqual(['worker'])
+    })
+
+    it('lets the worker take its slot back on its next event', async () => {
+      const f = await silentFor(20)
+      f.executor.lease(20)
+      vi.setSystemTime(Date.now() + 1000)
+      f.sessions[0]!.emit({ type: 'turn', effects: true } as never)
+      expect(f.executor.running).toBe(1)
+      expect(f.executor.workers()[0]!.leasedSeconds).toBe(0)
+    })
+
+    it('keeps a leased run out of the parked release, which is the 2026-11-11 loss', async () => {
+      const f = await silentFor(20)
+      f.executor.lease(20)
+      vi.setSystemTime(Date.now() + 21 * 60_000)
+      expect(f.executor.idleParked(20).map(w => w.ticketId)).toEqual([])
+      expect(f.sessions[0]!.disposed).toBe(0)
+    })
+
+    it('does nothing when the lease is switched off', async () => {
+      const f = await silentFor(60)
+      expect(f.executor.lease(0)).toEqual([])
+      expect(f.executor.running).toBe(1)
+    })
+  })
   it('names the running worker so the operator can find it, and counts its events', async () => {
     const f = fixture()
     f.executor.start(ticket(), assignment())

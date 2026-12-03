@@ -1658,6 +1658,13 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
           + (spin.reasoning ? spin.reasoning.split('\n').map(line => `> ${line}`).join('\n') : '> (it emitted no text to quote)')
           + '\n\nThe workspace and every change in it are kept. Comment here to redirect it.' })
     }
+    // The lease takes the slot, not the worker: a run silent this long leaves the lane, keeps its session, and
+    // reclaims the slot on its next event, so the queue drains behind a worker a person has not answered.
+    for (const leased of executor.lease(cfg.workerLeaseMinutes ?? 20)) {
+      log.line('info', 'worker.leased', {
+        ticket: leased.ticketId, agent: leased.watch, quietMinutes: Math.round(leased.quietSeconds / 60),
+      })
+    }
     outbox.flush()
     // The disk floor is checked every beat, and swept only when breached: the startup pass only runs at startup.
     void checkDisk()
@@ -2868,6 +2875,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const claimsFile = env.PI_SUPERAGENT_CLAIMS_FILE?.trim()
   const workerStartMs = positiveNumber('PI_SUPERAGENT_WORKER_START_MS', env.PI_SUPERAGENT_WORKER_START_MS)
   const workerQuietMinutes = positiveNumber('PI_SUPERAGENT_WORKER_QUIET_MINUTES', env.PI_SUPERAGENT_WORKER_QUIET_MINUTES)
+  const workerLeaseMinutes = positiveNumber('PI_SUPERAGENT_WORKER_LEASE_MINUTES', env.PI_SUPERAGENT_WORKER_LEASE_MINUTES)
   const deadlineHours = positiveNumber('PI_SUPERAGENT_WORKER_DEADLINE_HOURS', env.PI_SUPERAGENT_WORKER_DEADLINE_HOURS)
   const idleParkMinutes = positiveNumber('PI_SUPERAGENT_WORKER_IDLE_PARK_MINUTES', env.PI_SUPERAGENT_WORKER_IDLE_PARK_MINUTES)
   const wakeDefaultHours = positiveNumber('PI_SUPERAGENT_WAKE_DEFAULT_HOURS', env.PI_SUPERAGENT_WAKE_DEFAULT_HOURS)
@@ -2910,6 +2918,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(judgeStallReportMs === undefined ? {} : { judgeStallReportMs }),
     ...(alertIssue === undefined ? {} : { alertIssue: Math.floor(alertIssue) }),
     ...(workerQuietMinutes === undefined ? {} : { workerQuietMinutes }),
+    ...(workerLeaseMinutes === undefined ? {} : { workerLeaseMinutes }),
     ...(deadlineHours === undefined ? {} : { workerDeadlineHours: deadlineHours }),
     ...(idleParkMinutes === undefined ? {} : { workerIdleParkMinutes: idleParkMinutes }),
     ...(wakeDefaultHours === undefined ? {} : { wakeDefaultHours }),

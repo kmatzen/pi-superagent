@@ -101,6 +101,8 @@ interface Live {
   workspace: string
   quietReported: boolean
   deadlineReported: boolean
+  /** When the lease took this worker's slot back (0: it never lost one). The session keeps running. */
+  leasedAt: number
   /** The state of the last report the worker itself posted. A crash records a session ending; it does not
    *  overwrite this, because a worker whose last word was `ready` finished the work. */
   lastState: string
@@ -122,6 +124,8 @@ export interface WorkerView {
   events: number
   quietSeconds: number
   ageSeconds: number
+  /** How long the lease has held this worker out of the lane (0 while it runs the slot). */
+  leasedSeconds: number
   watch: string
   busy: boolean
 }
@@ -264,7 +268,7 @@ export class PiExecutor {
     const live: Live = {
       session, unsubscribe: () => {}, pendingRead: [], busy,
       startedAt: born, lastEventAt: born, events: 0, workspace: session.workspace ?? this.options.worktreeFor(ticket),
-      quietReported: false, deadlineReported: false,
+      quietReported: false, deadlineReported: false, leasedAt: 0,
       // A worker this process adopted already has a report on the record, and a crash must not erase it: after a
       // restart the router's memory of what a worker finished lives in that record, not in this map.
       lastState: assignment.report?.state ?? '', assignmentId: assignment.id,
@@ -279,6 +283,8 @@ export class PiExecutor {
       live.quietReported = false
       // An adopted worker's turn began before this process subscribed, so no turnStarted ever marks it busy.
       live.busy = event.type !== 'settled'
+      // Any event is the worker taking its slot back, so the lease clock starts over.
+      if (live.busy) live.leasedAt = 0
       if (event.type === 'turn') {
         // A streak speaks once; an effectful turn ends it, so the next streak can speak too.
         if (event.effects) { live.spinTurns = 0; live.spinReported = false; live.spinReasoning = '' }
@@ -395,6 +401,7 @@ export class PiExecutor {
       events: live.events,
       quietSeconds: Math.round((Date.now() - live.lastEventAt) / 1000),
       ageSeconds: Math.round((Date.now() - live.startedAt) / 1000),
+      leasedSeconds: !live.busy && live.leasedAt ? Math.round((Date.now() - live.leasedAt) / 1000) : 0,
       watch: live.session.watch ?? '',
       busy: live.busy,
     }))
@@ -406,6 +413,20 @@ export class PiExecutor {
     // Once per silent stretch, and only on a run: a parked worker is quiet by design.
     const due = this.workers().filter(w => w.busy && w.quietSeconds >= minutes * 60 && !this.live.get(w.ticketId)?.quietReported)
     for (const w of due) this.live.get(w.ticketId)!.quietReported = true
+    return due
+  }
+
+  /** Free the slot a quiet run holds, keeping its session, tab, subscription, and checkout: a report filed
+   *  after the lease still lands, which `release` loses (2026-11-11: 6 of 10 late reports, 4 `ready`). */
+  lease(minutes: number): WorkerView[] {
+    if (minutes <= 0) return []
+    const due = this.workers().filter(w => w.busy && w.quietSeconds >= minutes * 60)
+    for (const w of due) {
+      const live = this.live.get(w.ticketId)
+      if (!live) continue
+      live.busy = false
+      live.leasedAt = Date.now()
+    }
     return due
   }
 
@@ -423,7 +444,9 @@ export class PiExecutor {
    * worker, which removes its live entry, so a worker cannot be parked twice.
    */
   idleParked(minutes: number): WorkerView[] {
-    return this.workers().filter(w => !w.busy && w.quietSeconds >= minutes * 60)
+    // A leased worker is quiet and not busy by the lease's doing, and it is mid-turn: releasing it is the
+    // 2026-11-11 loss (6 of 10 late reports, 4 `ready`), so the lease, not the release, owns that case.
+    return this.workers().filter(w => !w.busy && w.leasedSeconds === 0 && w.quietSeconds >= minutes * 60)
   }
 
   /**
