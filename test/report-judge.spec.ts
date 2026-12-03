@@ -10,7 +10,7 @@ const PAGE = {
 describe('the report judge', () => {
   it('hands the judge the page the operator reads, with the report last', () => {
     const prompt = judgePrompt(PAGE, { state: 'ready', summary: 'Builds now take 41 minutes.' })
-    expect(prompt).toContain('speed up caramel builds')
+    expect(prompt).toContain('speed up the widget build')
     expect(prompt).toContain('Take this ticket.')
     expect(prompt.indexOf('Builds now take 41 minutes.')).toBeGreaterThan(prompt.indexOf('=== COMMENTS'))
     expect(prompt).toContain('can you act?')
@@ -28,7 +28,7 @@ describe('the report judge', () => {
     const calls: string[] = []
     const judge = makeJudge(async () => PAGE, async prompt => { calls.push(prompt); return 'looks fine to me' })
     await expect(judge({ state: 'ready', summary: 's' })).rejects.toThrow('without the JSON')
-    expect(calls[0]).toContain('speed up caramel builds')
+    expect(calls[0]).toContain('speed up the widget build')
   })
 
   it('blocks a report the operator cannot act on, and says what is missing', async () => {
