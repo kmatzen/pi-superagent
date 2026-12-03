@@ -23,16 +23,14 @@ describe('ticket_report', () => {
     expect(calls).toEqual([60, 30])
   })
 
-  it('refuses a summary that fails the plain-language check in the worker\'s own turn, says what to fix, and reports nothing', () => {
-    const calls: string[] = []
-    const tool = reportTool((_s, summary) => { calls.push(summary) })
-    const wall = `Fixed \`launcher.py\` token precedence in app/ci/launcher.py; CI run mid-flight, check back in 50 min to confirm the pod clone.`
-    const refused = tool.execute('r', { state: 'ready', summary: wall })
-    expect(refused.isError).toBe(true)
-    expect(refused.content[0]!.text).toMatch(/^Not reported: the summary is posted on the issue for the person who asked/)
-    expect(refused.content[0]!.text).toMatch(/line 1 contains a file path/)
-    expect(refused.content[0]!.text, 'and where the detail belongs').toMatch(/what to check next go in notes/)
-    expect(calls, 'nothing reached the router').toEqual([])
+  it('advises on shape without blocking, since a judge now reads the page', async () => {
+    const seen: string[] = []
+    const tool = reportTool(state => { seen.push(state); return 'recorded' })
+    const wall = 'x '.repeat(400)
+    const out = await tool.execute('r1', { state: 'ready', summary: wall })
+    expect(out.isError, 'a word wall no longer blocks a report').toBeFalsy()
+    expect(out.content[0]?.text).toContain('shape hints, not blocking')
+    expect(seen).toEqual(['ready'])
   })
 
   it('hands private notes to the reporter beside a summary that reads plainly', () => {

@@ -1,5 +1,5 @@
 import { parsePull } from './pulls.ts'
-import { VOICE_REFUSED, voiceProblems } from './voice.ts'
+import { voiceProblems } from './voice.ts'
 
 export interface ReportTool {
   name: string
@@ -86,13 +86,15 @@ export function reportTool(report: Reporter): ReportTool {
       if (wake !== undefined && a.state !== 'waiting' && a.state !== 'blocked') {
         return refuse('only a waiting or blocked report schedules a wake-up: if something you started still runs, report waiting.')
       }
+      // Word-shape rules are advice since 2026-12-03: they blocked on shape and workers paid with facts. The
+      // readability verdict comes from the judge in the worker role's tool_call hook, which reads the page.
       const problems = voiceProblems(String(a.summary ?? ''), a.question)
-      if (problems.length) return { isError: true, content: [{ type: 'text', text: VOICE_REFUSED(problems) }] }
+      const shape = problems.length ? `\nshape hints, not blocking: ${problems.join('; ')}` : ''
       const notes = typeof a.notes === 'string' && a.notes.trim() ? a.notes.trim().slice(0, 8000) : undefined
       const outcome = report(a.state, a.summary, a.question ?? null, undefined, pulls.length ? pulls : undefined, wake, notes)
       // A reporter that answers nothing (the worker pane's file bridge) cannot know the verdict; say the plain
       // thing. The router process says `dropped` loudly in its own log, which is where the operator reads it.
-      return { content: [{ type: 'text', text: outcome === 'dropped' ? NOT_RECORDED : 'reported' }] }
+      return { content: [{ type: 'text', text: (outcome === 'dropped' ? NOT_RECORDED : 'reported') + shape }] }
     },
   }
 }

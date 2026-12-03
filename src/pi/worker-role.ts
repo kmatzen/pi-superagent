@@ -1,4 +1,6 @@
 /** The superagent inside a worker's own pi: report tool, guard, and a file bridge to the router in another process. */
+import { ghCall } from './gh-api.ts'
+import { issueFromText, issuePage, makeJudge, piJudge, reportReviewer } from './report-judge.ts'
 import {appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync} from 'node:fs'
 import { basename, join } from 'node:path'
 import { reportTool } from './report-tool.ts'
@@ -121,6 +123,31 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     if (typeof call.input?.wakeInMinutes === 'number') return
     const held = heldClaims()
     if (held.length) return { block: true, reason: unwatched(held) }
+  })
+  // The report judge (operator, 2026-12-03: judges, not word counts) reads the issue page as the operator
+  // does and blocks a report that leaves them unable to act. On by default; PI_REPORT_JUDGE=off retires it,
+  // and a judge that cannot run lets the report through with the reason said out loud.
+  // The report judge (operator, 2026-12-03: judges, not word counts) reads the issue page as the operator
+  // reads it and returns a report that leaves them unable to act. On by default; PI_REPORT_JUDGE=off retires
+  // it. The hook is synchronous, so a draft is held while the page is read and the judge answers on the
+  // worker's next call; a judge that cannot run lets the report through.
+  const gh = tokenFile ? ghCall({ tokenFile }) : undefined
+  let issue = env.PI_SUPERAGENT_ISSUE ? Number(env.PI_SUPERAGENT_ISSUE) : undefined
+  const review = reportReviewer(env.PI_REPORT_JUDGE === 'off' || !gh ? undefined : makeJudge(
+    () => issuePage(env.PI_SUPERAGENT_HOME_REPO ?? '', issue, gh!), piJudge(env.PI_SUPERAGENT_MODEL)))
+  pi.on('input', (event?: unknown) => {
+    if (issue) return
+    issue = issueFromText((event as { text?: string }).text ?? '')
+  })
+  pi.on('tool_call', (event?: unknown) => {
+    const call = event as { toolName?: string; input?: Record<string, unknown> }
+    if (call.toolName !== 'ticket_report') return
+    const blocked = review({
+      state: String(call.input?.state ?? ''),
+      summary: String(call.input?.summary ?? ''),
+      question: call.input?.question == null ? null : String(call.input.question),
+    })
+    if (blocked.block) return { block: true, reason: blocked.block }
   })
   pi.on('tool_call', (event?: unknown) => {
     const call = event as { toolName?: string; input?: Record<string, unknown> }
