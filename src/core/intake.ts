@@ -1,12 +1,12 @@
 /** Trigger ingestion, thread correlation, subscription fan-out, evaluation queuing, and the ready sweep. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { isoTime, liveTicket, mandateWithdrawn, parkedWaiting, threadKey } from './model.ts'
+import { askSignature, isoTime, liveTicket, mandateWithdrawn, parkedWaiting, threadKey } from './model.ts'
 import type { ActorRef, ChannelRef, ThreadRef, Ticket, Trigger } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Tickets } from './tickets.ts'
 
-export type ReceiveResult = 'stored' | 'duplicate' | 'filtered'
+export type ReceiveResult = 'stored' | 'duplicate' | 'filtered' | 'repeat'
 
 /**
  * One open issue a Source lists on its board, as the ready sweep is offered it. The sweep builds its own Trigger
@@ -88,6 +88,18 @@ export class Intake extends EnginePart {
       return 'filtered'
     }
     this.repo.triggers.save(trigger)
+    // A restatement of an ask this Thread's last Decision answered buys no judge turn, no ticket Input and no wake:
+    // measured 2026-12-04, 157 deliveries and 140 decisions in six hours, and the judge named the copy on 94 of them.
+    // New words the answer never saw pass, so does every restatement of an ask whose Decision was `unavailable` (the
+    // queue's own failure, which clears the cover in `Evals.record`), and so does the next day's, which is the lane's
+    // contract. `lastAt` stays put: a copy is no activity.
+    const answered = this.thread(trigger.threads[0]!).decided
+    if (answered?.at.slice(0, 10) === this.now().slice(0, 10) && answered.signatures.includes(askSignature(trigger))) {
+      this.repo.triggers.saveDisposition(trigger.id, { fanout: [], at, repeat: { of: answered.decisionId, kind: answered.kind } })
+      this.emit('trigger.repeat', { triggerId: trigger.id, threadKey: threadKey(trigger.threads[0]!),
+        decisionId: answered.decisionId, kind: answered.kind })
+      return 'repeat'
+    }
     const keys = trigger.threads.map(threadKey)
     // Track reached tickets and whether they were reached only via context threads (a ticket's own thread makes `context` false).
     const reached = new Map<string, { ticket: Ticket; context: boolean }>()

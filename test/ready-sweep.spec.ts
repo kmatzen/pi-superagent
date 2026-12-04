@@ -42,7 +42,10 @@ function harness(options: { policy?: Partial<Policy>, slots?: number, listen?: (
   }
   const scope: EngineOptions['scope'] = { scope: t => (options.listen?.(t.source) ?? true) ? { listened: true, observed: false } : { listened: false, reason: 'not listened to' } }
   const queued: EngineOptions['outbox'] = { send: (m: OutboundMessage) => void outbox.push(m), status: () => undefined, withdraw: () => {} }
-  const engine = new Engine({ repo, scope, policy: () => full, assessor, executor, outbox: queued, now: () => `${DAY}T12:45:00Z` })
+  let clock = `${DAY}T12:45:00Z`
+  const engine = new Engine({ repo, scope, policy: () => full, assessor, executor, outbox: queued, now: () => clock })
+  /** The next day, clock and all: the pass's `day` is the router's own date, so a fixture that moves one moves both. */
+  const nextDay = () => { clock = '2026-11-25T12:45:00Z' }
   const sweep = (board: SweepCandidate[], over: Partial<SweepPass> = {}) => {
     const out = engine.sweepReady(pass(board, { slots: options.slots ?? 1, ...over }))
     engine.evaluateDue()
@@ -88,7 +91,7 @@ function harness(options: { policy?: Partial<Policy>, slots?: number, listen?: (
     engine.threadClosed({ source: 'github', id: 'o/r#1' }, 'merged', at(50))
     return repo.tickets.get(ticketId)!
   }
-  return { engine, repo, requests, launches, sweep, decide, settle, ask, openTicket, finish, park, merge, tickets: () => repo.tickets.list() }
+  return { engine, repo, requests, launches, sweep, decide, settle, ask, openTicket, finish, park, merge, nextDay, tickets: () => repo.tickets.list() }
 }
 
 describe('the ready sweep asks about the oldest ready issue, and only it', () => {
@@ -225,6 +228,7 @@ describe('the sweep asks about an issue once a day, and no more', () => {
     expect(second.swept).toBeUndefined()
     expect(second.passed).toEqual([{ thread: 'github:#9', reason: 'sweptToday' }])
     h.settle()
+    h.nextDay()
     expect(h.sweep(board, { ...later, day: '2026-11-25' }).swept, 'tomorrow the rules decide again').toBe('github:#9')
   })
 
