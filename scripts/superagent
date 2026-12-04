@@ -63,18 +63,36 @@ STATE="${STATE_FLAG:-${PI_SUPERAGENT_STATE:-$HOME/.pi/superagent}}"
 # one ticks away, which is the fault this file exists to catch. Only the trailing slash goes; a bare "/" stays.
 case "$STATE" in ??*/) STATE="${STATE%/}" ;; esac
 # Deployment settings live with the state, so the health check's restart and a hand restart start the same
-# router (the GitHub source was on or off depending on whose shell started it). The caller's env still wins.
+# router (the GitHub source was on or off depending on whose shell started it). The file is the record of the
+# deployment, so it wins over what the shell inherited, and a shadow is printed: an inherited value used to
+# win silently, and a router stamps its own environment into everything it starts - the workers, and the
+# `superagent restart` a watchdog runs from a worker's shell - so the number a router booted with could never
+# be replaced by editing config.env. Measured 2026-12-04 (agent-inbox#1434): the file declared
+# PI_SUPERAGENT_MAX_WORKERS=14, `/proc/<router>/environ` carried 12 and PI_SUPERAGENT_REGRANT_CAP=2 against the
+# file's 1, no line named the shadowing, and every tick reported `cap=12` for four hours while the lane read
+# `starved=9`. A caller that must keep its own value names the keys in PI_SUPERAGENT_ENV_OVERRIDE.
 if [ -f "$STATE/config.env" ]; then
   while IFS='=' read -r key value; do
     case "$key" in ''|\#*) continue ;; esac
     # A file edited by hand: a CRLF line ending put a \r in every value, and spaces around the = killed the
-    # start with a bad substitution (audit 2026-11-11). Values are literal, so trimming changes no meaning.
+    # start with a bad substitution (audit 2026-11-11). A trailing ` # note` is the operator's reason for the
+    # number, not part of it: the box's own line reads `PI_SUPERAGENT_MAX_WORKERS=14   # load 6.9 ...`, and
+    # exported verbatim that is not a number, so `configFrom` refuses the start and the declared cap cannot
+    # reach the router at all (agent-inbox#1434). Values are literal, so trimming changes no meaning.
     key="$(printf '%s' "$key" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-    value="$(printf '%s' "$value" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    value="$(printf '%s' "$value" | tr -d '\r' | sed 's/[[:space:]]#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
     case "$key" in
       # Only the router's settings are read: a foreign key (NODE_OPTIONS=..., PATH=...) in the operator's
       # 0600 file must not reach the environment every child of this script inherits (audit 2026-11-11).
-      PI_SUPERAGENT_*) [ -n "${!key+x}" ] || export "$key=$value" ;;
+      PI_SUPERAGENT_*)
+        case ",${PI_SUPERAGENT_ENV_OVERRIDE:-}," in
+          # The named escape hatch: this caller knows better, so its value stays and the file seeds only a gap.
+          *",$key,") [ -n "${!key+x}" ] || export "$key=$value" ;;
+        *)
+          [ -n "${!key+x}" ] && [ "${!key}" != "$value" ] \
+            && echo "superagent: $key=$value from $STATE/config.env replaces the inherited $key=${!key}" >&2
+          export "$key=$value" ;;
+        esac ;;
       *) echo "superagent: ignoring '$key' in $STATE/config.env: only PI_SUPERAGENT_* settings are read" >&2 ;;
     esac
   done < "$STATE/config.env"

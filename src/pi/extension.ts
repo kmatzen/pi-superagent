@@ -9,7 +9,7 @@ import { promisify } from 'node:util'
 
 const runGit = promisify(execFile)
 import { join, resolve } from 'node:path'
-import { Engine, endedByItsPulls, latestReport, type AssessmentOutcome, type Assessor, type Candidate, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
+import { Engine, endedByItsPulls, latestReport, type AssessmentOutcome, type Assessor, type Candidate, type Decision, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import { SqliteRepositories } from './store.ts'
 import {GithubSource, PRIORITY_GRANTS_PER_POLL, WON_SLOT_KEY, publishBody, wonSlotReason, type GithubApi, type IssueState} from './source-github.ts'
 import { ghApi, ghCall, ghPulls } from './gh-api.ts'
@@ -213,7 +213,7 @@ export interface RunningRouter {
   setPaused(v: boolean): void
   isPaused(): boolean
   /** Workers on a run (against the cap), parked between runs, and queued: the panel's load line. */
-  load(): { running: number; parked: number; queued: number; maxWorkers: number; starved: number; oldestStarvedH: number; unanswered: number; swept: number, freeGb?: number }
+  load(): { running: number; parked: number; queued: number; maxWorkers: number; starved: number; oldestStarvedH: number; unanswered: number; declined: number; swept: number, freeGb?: number }
   /** The judge: last decision's age in seconds, its counters, and whether the watchdog calls it stalled. */
   judgeState(): Record<string, unknown>
 }
@@ -254,6 +254,64 @@ export function writeHealth(dir: string, source: { state: string; detail?: strin
     ...(judge ? { judge } : {}),
     ...(disk ? { disk } : {}),
   }, null, 1))
+}
+
+/**
+ * What the judge has said about the ask on one open board issue: the Decisions recorded for its thread, in the
+ * order recorded (the store's own rowid order), and whether a fresh ask is with the judge right now — an Eval in
+ * progress, or Triggers queued for one.
+ */
+export interface AskHistory { decisions: readonly Decision[]; judging: boolean }
+
+/**
+ * Has the judge answered this ask by refusing it? Its last recorded Decision is its answer, and `ignore` is the
+ * refusal: no ticket, no worker, and no free slot that unblocks anything. `unavailable` is the judge failing to
+ * answer, not an answer, so that ask keeps waiting; an accept and a stop leave a ticket behind, which the caller
+ * reads on its own; and a new Trigger on the thread puts the question back to the judge (agent-inbox#1428).
+ */
+export const judgeRefused = (ask: AskHistory): boolean =>
+  !ask.judging && ask.decisions.at(-1)?.kind === 'ignore'
+
+/**
+ * The starvation numbers the tick line and the panel publish. Definitions: `docs/design-capacity-liveness.md`.
+ * Two questions, two numbers, because one number answered both silently and disagreed with an audit twice.
+ * `starved` = open work nobody has ever been put on (what a free slot unblocks). `unanswered` = open work with no
+ * worker on it now. Every open issue counts. An ask the judge has refused counts as neither kind of waiting: it is
+ * published separately as `declined`, so the number the fleet can act on is the one that can reach zero.
+ */
+export const starvationOf = (input: {
+  /** The board listing, as the source last read it. */
+  board: readonly { issue: number; updatedAt: string }[]
+  /** The open tickets, and every ticket (open and ended). */
+  open: readonly Ticket[]
+  all: readonly Ticket[]
+  /** The judge's history of the ask on a thread, keyed by a ticket channel's thread (`#465`). */
+  askOf: (thread: string) => AskHistory
+  now?: number
+}): { starved: number; oldestStarvedH: number; unanswered: number; declined: number } => {
+  const threads = (t: Ticket) => t.channels.map(c => c.thread)
+  const threadOf = (issue: number) => `#${issue}`
+  const open = input.open
+  const claimed = new Set(open.filter(t => { const a = t.assignments.at(-1); return a && a.state !== 'pending' }).flatMap(threads))
+  // Ended tickets count as put-on: finished work waits on a person, not a slot (2026-11-12: two read as waiting).
+  const live = new Set(open.flatMap(threads))
+  const finished = new Set(input.all.filter(t => t.ended).flatMap(threads).filter(thread => !live.has(thread)))
+  const onIt = new Set(open.filter(t => ['running', 'pending', 'ready', 'blocked'].includes(t.assignments.at(-1)?.state ?? '')).flatMap(threads))
+  const unclaimed = input.board.filter(i => !claimed.has(threadOf(i.issue)) && !finished.has(threadOf(i.issue)))
+  // Measured 2026-12-04 (agent-inbox#1428): six of the fourteen asks a reading called starved were refusals the
+  // judge had already given, so the published number had a floor no worker could drain, and 468 readings in six
+  // hours all read above zero. They are decided work, and they are counted as such here, not dropped.
+  const declined = unclaimed.filter(i => judgeRefused(input.askOf(threadOf(i.issue))))
+  const refused = new Set(declined.map(i => threadOf(i.issue)))
+  const waiting = unclaimed.filter(i => !refused.has(threadOf(i.issue)))
+  const hours = (iso: string) => ((input.now ?? Date.now()) - Date.parse(iso)) / 3.6e6
+  const oldest = waiting.reduce((m, i) => Math.max(m, hours(i.updatedAt)), 0)
+  return {
+    starved: waiting.length,
+    oldestStarvedH: Math.round(oldest * 10) / 10,
+    unanswered: input.board.filter(i => !onIt.has(threadOf(i.issue))).length,
+    declined: declined.length,
+  }
 }
 
 export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningRouter {
@@ -318,27 +376,15 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   // unstarted, the oldest 45 hours, while every published number read healthy. The source owns the board, so it
   // hands it over on every poll rather than the metric making a second API call.
   let openBoard: readonly IssueState[] = []
-  const starvation = (): { starved: number; oldestStarvedH: number; unanswered: number } => {
-    // Two questions, two numbers, because one number answered both silently and disagreed with an audit twice.
-    // `starved` = open work nobody has ever been put on (what a free slot unblocks). `unanswered` = open work
-    // with no worker on it now. Every open issue counts. Definitions: docs/design-capacity-liveness.md.
-    const threads = (t: Ticket) => t.channels.map(c => c.thread)
-    const open = repos.tickets.open()
-    const claimed = new Set(open.filter(t => { const a = t.assignments.at(-1); return a && a.state !== 'pending' }).flatMap(threads))
-    // Ended tickets count as put-on: finished work waits on a person, not a slot (2026-11-12: two read as waiting).
-    const live = new Set(open.flatMap(threads))
-    const finished = new Set(repos.tickets.list().filter(t => t.ended).flatMap(threads).filter(thread => !live.has(thread)))
-    const onIt = new Set(open.filter(t => ['running', 'pending', 'ready', 'blocked'].includes(t.assignments.at(-1)?.state ?? '')).flatMap(threads))
-    const board = openBoard
-    const waiting = board.filter(i => !claimed.has(`#${i.issue}`) && !finished.has(`#${i.issue}`))
-    const hours = (iso: string) => (Date.now() - Date.parse(iso)) / 3.6e6
-    const oldest = waiting.reduce((m, i) => Math.max(m, hours(i.updatedAt)), 0)
-    return {
-      starved: waiting.length,
-      oldestStarvedH: Math.round(oldest * 10) / 10,
-      unanswered: board.filter(i => !onIt.has(`#${i.issue}`)).length,
-    }
-  }
+  const starvation = (): { starved: number; oldestStarvedH: number; unanswered: number; declined: number } =>
+    starvationOf({
+      board: openBoard, open: repos.tickets.open(), all: repos.tickets.list(),
+      // The judge's answer lives on the thread, keyed by source, which is where the counter stopped reading.
+      askOf: (thread) => { const t = repos.threads.get(`github:${thread}`); return {
+        decisions: repos.decisions.byThread(`github:${thread}`),
+        judging: !!t?.evaluating || (t?.pending.length ?? 0) > 0,
+      } },
+    })
   /** The judge's unanswered work this pass: read once per poll, because the lane asks per open issue. */
   let judgeQueued = 0
   const github = githubApi
