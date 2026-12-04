@@ -140,7 +140,8 @@ export class Intake extends EnginePart {
     // also does is let one standing eval stop every pass: measured 2026-12-04, 51 of 60 passes ended
     // `skipped=eval-busy` with 0 dispatches, 3 free slots, and 8 ready tickets queued. The knob trades judge
     // pressure for dispatch; 2 lets the sweep use a slot the judge is not sitting on.
-    if (this.repo.threads.active().length >= (this.options.sweepEvalBound ?? 1)) return { skipped: 'eval-busy' }
+    const bound = this.options.sweepEvalBound ?? 1
+    if (this.repo.threads.active().length >= bound) return { skipped: 'eval-busy' }
     const passed: { thread: string; reason: string }[] = []
     // The thread swept was a parked one past its wake, not an ask nobody has ever been put on.
     let parked = false
@@ -155,9 +156,9 @@ export class Intake extends EnginePart {
       const stored = this.repo.threads.get(thread)
       // Newer than the sweep cursor is live conversation: the comment and review paths already heard it.
       if (stored?.lastAt && stored.lastAt > pass.cursor) { passed.push({ thread, reason: 'liveActivity' }); continue }
-      // The bound is global, so a thread the judge is already deciding is excluded here: the sweep does not put a
-      // second ask on an eval in flight for the same thread.
-      if (stored && ((stored.pending?.length ?? 0) > 0 || stored.evaluating)) {
+      // A raised bound is global, so the per-thread exclusion comes with it: the sweep never puts a second ask on
+      // a thread the judge is already deciding. At the default bound the global check above already covers it.
+      if (bound > 1 && stored && ((stored.pending?.length ?? 0) > 0 || stored.evaluating)) {
         passed.push({ thread, reason: 'evalInFlight' }); continue
       }
       const onThread = stored ? this.ticketsOnThread(stored) : []
