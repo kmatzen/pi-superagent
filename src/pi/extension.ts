@@ -38,6 +38,7 @@ import { workerRole } from './worker-role.ts'
 import { createPanelServer } from './server.ts'
 import { checkoutRepository, guardExtension, prepareWorkspace, setupProblems } from './workspace.ts'
 import { briefFor, ghAccounts, loadSdk, policyOf, pullBrief, scopeOf, type RouterConfig, type SdkSurface } from './router.ts'
+import { ghPushProbe, namedRepos, parseTokenMap, preflightRefusal, pushAccessCache, selectTokenFile, type PullMode } from './push-access.ts'
 import { escapeControlTokens, unescapeControlTokens } from './chatml.ts'
 
 /**
@@ -86,6 +87,21 @@ export const SWEEP_EVAL_BOUND = 1
 /** A labelled ask is an explicit operator request, so 6 a day (3x) where the queue gets 2: measured 2026-11-19, those 2 left 43 starved tickets and zero launches, and one launch per poll bounds the loop. */
 export const PRIORITY_REGRANT_CAP = 6
 
+/**
+ * Unanswered judge work the standing queue will grant into (`PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG`): a grant is a
+ * Trigger and a Trigger buys a judge turn. Measured 2026-12-04, six hours of a healthy router — 89 grants issued
+ * while the judge was reaped 3 times, a re-open cost 323 s and an answered turn 27-56 s, so one 45 s beat drains
+ * one turn, and 4 is three beats of judge time.
+ */
+export const REGRANT_JUDGE_BACKLOG = 4
+
+/** Queued Triggers, each thread's in-flight Eval, plus `prompts` the router could not feed the session (the wedge). */
+export const judgeBacklog = (threads: readonly { pending?: string[], evaluating?: unknown }[], prompts = 0): number =>
+  threads.reduce((n, t) => n + (t.pending?.length ?? 0) + (t.evaluating ? 1 : 0), prompts)
+
+/** At the limit the lane stands down; a deferral spends no grant, so the ask launches on the pass the queue drains. */
+export const regrantDefers = (queued: number, limit = REGRANT_JUDGE_BACKLOG): boolean => queued >= limit
+
 /** May a thread be re-granted? An open ticket: by its work's state. No ticket ever: yes, it is starved work, unless
  *  its request is with the judge now. Only ended tickets: no, the work is decided (finished, awaiting its pull
  *  requests, or stopped) and would be duplicated. */
@@ -122,7 +138,9 @@ export const sweepReasonCounts = (passed: SweepResult['passed']): Record<string,
   for (const p of passed ?? []) counts[p.reason] = (counts[p.reason] ?? 0) + 1
   return counts
 }
-export interface RegrantCounters { day: string, perIssue: Record<string, number>, cappedOn?: Record<string, string> }
+export interface RegrantCounters { day: string, perIssue: Record<string, number>, cappedOn?: Record<string, string>,
+  /** Threads whose deferral the day already said, so a board-wide backlog is not thousands of identical lines. */
+  deferredOn?: Record<string, string> }
 /** Grants this issue already spent today. Counters from another day read as zero, which is what the day rollover means. */
 export const regrantUsed = (counters: RegrantCounters | undefined, key: string, day: string): number =>
   counters?.day === day ? counters.perIssue[key] ?? 0 : 0
@@ -313,6 +331,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     githubAs: cfg.githubTokenFile ? 'token file' : 'gh login',
     maxWorkers: cfg.maxConcurrent ?? 4, tickMs: cfg.tickMs ?? 30_000,
     regrantCap: cfg.regrantCap ?? REGRANT_CAP, priorityRegrantCap: cfg.priorityRegrantCap ?? PRIORITY_REGRANT_CAP,
+    regrantJudgeBacklog: cfg.regrantJudgeBacklog ?? REGRANT_JUDGE_BACKLOG,
   })
   const issueOf = (m: OutboundMessage): string | undefined =>
     m.channel.source === 'github' ? (m.channel.address as { issue?: string } | undefined)?.issue : undefined
@@ -368,6 +387,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         judging: !!t?.evaluating || (t?.pending.length ?? 0) > 0,
       } },
     })
+  /** The judge's unanswered work this pass: read once per poll, because the lane asks per open issue. */
+  let judgeQueued = 0
   const github = githubApi
     ? new GithubSource(githubApi, {
         repo: cfg.githubRepo ?? '', self: cfg.githubSelf ?? cfg.self, bots: cfg.bots,
@@ -394,6 +415,16 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
               log.line('info', 'regrant.capped', { thread: key, issue, day, used: regrantUsed(counters, key, day), cap })
               repos.kv.set(REGRANT_KEY, { day, perIssue: counters?.perIssue ?? {},
                 cappedOn: { ...(counters?.cappedOn ?? {}), [key]: day } })
+            }
+            return false
+          }
+          // A grant buys a judge turn: a backed-up judge defers it, and the deferral spends no grant (agent-inbox#1410).
+          const backlogLimit = cfg.regrantJudgeBacklog ?? REGRANT_JUDGE_BACKLOG
+          if (regrantDefers(judgeQueued, backlogLimit)) {
+            if (counters?.deferredOn?.[key] !== day) {
+              log.line('info', 'regrant.deferred', { thread: key, issue, day, queued: judgeQueued, limit: backlogLimit })
+              repos.kv.set(REGRANT_KEY, { day, perIssue: counters?.perIssue ?? {}, cappedOn: counters?.cappedOn ?? {},
+                deferredOn: { ...(counters?.deferredOn ?? {}), [key]: day } })
             }
             return false
           }
@@ -461,11 +492,15 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   /** Reap-and-reopen tries per healthy run: past them the pane is the answer, and a person runs `superagent restart`. */
   const JUDGE_REOPENS = 3
   let judgeReopens = 0
+  /** Set with the spent allowance's one line, so the refusals that follow are silent. */
+  let reopenSaid = false
   // Opening a session takes 20-45 seconds measured, and every eval that arrives in that window used to
   // start its own: the log showed eight judges open at once and the panel unable to answer a request.
   let judgeOpening: Promise<void> | undefined
   const openTheJudge = (): Promise<void> => judgeOpening ??= doOpenJudge()
   const evalIdOf = (body: string): string => /Assess eval (\S+)/.exec(body)?.[1] ?? ''
+  /** The candidate's own thread line: a delivery log line without it can only be attributed from the store. */
+  const evalThreadOf = (body: string): string => /\nThread (\S+)/.exec(body)?.[1] ?? ''
   // The numbers the 47-minute wedge on 2026-11-25 was read from by hand afterwards (agent-inbox#1022): 182
   // prompts, 80 runs, 69 settles, and no line in the trail that said "nothing has decided for 47 minutes".
   const judgeStats = { prompts: 0, runs: 0, settled: 0 }
@@ -473,6 +508,10 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   let lastDecisionAt = Date.now()
   let lastDecisionKind = ''
   let deliveriesSinceDecision = 0
+  /** Judgements the operator's pane answered with no judge open, and when that began. A pane decides in a minute,
+   *  so it leaves no eval owed for `judgeStallMs` — the only condition that reopened a judge (agent-inbox#1390). */
+  let paneFallbacks = 0
+  let paneFallbackSince = 0
   const reapJudge = (reason: string): void => {
     const dead = judge
     judge = undefined
@@ -503,8 +542,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         onUnready: reason => reapJudge(reason),
         onActivity: what => {
           judgeStats[what === 'prompt' ? 'prompts' : what === 'run_end' ? 'runs' : 'settled'] += 1
-          // A run that ended is proof the judge works, so the reopen allowance is whole again for the next wedge.
-          if (what === 'run_end') judgeReopens = 0
+          // Proof the judge works: the reopen allowance is whole again, and the pane is no longer carrying triage.
+          if (what === 'run_end') { judgeReopens = 0; reopenSaid = false; paneFallbackSince = 0 }
         },
         // A turn that ended without ticket_decide holds the one in-flight slot until the eval's deadline;
         // free it now, and the engine's expiry requeues the eval.
@@ -527,9 +566,11 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   const reopenJudge = (reason: string): void => {
     if (judge || judgeOpening) return
     if (judgeReopens >= JUDGE_REOPENS) {
-      log.line('warn', 'judge.reopen_exhausted', { attempts: judgeReopens, reason })
+      // Said once, not once per judgement: the fallback path asks on every delivery (2026-11-24, 480 lines an hour).
+      if (!reopenSaid) { reopenSaid = true; log.line('warn', 'judge.reopen_exhausted', { attempts: judgeReopens, reason }) }
       return
     }
+    reopenSaid = false
     judgeReopens += 1
     judgeFailed = false
     log.line('warn', 'judge.reopen', { attempt: judgeReopens, reason })
@@ -540,20 +581,26 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       const evalId = evalIdOf(body)
       deliveriesSinceDecision += 1
       if (judge && !judge.wedged) {
-        log.line('info', 'eval.deliver', { eval: evalId, bytes: body.length, target: 'judge' })
+        log.line('info', 'eval.deliver', { eval: evalId, thread: evalThreadOf(body), bytes: body.length, target: 'judge' })
         judge.prompt(body)
         return
       }
       // Never park a judgement in the operator's pane while the judge is merely starting: it is answered
       // twice, and the pane is the thing that must stay usable. The pane is the fallback only when the
       // judge cannot open at all, or failed the readiness probe.
-      judgeQueue.push(body)
       if (judgeFailed || judge?.wedged) {
-        log.line('warn', 'eval.deliver', { eval: evalId, bytes: body.length, target: 'pane-fallback' })
+        paneFallbacks += 1
+        paneFallbackSince ||= Date.now()
+        log.line('warn', 'eval.deliver', { eval: evalId, thread: evalThreadOf(body), bytes: body.length, target: 'pane-fallback', paneFallbacks })
         pi.sendUserMessage(body, { deliverAs: 'followUp' })
+        // The watchdog reopens a judge only for an eval owed past `judgeStallMs`, and a pane that answers in a
+        // minute leaves none owed, so the fallback asks here, bounded by the same `JUDGE_REOPENS` allowance a
+        // reap gets. Not queued: a judge opened later must not be fed what the pane already answered.
+        reopenJudge(`${paneFallbacks} judgement(s) answered in the operator's pane with no judge session`)
         return
       }
-      log.line('info', 'eval.deliver', { eval: evalId, bytes: body.length, target: 'judge-starting' })
+      judgeQueue.push(body)
+      log.line('info', 'eval.deliver', { eval: evalId, thread: evalThreadOf(body), bytes: body.length, target: 'judge-starting' })
       void openTheJudge()
     },
   }
@@ -584,6 +631,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     wedged: judge?.wedged === true,
     prompts: judgeStats.prompts, runs: judgeStats.runs, settled: judgeStats.settled,
     queued: judgeQueue.length,
+    paneFallbacks,
+    paneFallbackAgeSec: paneFallbackSince ? Math.max(0, Math.round((Date.now() - paneFallbackSince) / 1000)) : 0,
     lastDecisionAt: new Date(lastDecisionAt).toISOString(),
     lastDecisionAgeSec: Math.max(0, Math.round((Date.now() - lastDecisionAt) / 1000)),
     deliveriesSinceDecision,
@@ -742,11 +791,13 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     const channel = ticket.channels[0]
     if (!channel) return
     const said = origin === 'launch' ? ''
-      : createHash('sha1').update(JSON.stringify([run.state, run.summary, run.question ?? null, run.pullRequests ?? []])).digest('hex').slice(0, 12)
+      : createHash('sha1').update(JSON.stringify([run.state, run.summary, run.question ?? null, run.pullRequests ?? [], run.branch ?? null])).digest('hex').slice(0, 12)
     outbox.send({ id: `report:${assignmentId}:${origin}:${said}`, channel, kind: 'reply', ticketId: ticket.id,
       // The receipt is egress to a human-facing issue: restore control tokens the boundary escaped, so
       // quoted context reads as its author wrote it (agent-inbox#1085).
-      text: unescapeControlTokens(receiptText(channel.thread, origin, run, relaunched, tracker.url(ticket.id), checksPending(ticket))) })
+      text: unescapeControlTokens(receiptText(channel.thread, origin,
+        { ...run, ...(run.branch ? { workspace: `${cfg.worktreeRoot}/${ticket.id}` } : {}) },
+        relaunched, tracker.url(ticket.id), checksPending(ticket))) })
   }
   // One fresh worker per crash, per ticket per process; the engine's retry requeues comments the dead one never read.
   const relaunched = new Set<string>()
@@ -1270,11 +1321,46 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     return workerTmp(dir)
   }
 
+  // One credential per target repository, and one probe of what it can do: measured 2026-12-01, five tickets on a
+  // personal repository ran to completion and then stalled at a push the deployment already knew was refused.
+  const tokenRules = parseTokenMap(cfg.workerTokenMap)
+  const targetRepo = (ticket: Ticket): string | undefined => {
+    const channel = ticket.channels[0]
+    const repo = channel?.source === 'github' ? (channel.address as { repo?: string } | undefined)?.repo : undefined
+    return repo ?? cfg.githubRepo
+  }
+  const probeAccess = pushAccessCache(ghPushProbe(cfg.ghBin))
+  const modes = new Map<string, PullMode>()
+  const preflight = async (ticket: Ticket): Promise<string | undefined> => {
+    const repo = targetRepo(ticket)
+    const file = selectTokenFile(repo, tokenRules, cfg.workerTokenFile)
+    if (cfg.blockedCommands?.includes('gh')) return undefined
+    const access = await probeAccess(repo ?? '', file)
+    // The channel's repository is the ask board; the repository the worker pushes to is the one the ticket names, so
+    // probe both. A name that 404s (prose, a path) is no candidate: only a repository GitHub knows can set the mode.
+    const named = namedRepos([ticket.title, ticket.mandate?.scope]).filter(r => r !== repo)
+    const checked = [access]
+    for (const candidate of named) {
+      const found = await probeAccess(candidate, selectTokenFile(candidate, tokenRules, cfg.workerTokenFile))
+      if (found.verdict !== 'unreachable') checked.push(found)
+    }
+    const mode: PullMode | undefined = checked.every(c => c.push === true) ? 'pull-request'
+      : checked.some(c => c.push === false) ? 'patch-and-receipt' : undefined
+    if (mode) modes.set(ticket.id, mode)
+    log.line('info', 'worker.preflight', {
+      ticket: ticket.id, repo: repo ?? null, mode: mode ?? 'unchanged',
+      repos: checked.map(c => `${c.repo}:${c.verdict}`),
+      credential: file ? file.split('/').pop() ?? null : null, detail: access.detail.slice(0, 200),
+    })
+    return preflightRefusal(repo, access)
+  }
+
   const executor = new PiExecutor(engine, {
     launch: async ({ ticket, report }) => {
       const channel = ticket.channels[0]
       // A ticket with no workspace is the ticket's failure, with the command's own output as the summary.
-      const token = cfg.workerTokenFile ? workerToken(cfg.workerTokenFile, (event, fields) => log.line('warn', event, fields)) : undefined
+      const tokenFile = selectTokenFile(targetRepo(ticket), tokenRules, cfg.workerTokenFile)
+      const token = tokenFile ? workerToken(tokenFile, (event, fields) => log.line('warn', event, fields)) : undefined
       const workspace = prepareWorkspace({
         root: cfg.worktreeRoot, ticketId: ticket.id, stateDir: cfg.dataDir,
         ...(cfg.prepare ? { prepare: cfg.prepare } : {}),
@@ -1289,7 +1375,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
           env: {
             // The bot's token is the worker's `gh` identity (operator, 2026-11-10), named by its file: the worker
             // role reads it, because the arguments of `herdr tab create` are readable by every local user.
-            ...(token && cfg.workerTokenFile ? { PI_SUPERAGENT_WORKER_TOKEN_FILE: cfg.workerTokenFile } : {}),
+            ...(token && tokenFile ? { PI_SUPERAGENT_WORKER_TOKEN_FILE: tokenFile } : {}),
             ...(cfg.blockedCommands?.length ? { PI_SUPERAGENT_BLOCKED: cfg.blockedCommands.join(',') } : {}),
             ...(cfg.allowDelegation ? { PI_SUPERAGENT_ALLOW_DELEGATION: '1' } : {}),
             // The board's repository, whose issues only the router closes: the worker role refuses a closing keyword for one.
@@ -1352,6 +1438,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     },
   }, {
     worktreeFor: ticket => `${cfg.worktreeRoot}/${ticket.id}`,
+    preflight,
     briefFor: ticket => {
       const left = notesLeft()[ticket.id]
       const words = personWords(ticket) + (left
@@ -1367,10 +1454,11 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       const repo = address?.repo ?? cfg.githubRepo
       // Without gh the worker cannot open a pull request, so it is not asked to. Without a token of its own it
       // cannot push either, and the old brief sent it to try: measured, gh answers "please run gh auth login".
+      // With a token that reads the repository but cannot push to it, the preflight's mode says so at the start.
       const pulls = cfg.blockedCommands?.includes('gh') ? ''
-        : `\n${cfg.workerTokenFile
-          ? pullBrief(issue && repo ? `${repo}#${issue}` : undefined)
-          : pullBrief(undefined, false)}`
+        : !selectTokenFile(repo, tokenRules, cfg.workerTokenFile) ? `\n${pullBrief(undefined, false)}`
+        : `\n${pullBrief(issue && repo ? `${repo}#${issue}` : undefined,
+          modes.get(ticket.id) ?? (cfg.workerTokenFile ? 'pull-request' : false))}`
       // The mandate scope, the title, the person's words, the last worker's notes and its failure summary all
       // ride out here, so the whole rendered brief is armored in one place: idempotent, so the engine's own
       // prose (which carries no control tokens) passes through untouched (agent-inbox#1085).
@@ -1568,6 +1656,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     await closer.flush()
     let triggers: Trigger[] = []
     if (github) {
+      // Read here, once, for the grants this pass's poll is about to ask for: the re-grant lane asks per open issue.
+      judgeQueued = judgeBacklog(repos.threads.active(), judgeQueue.length)
       const pollAt = Date.now()
       enter('poll')
       // A failing poll is not a quiet tick: a router that cannot hear GitHub looks healthy forever, so three
@@ -1805,6 +1895,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     noteJudge(finished)
     log.line('info', 'tick', {
       n: sweeps, inflight: repos.threads.active().filter(t => t.evaluating).length,
+      judgeQueued,
       running: executor.running, parked: executor.parked, cap: executor.capacity,
       open: repos.tickets.open().length, ms: finished - started,
       ...starvation(),
@@ -1919,15 +2010,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     const said = repos.kv.get<{ day: string; issue?: number }>(DISK_LOW_KEY)
     if (said?.day === day) return
     if (!githubApi) { log.line('warn', 'disk.low_unreportable', { reason: 'no github source' }); return }
-    const body = [
-      `**${d.freeGb} GB free on the fleet box is under the ${d.floorGb} GB launch floor.**`,
-      '',
-      `- Work root: \`${cfg.worktreeRoot}\`. Launches pause at ${Math.round(d.floorGb / 2)} GB.`,
-      '- The engine swept settled checkouts, per-ticket scratch and the shared caches; `engine.log` lines',
-      '  `worktree.pressure_sweep` and `worktree.swept` say what each pass took and what it refused to take.',
-      '- `health.json` carries this as its `disk` block, and the panel shows the number beside the worker load.',
-      '- The remedy that worked last time: `superagent remedy`, then check the worktrees of ended tickets.',
-    ].join('\n')
+    const body = diskLowAlertBody(d, cfg.worktreeRoot)
     const title = `fleet: disk at ${d.freeGb} GB free, under the ${d.floorGb} GB floor (${cfg.githubRepo ?? 'no repo'})`
     const saidOn = cfg.alertIssue
       ? githubApi.postComment(cfg.alertIssue, body).then(() => cfg.alertIssue)
@@ -1941,6 +2024,43 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     log.line('warn', 'disk.low', { ...d, workRoot: cfg.worktreeRoot })
     reportLowDisk(d)
   })
+  // `disk.low` names the box, never a job, and a sweep may not take a running job's files: measure each running folder so the size reaches the ticket that grew it. (agent-inbox#1414)
+  const folderWatchMs = cfg.folderWatchMs ?? FOLDER_WATCH_DEFAULT_MS
+  const sayFolderGrowth = folderGrowthWarner(cfg.folderWarnEveryMs ?? folderWatchMs, growth => {
+    log.line('warn', 'disk.folder_growth', {
+      ...growth, folderMb: Math.round(growth.bytes / 1024 ** 2), grewMb: Math.round(growth.grewBytes / 1024 ** 2),
+      workRoot: cfg.worktreeRoot,
+    })
+    const channel = repos.tickets.get(growth.job)?.channels[0]
+    if (!channel) return
+    const at = (deps.now ? deps.now() : new Date().toISOString()).slice(0, 16)
+    outbox.send({
+      id: `folder:${growth.job}:${at}`, channel, kind: 'notice', ticketId: growth.job,
+      text: `**This job's working folder is what took the box under its free-space floor.**\n\n` +
+        `- ${growth.detail.charAt(0).toUpperCase()}${growth.detail.slice(1)}.\n`
+        + '- The router sweeps settled checkouts, per-ticket scratch and the shared caches; it never deletes a '
+        + 'running job\'s files, so this growth stops when someone moves big output outside the workspace (a '
+        + 'remote build, a path outside the checkout) and deletes what the run no longer reads.\n'
+        + '- `engine.log` carries this as `disk.folder_growth`, and `superagent status` shows the free space.',
+    })
+  })
+  let watchingFolders = false
+  let lastFolderWatch = 0
+  const watchFolders = async (floorBytes: number, free: number): Promise<void> => {
+    if (watchingFolders) return
+    watchingFolders = true
+    try {
+      const sizeOf = deps.sizeOf ?? dirBytes
+      const samples = new Map<string, FolderSample>()
+      for (const job of liveTickets()) {
+        const dir = join(cfg.worktreeRoot, job)
+        if (existsSync(dir)) samples.set(job, { bytes: await sizeOf(dir), free })
+      }
+      sayFolderGrowth(samples, floorBytes)
+    } catch (error) {
+      log.line('warn', 'disk.folder_watch_failed', { error: String(error).slice(0, 200) })
+    } finally { watchingFolders = false }
+  }
   // One statfs per beat. Below half the floor no new worker starts: on 2026-11-18 the box reached 0 bytes with 8
   // workers running and 68 queued, and every launch is a clone plus an install. Launches resume once a sweep frees it.
   const checkDisk = async (): Promise<void> => {
@@ -1949,6 +2069,11 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     const free = await freeBytesOf(cfg.worktreeRoot)
     diskState = diskHealth(free, min, (deps.now ? deps.now() : new Date().toISOString()))
     if (diskState) sayDiskLow(diskState)
+    // Off the beat, and on its own window: one cold `du` took 30 s and held the whole pass (2026-11-13).
+    if (Date.now() - lastFolderWatch >= folderWatchMs) {
+      lastFolderWatch = Date.now()
+      void watchFolders(min, free)
+    }
     const critical = free < min / 2
     if (critical !== diskCritical) {
       diskCritical = critical
@@ -2123,9 +2248,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       `- Evals delivered since the last decision: ${s.deliveriesSinceDecision}.`,
       `- Oldest eval the judge owes an answer to: ${s.unansweredAgeSec}s, with ${s.unanswered} unanswered.`,
       '',
-      'The panel shows the same numbers at `/api/state` (`lastDecisionAgeSec`), and `health.json` carries them as a failing part.',
-      'The router has already reaped the judge session and opened a new one; its unanswered evals went back for a fresh ask.',
-      'If it stalls again, the remedy that worked last time is `superagent restart`: it rebuilds the judge session and adopts every worker.',
+      JUDGE_STALL_ALERT_TAIL,
     ].join('\n')
     const title = `fleet: the judge decided nothing for ${Math.round(ageSec / 60)} minutes (${cfg.githubRepo ?? 'no repo'})`
     const saidOn = cfg.alertIssue
@@ -2147,9 +2270,15 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       judgeStallAt = 0
       // The age belongs in health.json every beat, not only with the alarm: a health job sets its own threshold,
       // and an operator sees the number climbing before anything is red.
-      judgeHealth = { state: 'ok', detail: lastDecisionKind ? `last decision ${lastDecisionKind}` : 'no decision since boot',
-        at: new Date(now).toISOString(), lastDecisionAgeSec: ageSec, deliveriesSinceDecision, wedged: judge?.wedged === true,
-        ...unansweredFields() }
+      const carried = paneFallbackSince > 0 && now - paneFallbackSince > judgeStallMs
+      judgeHealth = carried
+        // Triage is running, and this block reading `ok` is how 17 hours of pane fallback read as a working fleet.
+        ? { state: 'error', detail: `no judge session: ${paneFallbacks} judgement(s) answered in the operator's pane for ${Math.round((now - paneFallbackSince) / 60_000)} min`,
+            at: new Date(now).toISOString(), lastDecisionAgeSec: ageSec, deliveriesSinceDecision, wedged: judge?.wedged === true,
+            paneFallbacks, ...unansweredFields() }
+        : { state: 'ok', detail: lastDecisionKind ? `last decision ${lastDecisionKind}` : 'no decision since boot',
+            at: new Date(now).toISOString(), lastDecisionAgeSec: ageSec, deliveriesSinceDecision, wedged: judge?.wedged === true,
+            paneFallbacks, ...unansweredFields() }
       return
     }
     const first = !judgeStallAt
@@ -2170,7 +2299,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     lastJudgeReport = now
     judgeHealth = { state: 'error', detail, at: new Date(now).toISOString(), lastDecisionAgeSec: ageSec,
       deliveriesSinceDecision, prompts: s.prompts, runs: s.runs, settled: s.settled, session: s.session, wedged: s.wedged,
-      ...unansweredFields() }
+      paneFallbacks, ...unansweredFields() }
     // Recover before waking a person: the reaped session's evals go back, and a session that answers is opened.
     if (first) {
       if (judge) reapJudge(`no answer for ${Math.round(unansweredMs / 60_000)} min on ${unanswered} eval(s)`)
@@ -2419,6 +2548,9 @@ export function diskHealth(free: number, floorBytes: number, at = new Date().toI
  *  and a report file lands as 0 bytes, which wedged the fleet for 8 hours. */
 export const MIN_FREE_DEFAULT_GB = 20
 
+/** The window between folder readings, in ms: a `du` per running job, so not every beat. */
+export const FOLDER_WATCH_DEFAULT_MS = 5 * 60_000
+
 /** Free bytes this process can write: `bavail`, not `bfree` — the reserved blocks are not ours. An unreadable
  *  path answers Infinity, because deleting files on a number you could not read is the wrong way to fail. */
 export const freeBytesOf = async (path: string): Promise<number> => {
@@ -2439,6 +2571,89 @@ export function diskLowEmitter(everyMs: number, emit: (d: DiskHealth) => void, n
     last = now()
     emit(d)
     return true
+  }
+}
+
+/** Read in one pass: the rule below weighs the folder's growth against the free-space drop in this same reading. */
+export interface FolderSample {
+  bytes: number
+  free: number
+}
+
+export interface FolderGrowth {
+  /** The job identifier: the ticket, which is also the folder's name under the work root. */
+  job: string
+  /** Both sizes in bytes, where every disk knob in this file is in GB. */
+  bytes: number
+  grewBytes: number
+  freeGb: number
+  floorGb: number
+  /** Preworded, so `engine.log` and the ticket comment quote a person the same numbers. */
+  detail: string
+}
+
+const GiB = 1024 ** 3
+/** One decimal: `diskHealth` rounds to whole GB, and a 900 MB folder must not read as "0 GB" beside it. */
+const gbText = (bytes: number): string => `${Math.round(bytes / GiB * 10) / 10} GB`
+
+export function folderGrowthWarnings(
+  previous: ReadonlyMap<string, FolderSample>,
+  samples: ReadonlyMap<string, FolderSample>,
+  floorBytes: number,
+): FolderGrowth[] {
+  if (!(floorBytes > 0)) return []
+  const grew: { job: string; bytes: number; grewBytes: number; free: number; bar: number }[] = []
+  for (const [job, now] of samples) {
+    const was = previous.get(job)
+    // A job with no previous reading is a baseline, not a growth: a router restart re-baselines every job.
+    if (!was) continue
+    const grewBytes = now.bytes - was.bytes
+    // An unreadable filesystem reads `free: Infinity` (see `freeBytesOf`) and is under no floor.
+    if (!(grewBytes > 0) || !(now.free < floorBytes)) continue
+    const shortfall = floorBytes - now.free
+    const dropped = was.free - now.free
+    const bar = Number.isFinite(dropped) && dropped > 0 ? Math.min(shortfall, dropped) : shortfall
+    grew.push({ job, bytes: now.bytes, grewBytes, free: now.free, bar })
+  }
+  if (!grew.length) return []
+  // Summed across the running folders: two jobs that grew 6 GB each are why a box 10 GB under the floor is there.
+  const totalGrew = grew.reduce((sum, g) => sum + g.grewBytes, 0)
+  return grew
+    .filter(g => totalGrew >= g.bar)
+    .sort((a, b) => b.grewBytes - a.grewBytes)
+    .map(g => ({
+      job: g.job,
+      bytes: g.bytes,
+      grewBytes: g.grewBytes,
+      freeGb: Math.round(g.free / GiB),
+      floorGb: Math.round(floorBytes / GiB),
+      detail: `${g.job}'s working folder measured ${gbText(g.bytes)}, ${gbText(g.grewBytes)} of it since the last `
+        + `reading, and the box is at ${gbText(g.free)} free against its ${gbText(floorBytes)} floor`,
+    }))
+}
+
+/** One warning per job per period; space back above the floor clears the timers, per job, since each lands on its own ticket. */
+export function folderGrowthWarner(everyMs: number, emit: (g: FolderGrowth) => void,
+                                   now: () => number = Date.now):
+    (samples: ReadonlyMap<string, FolderSample>, floorBytes: number) => FolderGrowth[] {
+  let previous = new Map<string, FolderSample>()
+  const lastAt = new Map<string, number>()
+  return (samples: ReadonlyMap<string, FolderSample>, floorBytes: number): FolderGrowth[] => {
+    const alerts = folderGrowthWarnings(previous, samples, floorBytes)
+    previous = new Map(samples)
+    const underFloor = [...samples.values()].some(s => s.free < floorBytes)
+    if (!underFloor) { lastAt.clear(); return [] }
+    const at = now()
+    const said: FolderGrowth[] = []
+    for (const g of alerts) {
+      const last = lastAt.get(g.job)
+      if (last !== undefined && at - last < everyMs) continue
+      lastAt.set(g.job, at)
+      emit(g)
+      said.push(g)
+    }
+    for (const job of [...lastAt.keys()]) if (!samples.has(job)) lastAt.delete(job)
+    return said
   }
 }
 
@@ -2520,6 +2735,35 @@ export const SCRATCH_CAP_DEFAULT_GB = 4
 
 export const scratchCapBytesOf = (cfg: { scratchCapGb?: number }): number =>
   (cfg.scratchCapGb ?? SCRATCH_CAP_DEFAULT_GB) * 1024 ** 3
+
+/**
+ * The disk alarm's own text, exported so a test can read it. It is posted on the alert issue every fleet
+ * worker is dispatched on, and until agent-inbox#1357 its last line told that worker to run
+ * `superagent remedy` — a verb the worker's brief forbids ("never run status, stop, start, restart or
+ * remedy against" the live state directory) and its own guard refuses (pi-harness
+ * `extensions/worker-signal-guard.ts`, `SUPERAGENT_VERBS`), so the alarm's remedy was a guaranteed
+ * mid-ticket refusal. The alert states the operator's repair instead of ordering the worker into it.
+ */
+export const diskLowAlertBody = (d: DiskHealth, worktreeRoot: string): string => [
+  `**${d.freeGb} GB free on the fleet box is under the ${d.floorGb} GB launch floor.**`,
+  '',
+  `- Work root: \`${worktreeRoot}\`. Launches pause at ${Math.round(d.floorGb / 2)} GB.`,
+  '- The engine swept settled checkouts, per-ticket scratch and the shared caches; `engine.log` lines',
+  '  `worktree.pressure_sweep` and `worktree.swept` say what each pass took and what it refused to take.',
+  '- `health.json` carries this as its `disk` block, and the panel shows the number beside the worker load.',
+  `- A worker's part is to report the number in \`ticket_report\` and keep big downloads off the box: a worker`,
+  '  session is refused by its own guard if it runs `superagent status/stop/start/restart/remedy` against the',
+  `  live state directory. \`superagent remedy\` is an operator command, run from the operator's own shell.`,
+].join('\n')
+
+/** The judge-stall alarm's last lines, exported for the same test (the same hazard, second instance). */
+export const JUDGE_STALL_ALERT_TAIL = [
+  'The panel shows the same numbers at `/api/state` (`lastDecisionAgeSec`), and `health.json` carries them as a failing part.',
+  'The router has already reaped the judge session and opened a new one; its unanswered evals went back for a fresh ask.',
+  '`superagent restart` rebuilds the judge session and adopts every worker; it is an operator command, and a',
+  'worker session is refused by its own guard for running it, so a worker reports the numbers above in',
+  '`ticket_report` instead.',
+].join('\n')
 
 /**
  * Delete the oldest entries of a ticket's scratch directory until it fits `capBytes`; oldest first, because a
@@ -2984,7 +3228,10 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const minFreeGb = positiveNumber('PI_SUPERAGENT_MIN_FREE_GB', env.PI_SUPERAGENT_MIN_FREE_GB)
   const scratchCapGb = positiveNumber('PI_SUPERAGENT_SCRATCH_CAP_GB', env.PI_SUPERAGENT_SCRATCH_CAP_GB)
   const diskLowEveryMs = positiveNumber('PI_SUPERAGENT_DISK_LOW_EVERY_MS', env.PI_SUPERAGENT_DISK_LOW_EVERY_MS)
+  const folderWatchMs = positiveNumber('PI_SUPERAGENT_FOLDER_WATCH_MS', env.PI_SUPERAGENT_FOLDER_WATCH_MS)
+  const folderWarnEveryMs = positiveNumber('PI_SUPERAGENT_FOLDER_WARN_EVERY_MS', env.PI_SUPERAGENT_FOLDER_WARN_EVERY_MS)
   const workerTokenFile = env.PI_SUPERAGENT_WORKER_TOKEN_FILE?.trim()
+  const workerTokenMap = env.PI_SUPERAGENT_WORKER_TOKEN_FILES?.trim()
   const claimsFile = env.PI_SUPERAGENT_CLAIMS_FILE?.trim()
   const workerStartMs = positiveNumber('PI_SUPERAGENT_WORKER_START_MS', env.PI_SUPERAGENT_WORKER_START_MS)
   const workerQuietMinutes = positiveNumber('PI_SUPERAGENT_WORKER_QUIET_MINUTES', env.PI_SUPERAGENT_WORKER_QUIET_MINUTES)
@@ -2998,6 +3245,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const regrantCap = positiveNumber('PI_SUPERAGENT_REGRANT_CAP', env.PI_SUPERAGENT_REGRANT_CAP)
   const sweepEvalBound = positiveNumber('PI_SUPERAGENT_SWEEP_EVAL_BOUND', env.PI_SUPERAGENT_SWEEP_EVAL_BOUND)
   const priorityRegrantCap = positiveNumber('PI_SUPERAGENT_PRIORITY_REGRANT_CAP', env.PI_SUPERAGENT_PRIORITY_REGRANT_CAP)
+  const regrantJudgeBacklog = positiveNumber('PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG', env.PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG)
   const workerMemoryGb = positiveNumber('PI_SUPERAGENT_WORKER_MEMORY_GB', env.PI_SUPERAGENT_WORKER_MEMORY_GB)
   const judgeReadyMs = positiveNumber('PI_SUPERAGENT_JUDGE_READY_MS', env.PI_SUPERAGENT_JUDGE_READY_MS)
   const judgeStallMs = positiveNumber('PI_SUPERAGENT_JUDGE_STALL_MS', env.PI_SUPERAGENT_JUDGE_STALL_MS)
@@ -3025,7 +3273,10 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(minFreeGb === undefined ? {} : { minFreeGb: Math.floor(minFreeGb) }),
     ...(scratchCapGb === undefined ? {} : { scratchCapGb }),
     ...(diskLowEveryMs === undefined ? {} : { diskLowEveryMs }),
+    ...(folderWatchMs === undefined ? {} : { folderWatchMs }),
+    ...(folderWarnEveryMs === undefined ? {} : { folderWarnEveryMs }),
     ...(workerTokenFile ? { workerTokenFile } : {}),
+    ...(workerTokenMap ? { workerTokenMap } : {}),
     ...(claimsFile ? { claimsFile } : {}),
     ...(workerStartMs ? { workerStartMs } : {}),
     ...(judgeReadyMs === undefined ? {} : { judgeReadyMs }),
@@ -3042,6 +3293,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(regrantCap === undefined ? {} : { regrantCap: Math.floor(regrantCap) }),
     ...(sweepEvalBound === undefined ? {} : { sweepEvalBound: Math.floor(sweepEvalBound) }),
     ...(priorityRegrantCap === undefined ? {} : { priorityRegrantCap: Math.floor(priorityRegrantCap) }),
+    ...(regrantJudgeBacklog === undefined ? {} : { regrantJudgeBacklog: Math.floor(regrantJudgeBacklog) }),
     workerLimits: {
       ...(env.PI_SUPERAGENT_WORKER_LIMITS === 'off' ? { off: true } : {}),
       ...(workerMemoryGb === undefined ? {} : { memoryGb: workerMemoryGb }),

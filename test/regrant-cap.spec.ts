@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { PRIORITY_REGRANT_CAP, REGRANT_CAP, configFrom, regrantPlan, regrantUsed } from '../src/pi/extension.ts'
+import { PRIORITY_REGRANT_CAP, REGRANT_CAP, REGRANT_JUDGE_BACKLOG, configFrom, judgeBacklog, regrantDefers, regrantPlan, regrantUsed } from '../src/pi/extension.ts'
 
 // pi-superagent#15: the cap lived in the source, so widening a starved lane meant editing the installed file.
 const DAY = '2026-11-23'
@@ -23,6 +23,37 @@ describe('the regrant cap is a setting', () => {
   it('refuses a cap that is not a count, at startup', () => {
     expect(() => env({ PI_SUPERAGENT_REGRANT_CAP: '0' })).toThrow(/PI_SUPERAGENT_REGRANT_CAP/)
     expect(() => env({ PI_SUPERAGENT_REGRANT_CAP: 'many' })).toThrow(/PI_SUPERAGENT_REGRANT_CAP/)
+  })
+
+  it('reads the judge-backlog gate from the environment', () => {
+    // agent-inbox#1410: the gate ships on, so the operator has to be able to widen it without a code edit.
+    expect(env()).not.toHaveProperty('regrantJudgeBacklog')
+    expect(env({ PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG: '9' })?.regrantJudgeBacklog).toBe(9)
+    expect(() => env({ PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG: 'many' })).toThrow(/PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG/)
+  })
+})
+
+describe('the judge queue the re-grant lane feeds', () => {
+  const thread = (queued: number, inFlight = false) => ({
+    pending: Array.from({ length: queued }, (_x, i) => `t${i}`),
+    ...(inFlight ? { evaluating: { id: 'e1' } } : {}),
+  })
+
+  it('counts what the judge has not answered', () => {
+    expect(judgeBacklog([])).toBe(0)
+    expect(judgeBacklog([thread(0), thread(0)]), 'a thread with nothing queued owes the judge nothing').toBe(0)
+    expect(judgeBacklog([thread(3)]), 'every queued Trigger is judged').toBe(3)
+    expect(judgeBacklog([thread(0, true), thread(0, true)]), 'an Eval in flight is a turn it owes').toBe(2)
+    expect(judgeBacklog([thread(2)], 3), 'a session that will not open parks its prompts in the router').toBe(5)
+  })
+
+  it('stands down at the limit, grants below it, and spends nothing on the deferral', () => {
+    expect(regrantDefers(0)).toBe(false)
+    expect(regrantDefers(REGRANT_JUDGE_BACKLOG - 1)).toBe(false)
+    expect(regrantDefers(REGRANT_JUDGE_BACKLOG)).toBe(true)
+    expect(regrantDefers(40)).toBe(true)
+    expect(regrantDefers(4, 9), 'the setting is the operator\'s lane width').toBe(false)
+    expect(REGRANT_JUDGE_BACKLOG, 'three beats of judge time at the fleet\'s 45 s beat').toBe(4)
   })
 })
 
