@@ -1202,8 +1202,9 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         if (outcome === 'merged') {
           mergedPart(t.id, thread, pull, at, state?.mergedBy)
           // This link landed, so the floor moves: one wake, to the next link in the stack and nobody else.
-          mergeFloor(mergeFloorPorts, { ticketId: t.id, url: pullUrl(pull), at,
-            ...(state?.mergedBy ? { by: state.mergedBy } : {}) })
+          // The lease is exclusive only under the store's write lock (lock.ts), and this poll is async, so the floor moves in a transaction of its own.
+          repos.atomic(() => mergeFloor(mergeFloorPorts, { ticketId: t.id, url: pullUrl(pull), at,
+            ...(state?.mergedBy ? { by: state.mergedBy } : {}) }))
         }
         refreshTracker(t.id)
       }
