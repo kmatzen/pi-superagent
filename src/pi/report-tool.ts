@@ -9,6 +9,12 @@ export interface ReportTool {
   execute(id: string, args: Record<string, unknown>): { content: Array<{ type: 'text'; text: string }>; isError?: boolean }
 }
 
+/** A tool that must ask something outside the worker's process — the merge surface, read from GitHub — answers on
+ *  a promise. The harness awaits a tool's answer, so the read is the worker's own boundary, not a note it can ignore. */
+export interface AsyncReportTool extends Omit<ReportTool, 'execute'> {
+  execute(id: string, args: Record<string, unknown>): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>
+}
+
 /** Who ended a run: the worker, a crash, a run with no report ('silent'), or a launch that failed. */
 export type ReportOrigin = 'worker' | 'crash' | 'silent' | 'launch'
 

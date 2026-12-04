@@ -257,6 +257,112 @@ describe('the worker role', () => {
     f.emit('session_shutdown')
   })
 
+  // The fleet's merge order ends with `arm auto-merge and PROVE the arming`, and a `ready` report on a ticket
+  // whose work merges is where that claim becomes a board fact. agent-inbox#1430: the rule lived only in the
+  // prompt, and the report path took a merge claim that cited nothing.
+  const prRow = (over: Record<string, unknown> = {}) => ({
+    number: 12, draft: false, merged: false, mergeable: true, mergeable_state: 'clean',
+    head: { sha: 'c0ffee1234567890' }, auto_merge: { merge_method: 'squash' },
+    body: 'Fix the router wake.\n\nTest: npm test -> 1485 passed (1485)\n', ...over,
+  })
+  const ROLLED = { data: { repository: { object: { statusCheckRollup: { state: 'SUCCESS' } } } } }
+  const mergePane = (dir: string, pr: Record<string, unknown>, checks: unknown = ROLLED,
+    said: string[] = []) => {
+    const f = fakePi()
+    const gh = async (args: string[]) => {
+      if (args[0] === 'pr') { said.push(args.join(' ')); return 'auto-merge set to squash' }
+      return JSON.stringify((args[1] ?? '').startsWith('repos/o/r/pulls/') ? pr : checks)
+    }
+    workerRole(f.pi, {
+      PI_SUPERAGENT_ROLE: 'worker', PI_SUPERAGENT_WORKER_DIR: dir, PI_SUPERAGENT_MERGE_SURFACE: 'true',
+      PI_SUPERAGENT_HOME_REPO: 'o/r', PI_REPORT_JUDGE: 'off',
+    }, 1000, 1000, { gh })
+    return f
+  }
+  // The gate holds the report while GitHub is read, so the worker's first call is answered with "reading" and the
+  // verdict arrives on the next one — the report judge's shape, and the contract the worker is told.
+  const reportGate = async (f: ReturnType<typeof fakePi>, pullRequests: string[]) => {
+    const call = () => f.emit('tool_call', {
+      toolName: 'ticket_report',
+      input: { state: 'ready', summary: 'The wake fix is in review and armed to land.', pullRequests },
+    })
+    let verdicts = call()
+    for (let i = 0; i < 8; i++) {
+      await new Promise(resolve => setTimeout(resolve, 0))
+      verdicts = call()
+      if (!(verdicts.filter(Boolean) as Array<{ reason: string }>).some(v => /being read from GitHub/.test(v.reason))) break
+    }
+    return verdicts
+  }
+
+  it('refuses a ready report whose link is not armed, and reports nothing', async () => {
+    const dir = tmp()
+    const f = mergePane(dir, prRow({ auto_merge: null }))
+    const verdicts = await reportGate(f, ['https://github.com/o/r/pull/12'])
+    const block = verdicts.find(v => (v as { block?: boolean } | undefined)?.block) as { reason: string } | undefined
+    expect(block, 'an unarmed link is not a merge, and a ready report cannot say it is').toBeTruthy()
+    expect(block!.reason).toMatch(/auto-merge is not armed/)
+    expect(block!.reason).toMatch(/autoMergeRequest/)
+    expect(lines(join(dir, 'reports.jsonl')), 'nothing reaches the router, so the worker fixes it and re-reports').toEqual([])
+  })
+
+  it('refuses a link with no test run recorded on it, and one whose checks are not green', async () => {
+    const untested = await reportGate(mergePane(tmp(), prRow({ body: 'Fix the router wake.' })), ['https://github.com/o/r/pull/12'])
+    expect((untested.find(v => v) as { reason: string }).reason).toMatch(/no `Test: <command> -> <last output line>` line/)
+    const red = await reportGate(mergePane(tmp(), prRow(),
+      { data: { repository: { object: { statusCheckRollup: { state: 'FAILURE' } } } } }), ['https://github.com/o/r/pull/12'])
+    expect((red.find(v => v) as { reason: string }).reason).toMatch(/are failure, not green/)
+  })
+
+  it('reports the link whose test, green checks and arming it can read', async () => {
+    const dir = tmp()
+    const f = mergePane(dir, prRow())
+    const verdicts = await reportGate(f, ['https://github.com/o/r/pull/12'])
+    expect(verdicts.filter(v => v), 'a merge the reads support is not refused').toEqual([])
+    f.tools.find(t => t.name === 'ticket_report')!.execute('c1', {
+      state: 'ready', summary: 'The wake fix is in review and armed to land.', pullRequests: ['https://github.com/o/r/pull/12'],
+    })
+    expect(lines(join(dir, 'reports.jsonl')).at(-1)).toMatchObject({ state: 'ready' })
+  })
+
+  it('asks nothing of a report that names no pull request, a ticket that does not merge, or a worker with no GitHub', async () => {
+    const noPull = await reportGate(mergePane(tmp(), prRow()), [])
+    expect(noPull.filter(v => v), 'no pull request, no merge claim to read back').toEqual([])
+    const dir = tmp()
+    const f = fakePi()
+    workerRole(f.pi, { PI_SUPERAGENT_ROLE: 'worker', PI_SUPERAGENT_WORKER_DIR: dir, PI_REPORT_JUDGE: 'off' },
+      1000, 1000, { gh: async () => JSON.stringify(prRow()) })
+    expect((await reportGate(f, ['https://github.com/o/r/pull/12'])).filter(v => v),
+      'a ticket that lands as a patch and a receipt has no merge surface to cite').toEqual([])
+  })
+
+  it('arms the link with the repository on the command line, and proves the arming by reading it back', async () => {
+    const dir = tmp()
+    const said: string[] = []
+    let armed = false
+    const f = fakePi()
+    const gh = async (args: string[]) => {
+      if (args[0] === 'pr') { said.push(args.join(' ')); armed = true; return 'auto-merge set to squash' }
+      return JSON.stringify((args[1] ?? '').startsWith('repos/o/r/pulls/')
+        ? prRow({ auto_merge: armed ? { merge_method: 'squash' } : null })
+        : ROLLED)
+    }
+    workerRole(f.pi, {
+      PI_SUPERAGENT_ROLE: 'worker', PI_SUPERAGENT_WORKER_DIR: dir, PI_SUPERAGENT_HOME_REPO: 'o/r', PI_REPORT_JUDGE: 'off',
+    }, 1000, 1000, { gh })
+    const tool = f.tools.find(t => t.name === 'merge_evidence')!
+    const before = await tool.execute('c1', { pullRequest: 'https://github.com/o/r/pull/12' }) as { content: { text: string }[] }
+    expect(before.content[0]!.text).toMatch(/merge: NOT ARMED/)
+    expect(before.content[0]!.text).toMatch(/not ready to report/)
+    const arm = await tool.execute('c2', { action: 'arm', pullRequest: '#12' }) as { content: { text: string }[] }
+    expect(said, 'the repository rides on the command line: a bare `gh pr merge` arms the checkout\'s own pull request (#1427)')
+      .toEqual(['pr merge 12 --repo o/r --auto --squash'])
+    expect(arm.content[0]!.text).toMatch(/merge: auto-merge armed/)
+    expect(arm.content[0]!.text).toMatch(/test: npm test -> 1485 passed \(1485\)/)
+    expect(arm.content[0]!.text).toMatch(/CI: success at head c0ffee1/)
+    expect(arm.content[0]!.text).toMatch(/ready: a merge claim naming this pull request is supported/)
+  })
+
   it('the guard refuses delegation inside the worker, where it now runs', () => {
     const f = fakePi()
     workerRole(f.pi, { PI_SUPERAGENT_ROLE: 'worker', PI_SUPERAGENT_WORKER_DIR: tmp(), PI_SUPERAGENT_WORKSPACE: '/w' })
