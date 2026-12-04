@@ -268,7 +268,7 @@ export class PullFollower {
     for (const [id, pull] of followed) {
       const local = id.startsWith('#')
       if (local && (!open || open.has(id))) continue
-      if (!local && now - (this.polled.get(id) ?? -Infinity) < (this.options.everyMs ?? 120_000)) continue
+      if (now - (this.polled.get(id) ?? -Infinity) < (this.options.everyMs ?? 120_000)) continue
       // A parked thread is not due: the answer that put it there (a repository this account cannot read) does not
       // change between passes, and its one probe per `cooldownMs` is what notices access being granted.
       if (!local && this.parked(id, now)) continue
@@ -297,6 +297,7 @@ export class PullFollower {
       // that reopen costs no API call. Its absence proves nothing — the list answers issues, and a pull request
       // thread missing from it is not a closed pull request — so the rest are read, once each.
       if (id.startsWith('#') && open?.has(id)) { this.heal(id, pull); continue }
+      if (id.startsWith('#') && now - (this.polled.get(id) ?? -Infinity) < (this.options.everyMs ?? 120_000)) continue
       due.push({ id, pull, local: id.startsWith('#'), reopen: true })
     }
     // The watched repository's own threads cost nothing extra (the source has already read them), so they are
@@ -327,7 +328,7 @@ export class PullFollower {
         if (!next.local && clock() - now >= budgetMs) { queue.unshift(next); break }
         // Polled when the read starts, not when it is scheduled: a read this pass deferred stays due, and a
         // timestamp for a read that never ran is how a follow goes twenty minutes without one look.
-        if (!next.local) this.polled.set(next.id, now)
+        this.polled.set(next.id, now)
         read += 1
         await this.read(next.id, next.pull, next.local, now, next.reopen)
       }
