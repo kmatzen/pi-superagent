@@ -140,6 +140,15 @@ board idle for 26 minutes raised the alarm in the tick its first new eval arrive
 it (agent-inbox#1281). `start` also closes the tabs a dead pi left
 behind: 10 labelled `engine` with no pi in them survived the restart that day, and each `start` added one.
 
+The pane fallback has its own part, because answering from your own pane is not healthy triage and reads as
+healthy. A pane decides in about a minute, so no eval is ever owed for 15 minutes, so the stall rule above never
+fires — and the stall rule was the only thing that reopened a reaped session. Measured 2026-12-03: one reap at
+08:36, then 177 judgements answered in the operator's pane over 17 hours, `engine: up`, `health.json` green, and
+no `judge.reopen` line at all. Now the fallback asks for the session back itself, bounded by the same three
+attempts, and a pane that has carried triage past `PI_SUPERAGENT_JUDGE_STALL_MS` fails `status` with
+`no judge session: 177 judgement(s) answered in the operator's pane for 1020 min`. `paneFallbacks` counts them on
+the panel and in `health.json`, and every `eval.deliver` line names the `thread=` it asked about.
+
 Settings live in `~/.pi/superagent/config.env`. [`config.example.env`](../config.example.env), shipped
 with the package, explains each setting and its default. Restart to apply a change: the file's value wins over
 what the starting shell inherited, and the script prints the line it replaced (`superagent:

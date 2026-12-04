@@ -86,7 +86,7 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
                    workerTiming?: { pollMs?: number; livenessMs?: number }; panelPort?: number | string;
                    workerQuietMinutes?: number; pullApi?: PullApi; blocked?: string[];
                    judgeFails?: boolean; workerTokenFile?: string; claimsFile?: string; watchRepoIsAsks?: boolean;
-                   freshnessMemoMs?: number; pullEveryMs?: number;
+                   freshnessMemoMs?: number; pullEveryMs?: number; openPulls?: number[];
                    maxConcurrent?: number; launchDrainMs?: number; tickStallMs?: number; tickStallReportMs?: number; tickAbandonMs?: number;
                    workerStartMs?: number; closeRecheckMs?: number; scopesWork?: boolean; groupCap?: boolean; clock?: () => number; sizeOf?: (dir: string) => Promise<number>;
                    judgeReadyMs?: number; judgeStallMs?: number; judgeStallReportMs?: number; alertIssue?: number } = {}) {
@@ -102,6 +102,11 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
     issues: async () => [...feed.issues],
     issueState: async (issue: number) => ((feed.closedIssues ?? []).includes(issue) ? 'closed' : 'open') as 'closed' | 'open',
     comments: async () => [...feed.comments],
+    // The listing the real source makes (gh-api.ts `pullsOpen`), and the reason a pull request in the watched
+    // repository is an OPEN thread the pull follower never reads: its talk arrives on the source's own poll.
+    // A fake without this line calls every followed pull request of the watched repository a thread the source
+    // has never seen, so it is due on every pass, and a cost test reads the fake's missing listing, not the router.
+    pullsOpen: async () => [...(options.openPulls ?? [])],
     postComment: async (issue, body, repo) => { calls.push(`post:${issue}`); feed.posts.push({ issue, body, ...(repo ? { repo } : {}) }) },
     closeIssue: async issue => { calls.push(`close:${issue}`); closes.push(issue) },
     // A fleet alert is an issue on the board: the test reads what a person would see without ssh.
@@ -198,9 +203,11 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
   const settleJudge = () => { for (const l of judgeListeners) l({ type: 'agent_settled' }) }
   /** The probe's answer: this session takes a prompt and turns it into a run. */
   const startJudgeRun = () => { for (const l of judgeListeners) l({ type: 'agent_start' }) }
+  /** `agent_end`, not `agent_settled`, is what the router reads as proof the session decides. */
+  const endJudgeRun = () => { for (const l of judgeListeners) l({ type: 'agent_end' }) }
   // The Session's own events, so a test can die one: the pane closes, the process exits, a restart adopts a ticket whose session is gone.
   const events = (i = 0) => workers[i]!.events
-  return { dir, feed, addComment, receipts, config, pi, running, workers, judge, judgeSessions, events, loaders, settleJudge, startJudgeRun, sdk, accept, decide, closes, calls, trackers, created }
+  return { dir, feed, addComment, receipts, config, pi, running, workers, judge, judgeSessions, events, loaders, settleJudge, startJudgeRun, endJudgeRun, sdk, accept, decide, closes, calls, trackers, created }
 }
 
 describe('the router extension', () => {
@@ -1047,7 +1054,7 @@ describe('the router extension', () => {
     await f.running.tick()
     const log = readFileSync(join(f.dir, 'engine.log'), 'utf8')
     expect(log).toMatch(/router\.start dataDir=/)
-    expect(log).toMatch(/eval\.deliver eval=\S+ bytes=\d+ target=judge(-starting)?/)
+    expect(log).toMatch(/eval\.deliver eval=\S+ thread=github:#500 bytes=\d+ target=judge(-starting)?/)
     expect(log, 'the pane must not be the judge').not.toMatch(/target=pane-fallback/)
     expect(log).toMatch(/eval\.decided eval=\S+ kind=accept/)
     expect(log).toMatch(/tick n=\d+ inflight=/)
@@ -2074,7 +2081,10 @@ describe('a pull request per ticket', () => {
     const pulls = pullsFake()
     let reads = 0
     const api: PullApi = { ...pulls.api, pull: async (repo, n) => { reads += 1; return pulls.api.pull(repo, n) } }
-    const f = fixture(true, undefined, undefined, undefined, { pullApi: api, pullEveryMs: 1000 })
+    // `openPulls: [92]` says the pull request is open in the watched repository, which is what `pulls.open` above
+    // writes, and what `gh api repos/o/r/pulls?state=open` answers on the box. The source's listing of it is the
+    // fact that makes the follower read nothing on the pass, so the count below is the gate's cost (#311).
+    const f = fixture(true, undefined, undefined, undefined, { pullApi: api, pullEveryMs: 1000, openPulls: [92] })
     const ticket = await working(f, '503')
     pulls.open('o/r', 92, { headSha: 'sha-loop', updatedAt: '2026-11-09T04:00:00Z' })
     f.workers[0]!.report!({
@@ -2088,6 +2098,10 @@ describe('a pull request per ticket', () => {
     for (let n = 0; n < 40; n += 1) { await f.running.tick(); await settle() }
     expect(f.workers.length, '40 passes on an unchanged state recruited nobody').toBe(1)
     expect(reads - readsAtStart, 'the gate did not read the pull request once per pass').toBeLessThan(40)
+    // Pinned because the count above passed on `main` for a day with no follow at all, on a report the wall refused.
+    expect(ticket().follows, 'the ticket follows the pull request: the state the pass would read').toMatchObject([
+      { thread: 'github:#92', own: true },
+    ])
     expect(ticket().assignments.length).toBe(1)
     f.running.stop()
   })
@@ -3375,9 +3389,13 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     now += 6 * 60_000
     for (let i = 0; i < 4; i++) { await f.running.tick(); await settle() }
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8'), 'the expired eval queued its triggers again')
-      .toMatch(/eval\.deliver eval=\w+ bytes=\d+ target=pane-fallback/)
+      .toMatch(/eval\.deliver eval=\w+ thread=github:#900 bytes=\d+ target=pane-fallback paneFallbacks=\d+/)
     expect(f.pi.modes.includes('followUp'), 'the operator session answers while no judge is open').toBe(true)
-    expect(f.judge.prompts.length, 'and the reaped session stayed shut').toBe(asked)
+    // The contract changed with agent-inbox#1390: a pane that answers is what kept the session dead, so the
+    // fallback asks for one back. The fake sdk answers every open with the same spy, so "the reaped session
+    // stayed shut" is now "a second session opened, and the judgement the pane answered is not asked of it".
+    expect(f.judgeSessions, 'the fallback asked for a triage session back').toHaveLength(2)
+    expect(f.judge.prompts.length, 'the copy the pane answered is not re-asked of the new session').toBe(asked)
   })
 
   it('the watchdog names the stall, publishes the age, and tells the board', async () => {
@@ -3481,6 +3499,76 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/judge\.stall_reported issue=7/)
     for (let i = 0; i < 5; i++) { await f.running.tick(); await settle() }
     expect(f.feed.posts.filter(p => p.issue === 7), 'the repeat is a log line, not a second comment').toHaveLength(1)
+  })
+
+  // agent-inbox#1390, measured on the fleet box 2026-12-03/04: the judge session was reaped at 08:36:11Z and every
+  // one of the next 177 judgements was answered in the operator's own pane, for 17 hours, with no alarm. The pane
+  // answers in about a minute, so no eval is ever owed for 15 minutes, so the watchdog that owns `reopenJudge`
+  // never fired, so nothing ever reopened the session. The fallback was the reason the fallback was permanent.
+  it('a pane that answers every judgement asks for a judge back, bounded, and says so in health.json', async () => {
+    let now = Date.parse('2026-11-05T12:00:00Z')
+    const f = fixture(true, undefined, undefined, undefined, { judgeReadyMs: 40, judgeStallMs: 50, clock: () => now })
+    f.addComment('1390', 'octocat', 'why is the super agent not triaging?')
+    await f.running.tick()
+    await until(() => /judge\.reaped/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')), 2000)
+
+    // The reaped eval is asked again, lands in the pane, and the pane answers it in seconds: the shape that kept
+    // the real router quiet for 17 hours. The ask for a session must come from the fallback itself.
+    now += 6 * 60_000
+    await f.running.tick()
+    await until(() => /target=pane-fallback/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')), 2000)
+    f.decide('ignore')
+    await f.running.tick()
+    let log = readFileSync(join(f.dir, 'engine.log'), 'utf8')
+    expect(log).toMatch(/eval\.deliver eval=\w+ thread=github:#1390 bytes=\d+ target=pane-fallback paneFallbacks=1/)
+    expect(log, 'the fallback is where the router learns it has no triage pane, so it asks there')
+      .toMatch(/judge\.reopen attempt=1 reason="1 judgement\(s\) answered in the operator's pane/)
+    expect(f.judgeSessions, 'a session is opened again, not left to `superagent restart`').toHaveLength(2)
+
+    // The allowance is bounded, and a spent one is said once, not once per judgement.
+    for (let i = 0; i < 8; i++) {
+      f.addComment(`139${i % 10}`, 'octocat', `and look at ${i} too`, `2026-11-05T09:${10 + i}:00Z`)
+      await f.running.tick()
+      await settle()
+      f.decide('ignore')
+      await f.running.tick()
+    }
+    log = readFileSync(join(f.dir, 'engine.log'), 'utf8')
+    expect((log.match(/judge\.reopen /g) ?? []).length, 'the reopen allowance is the bound').toBeLessThanOrEqual(3)
+    expect((log.match(/judge\.reopen_exhausted/g) ?? []).length, 'a spent allowance is said once').toBeLessThanOrEqual(1)
+
+    // Triaged, and healthy: the block that reads `ok` while the pane carries triage is how 17 hours read as a
+    // working fleet, so a pane carrying past the stall threshold is the part in error.
+    now += 20 * 60_000
+    f.addComment('1401', 'octocat', 'and this one', '2026-11-05T09:40:00Z')
+    await f.running.tick()
+    await settle()
+    const health = JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge
+    expect(health.paneFallbacks, 'the count the panel and /api/state read').toBeGreaterThanOrEqual(1)
+    expect(health.state, 'a judge session that has been gone past the stall threshold is not ok').toBe('error')
+    expect(health.detail).toMatch(/no judge session: \d+ judgement\(s\) answered in the operator's pane/)
+
+    // One reap must not leave `status` red for the rest of the router's life.
+    f.startJudgeRun()
+    f.endJudgeRun()
+    await f.running.tick()
+    await settle()
+    expect(JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge.state,
+      'the reopened session running ends the fallback alarm').toBe('ok')
+  })
+
+  it('a judge that is answering is not reported as a pane fallback', async () => {
+    const f = fixture(true, undefined, undefined, undefined, { judgeStallMs: 60 })
+    f.addComment('1402', 'octocat', 'ship it tonight')
+    await f.running.tick()
+    await until(() => f.judge.prompts.length > 0)
+    f.startJudgeRun()
+    f.decide('accept')
+    await f.running.tick()
+    const health = JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge
+    expect(health.state, 'the health block a scheduled check reads stays ok').toBe('ok')
+    expect(health.paneFallbacks).toBe(0)
+    expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).not.toMatch(/judge\.reopen/)
   })
 })
 

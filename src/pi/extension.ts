@@ -490,11 +490,15 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   /** Reap-and-reopen tries per healthy run: past them the pane is the answer, and a person runs `superagent restart`. */
   const JUDGE_REOPENS = 3
   let judgeReopens = 0
+  /** Set with the spent allowance's one line, so the refusals that follow are silent. */
+  let reopenSaid = false
   // Opening a session takes 20-45 seconds measured, and every eval that arrives in that window used to
   // start its own: the log showed eight judges open at once and the panel unable to answer a request.
   let judgeOpening: Promise<void> | undefined
   const openTheJudge = (): Promise<void> => judgeOpening ??= doOpenJudge()
   const evalIdOf = (body: string): string => /Assess eval (\S+)/.exec(body)?.[1] ?? ''
+  /** The candidate's own thread line: a delivery log line without it can only be attributed from the store. */
+  const evalThreadOf = (body: string): string => /\nThread (\S+)/.exec(body)?.[1] ?? ''
   // The numbers the 47-minute wedge on 2026-11-25 was read from by hand afterwards (agent-inbox#1022): 182
   // prompts, 80 runs, 69 settles, and no line in the trail that said "nothing has decided for 47 minutes".
   const judgeStats = { prompts: 0, runs: 0, settled: 0 }
@@ -502,6 +506,10 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   let lastDecisionAt = Date.now()
   let lastDecisionKind = ''
   let deliveriesSinceDecision = 0
+  /** Judgements the operator's pane answered with no judge open, and when that began. A pane decides in a minute,
+   *  so it leaves no eval owed for `judgeStallMs` — the only condition that reopened a judge (agent-inbox#1390). */
+  let paneFallbacks = 0
+  let paneFallbackSince = 0
   const reapJudge = (reason: string): void => {
     const dead = judge
     judge = undefined
@@ -532,8 +540,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         onUnready: reason => reapJudge(reason),
         onActivity: what => {
           judgeStats[what === 'prompt' ? 'prompts' : what === 'run_end' ? 'runs' : 'settled'] += 1
-          // A run that ended is proof the judge works, so the reopen allowance is whole again for the next wedge.
-          if (what === 'run_end') judgeReopens = 0
+          // Proof the judge works: the reopen allowance is whole again, and the pane is no longer carrying triage.
+          if (what === 'run_end') { judgeReopens = 0; reopenSaid = false; paneFallbackSince = 0 }
         },
         // A turn that ended without ticket_decide holds the one in-flight slot until the eval's deadline;
         // free it now, and the engine's expiry requeues the eval.
@@ -556,9 +564,11 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   const reopenJudge = (reason: string): void => {
     if (judge || judgeOpening) return
     if (judgeReopens >= JUDGE_REOPENS) {
-      log.line('warn', 'judge.reopen_exhausted', { attempts: judgeReopens, reason })
+      // Said once, not once per judgement: the fallback path asks on every delivery (2026-11-24, 480 lines an hour).
+      if (!reopenSaid) { reopenSaid = true; log.line('warn', 'judge.reopen_exhausted', { attempts: judgeReopens, reason }) }
       return
     }
+    reopenSaid = false
     judgeReopens += 1
     judgeFailed = false
     log.line('warn', 'judge.reopen', { attempt: judgeReopens, reason })
@@ -569,20 +579,26 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       const evalId = evalIdOf(body)
       deliveriesSinceDecision += 1
       if (judge && !judge.wedged) {
-        log.line('info', 'eval.deliver', { eval: evalId, bytes: body.length, target: 'judge' })
+        log.line('info', 'eval.deliver', { eval: evalId, thread: evalThreadOf(body), bytes: body.length, target: 'judge' })
         judge.prompt(body)
         return
       }
       // Never park a judgement in the operator's pane while the judge is merely starting: it is answered
       // twice, and the pane is the thing that must stay usable. The pane is the fallback only when the
       // judge cannot open at all, or failed the readiness probe.
-      judgeQueue.push(body)
       if (judgeFailed || judge?.wedged) {
-        log.line('warn', 'eval.deliver', { eval: evalId, bytes: body.length, target: 'pane-fallback' })
+        paneFallbacks += 1
+        paneFallbackSince ||= Date.now()
+        log.line('warn', 'eval.deliver', { eval: evalId, thread: evalThreadOf(body), bytes: body.length, target: 'pane-fallback', paneFallbacks })
         pi.sendUserMessage(body, { deliverAs: 'followUp' })
+        // The watchdog reopens a judge only for an eval owed past `judgeStallMs`, and a pane that answers in a
+        // minute leaves none owed, so the fallback asks here, bounded by the same `JUDGE_REOPENS` allowance a
+        // reap gets. Not queued: a judge opened later must not be fed what the pane already answered.
+        reopenJudge(`${paneFallbacks} judgement(s) answered in the operator's pane with no judge session`)
         return
       }
-      log.line('info', 'eval.deliver', { eval: evalId, bytes: body.length, target: 'judge-starting' })
+      judgeQueue.push(body)
+      log.line('info', 'eval.deliver', { eval: evalId, thread: evalThreadOf(body), bytes: body.length, target: 'judge-starting' })
       void openTheJudge()
     },
   }
@@ -613,6 +629,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     wedged: judge?.wedged === true,
     prompts: judgeStats.prompts, runs: judgeStats.runs, settled: judgeStats.settled,
     queued: judgeQueue.length,
+    paneFallbacks,
+    paneFallbackAgeSec: paneFallbackSince ? Math.max(0, Math.round((Date.now() - paneFallbackSince) / 1000)) : 0,
     lastDecisionAt: new Date(lastDecisionAt).toISOString(),
     lastDecisionAgeSec: Math.max(0, Math.round((Date.now() - lastDecisionAt) / 1000)),
     deliveriesSinceDecision,
@@ -2196,9 +2214,15 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       judgeStallAt = 0
       // The age belongs in health.json every beat, not only with the alarm: a health job sets its own threshold,
       // and an operator sees the number climbing before anything is red.
-      judgeHealth = { state: 'ok', detail: lastDecisionKind ? `last decision ${lastDecisionKind}` : 'no decision since boot',
-        at: new Date(now).toISOString(), lastDecisionAgeSec: ageSec, deliveriesSinceDecision, wedged: judge?.wedged === true,
-        ...unansweredFields() }
+      const carried = paneFallbackSince > 0 && now - paneFallbackSince > judgeStallMs
+      judgeHealth = carried
+        // Triage is running, and this block reading `ok` is how 17 hours of pane fallback read as a working fleet.
+        ? { state: 'error', detail: `no judge session: ${paneFallbacks} judgement(s) answered in the operator's pane for ${Math.round((now - paneFallbackSince) / 60_000)} min`,
+            at: new Date(now).toISOString(), lastDecisionAgeSec: ageSec, deliveriesSinceDecision, wedged: judge?.wedged === true,
+            paneFallbacks, ...unansweredFields() }
+        : { state: 'ok', detail: lastDecisionKind ? `last decision ${lastDecisionKind}` : 'no decision since boot',
+            at: new Date(now).toISOString(), lastDecisionAgeSec: ageSec, deliveriesSinceDecision, wedged: judge?.wedged === true,
+            paneFallbacks, ...unansweredFields() }
       return
     }
     const first = !judgeStallAt
@@ -2219,7 +2243,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     lastJudgeReport = now
     judgeHealth = { state: 'error', detail, at: new Date(now).toISOString(), lastDecisionAgeSec: ageSec,
       deliveriesSinceDecision, prompts: s.prompts, runs: s.runs, settled: s.settled, session: s.session, wedged: s.wedged,
-      ...unansweredFields() }
+      paneFallbacks, ...unansweredFields() }
     // Recover before waking a person: the reaped session's evals go back, and a session that answers is opened.
     if (first) {
       if (judge) reapJudge(`no answer for ${Math.round(unansweredMs / 60_000)} min on ${unanswered} eval(s)`)
