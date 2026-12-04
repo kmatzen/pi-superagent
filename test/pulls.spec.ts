@@ -275,6 +275,65 @@ describe('following a ticket\'s pull requests', () => {
     expect(t.calls, 'the list the poll already fetched answered it').toEqual([])
   })
 
+  // #311, measured 2026-12-04 on the router's own gate test: 159 reads of one unchanged pull request in 40 passes.
+  // The reads came from `PullFollower.read`, reached from the fan-out, for a thread of the WATCHED repository: the
+  // cadence guard and the `polled` stamp both carried `!local`, so a watched-repository thread the open-thread list
+  // does not answer was read on every pass, forever. The repair of its recorded close fed that path: the probe
+  // healed the follow, and the healed follow — no longer a repair, and still unstamped — cost a read per pass.
+  it('reads a watched-repository pull request the open list does not answer on the pull cadence, not per pass (#311)', async () => {
+    // The list answers issues; a pull request thread missing from it proves nothing, so the read of it is a real
+    // `gh` call and belongs on the cadence the external pulls already ride.
+    const t = follower({ pull: async () => openPull }, [])
+    for (let pass = 0; pass < 40; pass++) { await t.reconcile(t.following('#92')); t.tick(1_000) }
+    expect(t.calls.filter(c => c.startsWith('pull ')), 'one read per pull poll, not one per pass').toHaveLength(1)
+    t.tick(120_000)
+    await t.reconcile(t.following('#92'))
+    expect(t.calls.filter(c => c.startsWith('pull ')), 'and the poll that comes round reads it again').toEqual(['pull o/r#92', 'pull o/r#92'])
+  })
+
+  it('the recorded-close repair of a watched-repository thread is one read, not one per pass (#311)', async () => {
+    const t = follower({ pull: async () => openPull }, [])
+    for (let pass = 0; pass < 40; pass++) await t.reconcile(t.recorded('#92'))
+    expect(t.reopened, 'the false close is repaired on the first pass that sees it').toEqual(['#92'])
+    expect(t.calls.filter(c => c.startsWith('pull ')), 'the probe is one read, not 40').toEqual(['pull o/r#92'])
+  })
+
+  it('the open-thread list keeps denying a suspect close for free, pass after pass (#311)', async () => {
+    // The free half of the repair, unchanged by the cadence: the watched repository's own open list answers it, so
+    // no cadence gate and no API call stands between a false close and the thread's reopening.
+    const t = follower({}, ['#9'])
+    for (let pass = 0; pass < 40; pass++) { await t.reconcile(t.recorded('#9')); t.tick(1_000) }
+    expect(t.reopened, 'the close is denied the moment it is seen').toEqual(['#9'])
+    expect(t.calls, '40 passes, no read').toEqual([])
+  })
+
+  it('a thread the repair reopened is read on the next pass, and on the cadence after that (#311)', async () => {
+    // `heal` clears the stamp on purpose: the wait just changed, so the next pass reads it. What the repair must not
+    // buy is a read on every pass after that one — the shape that made 159 reads of `#92`.
+    const kv = new Map<string, unknown>()
+    const calls: string[] = []
+    let clock = Date.now()
+    const follow: { thread: string; own: boolean; closed?: { at: string; outcome: string } } =
+      { thread: 'github:#92', own: true, closed: { at: created, outcome: 'closed' } }
+    const tickets = [{ id: '503', follows: [follow] }] as unknown as Ticket[]
+    let reopened = 0
+    const f = new PullFollower({
+      home: 'o/r', api: { pull: async (repo, n) => { calls.push(`pull ${repo}#${n}`); return openPull }, comments: async () => [], reviews: async () => [] },
+      // The watched repository's issue list, with the pull request's own thread missing from it: the shape the
+      // router runs when the open list does not answer a followed pull request.
+      openThreads: () => new Set(['#503']),
+      positions: { get: <T,>(k: string) => kv.get(k) as T | undefined, set: (k: string, v: unknown) => { kv.set(k, v) } },
+      self: 'agent-bot', bots: new Set(['ci-*']), closed: () => {},
+      // What the router's `reopened` does with the tickets in hand: clear the recorded close, once.
+      reopened: () => { const holding = follow.closed ? 1 : 0; if (holding) { reopened += 1; delete follow.closed }; return holding },
+      receive: () => {}, warn: () => {}, now: () => clock, everyMs: 1_000,
+    })
+    for (let pass = 0; pass < 40; pass++) { await f.reconcile(tickets); clock += 5 }
+    expect(reopened, 'the repair reopened the wait').toBe(1)
+    expect(calls, 'the repair read, the pass that reads the reopened wait, and nothing between: not 40 reads')
+      .toEqual(['pull o/r#92', 'pull o/r#92'])
+  })
+
   it('a merged close is never a suspect, and costs no read', async () => {
     const t = follower({ pull: async () => openPull })
     const merged = [{ follows: [{ thread: 'github:other/r#9', own: true, closed: { at: created, outcome: 'merged' } }] }] as unknown as Ticket[]
