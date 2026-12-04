@@ -131,6 +131,11 @@ the router writes prompts to `inbox/` and the worker appends to `events.jsonl` a
 A restarted router can adopt the tab and resume reading those files.
 
 Inside the session, `worker-role.ts` registers `ticket_report` and the tool guards in `workspace.ts`.
+When the router names its state directory, the worker also gets `chain_rebase_lock`: a stacked chain
+has one rebase lock, on the core’s lease table in the router’s own store, and the second worker to
+ask for the chain is refused and told to leave the branch alone. A lock nobody renews for 20 minutes
+is takeable, so a crashed holder cannot strand the chain. `stack.ts` is the keeper, `stack-tool.ts`
+its words.
 The worker observes the order of its own events, so it can report a run that ended without a
 report. A crash frees the slot immediately. On the first crash the router starts a replacement in
 the same workspace and includes the previous failure in its brief.
@@ -149,6 +154,16 @@ comments and reviews through the qualified thread ID, `owner/repo#N`. A close Gi
 pull request is open — is a close a failed read wrote down, so the follower re-binds it once per start
 for the tickets still waiting (`pull.reopened`); tickets that already ended stay ended, for the operator
 to reopen.
+
+A merge also speaks to the stack above it. A chain’s landing order lives in a pull request’s
+prose (“Stacked on #61”), so nothing told the next link that its base had landed and nothing
+stopped two workers rebasing the same link at once. `stack.ts` keeps one exclusive rebase lock per
+repository/branch chain on the core’s `Locks` lease (`core/lock.ts`), taken inside the store’s write
+lock, and the merge of a link wakes the link above it through the same ticket wake a `waiting`
+report schedules — the news lands on that ticket, not in a person’s head. A lease runs out 20
+minutes after its last word, so a dead holder cannot strand a chain. A stack the ticket graph
+already knows is woken by the merge floor below, and the chain wake stays quiet for it: one merge,
+one wake.
 
 `receipts.ts` formats reports, questions, crashes and launch failures for the GitHub thread.
 `outbox.ts` queues messages by ID; a sent or dropped row keeps its id and status and gives up its text, because

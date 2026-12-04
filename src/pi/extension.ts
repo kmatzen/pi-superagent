@@ -32,6 +32,8 @@ import { HerdrWorkers } from './herdr-workers.ts'
 import { cpus, totalmem } from 'node:os'
 import { capWorkerGroup, groupLimits, installShim, limitsBrief, limitsFor, scopesWork, type GroupLimits } from './worker-limits.ts'
 import { reportTool, type ReportOrigin } from './report-tool.ts'
+import { chainRebaseLockTool } from './stack-tool.ts'
+import { LINKS_KEY, RebaseLocks, wakeStackAbove } from './stack.ts'
 import { pullEndText, receiptText, type ReportedRun } from './receipts.ts'
 import { isListed } from './authors.ts'
 import { workerRole } from './worker-role.ts'
@@ -1106,6 +1108,44 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     })
     log.line('info', 'pull.merged_part', { ticket: ticketId, thread: thread.id, left: left.length })
   }
+  // A stacked chain says its landing order in prose, and every link's worker decides on its own when to rebase
+  // (agent-inbox#1315). The merge is already in this process — `mergedBy` and `closed` see it — so telling the link
+  // above that the link below landed costs the read that made it, and removes the person who relayed it by hand
+  // (measured 2026-12-02: the cited pair landed 2 h 39 m apart).
+  const stack = new RebaseLocks(repos, () => (deps.now ? deps.now() : new Date().toISOString()),
+    (event, fields) => log.line('warn', event, fields))
+  const threadTicket = (thread: string): Ticket | undefined =>
+    repos.tickets.open().find(t => t.channels.some(c => c.thread === thread))
+  /** The worker for the link above a merged link, called back the way a `waiting` appointment is: an ordinary
+   *  ticket wake on its own thread. One wake per ticket, whatever number of its links sat above the merge. */
+  const stackMergeWake = (pull: PullRef, at: string, by: string | undefined, skip: ReadonlySet<string>): void => {
+    const woke = wakeStackAbove(stack.links, pull, {
+      live: thread => !!threadTicket(thread) && !skip.has(thread),
+      wake: ({ thread, links }, merged, when) => {
+        const ticket = threadTicket(thread)
+        const channel = ticket?.channels[0]
+        if (!ticket || !channel) return
+        const mine = links.map(l => `${l.branch}${l.pr ? ` (${pullUrl({ repo: l.repo, number: l.pr })})` : ''}`).join(', ')
+        freshness.disturb(ticket.id)
+        engine.receive({
+          id: `wake:${ticket.id}:stack:${pull.repo}#${pull.number}`, source: channel.source,
+          threads: [{ source: channel.source, id: channel.thread }],
+          actor: { source: channel.source, id: 'router' }, human: false, at: when,
+          text: `${pullUrl(pull)} merged${by ? ` by ${by}` : ''}, and it is the base of your link: ${mine}. ` + 'Your base moved: take the chain lock with `chain_rebase_lock` (action=acquire, '
+            + `basePr=${merged.number}), rebase onto it, push, and report. If the lock is refused, another worker is rebasing this `
+            + 'chain right now — do not touch the branch; report waiting with a new wakeInMinutes.',
+          channel, meta: { via: 'wake', author: by ?? '' },
+        })
+        log.line('info', 'stack.merge_wake', { ticket: ticket.id, thread, merged: pullUrl(pull), links: links.length })
+      },
+    }, at)
+    // The landed link is out of the chain: its lock is spent whether or not its worker is alive to hand it back.
+    stack.releaseForPull(pull)
+    if (woke.length) log.line('info', 'stack.chain_freed', { merged: pullUrl(pull), woke: woke.length })
+  }
+
+  // The threads the merge floor woke in this merge, so a stack the graph knows is not woken twice for one event.
+  const floored = new Set<string>()
   // The merge floor: a stack lands one link at a time, and the lease in the store says which link's turn it is.
   const mergeLocks = new Locks(repos.kv, () => (deps.now ? deps.now() : new Date().toISOString()))
   const mergeFloorPorts: MergeFloorPorts = {
@@ -1118,6 +1158,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     wake: (ticket, text, merged) => {
       const channel = ticket.channels[0]
       if (!channel) return
+      // The merge floor spoke to this link, so the chain wake below stays quiet for it: one merge is one wake.
+      floored.add(ticket.channels[0]!.thread)
       engine.receive({
         id: `merge-floor:${ticket.id}:${merged.ticketId}`, source: channel.source,
         threads: [{ source: channel.source, id: channel.thread }],
@@ -1208,6 +1250,10 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         }
         refreshTracker(t.id)
       }
+      // Once per merged pull, not per ticket that waited on it: the chain above it is not the ticket's own business.
+      // The merge floor woke the links it knows from the ticket graph first; this covers the chains known only from
+      // a pull request's prose, and never speaks twice to the same thread.
+      if (outcome === 'merged') { stackMergeWake(pull, at, state?.mergedBy, floored); floored.clear() }
     },
     // The other half of `closed`: a close written down by a read that failed (GitHub answers 404 for a private
     // repository the account cannot see) leaves a live ticket holding a closed follow on a pull request that is
@@ -1390,6 +1436,9 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
             ...((channel?.address as { issue?: string } | undefined)?.issue && channel?.source === 'github'
               ? { PI_SUPERAGENT_ISSUE: (channel.address as { issue: string }).issue } : {}),
             ...(cfg.claimsFile ? { PI_SUPERAGENT_CLAIMS_FILE: cfg.claimsFile } : {}),
+            // The chain lock's keeper is this router's own store, and the worker opens it directly (agent-inbox#1315):
+            // named by directory, never by a copy of the data — the file is the lock.
+            PI_SUPERAGENT_STATE: cfg.dataDir,
             ...(limitBin ? { PATH: `${limitBin}:${process.env.PATH ?? ''}` } : {}),
             // Scratch on the big disk, swept with the ticket: /tmp here is a 512 MB tmpfs that workers filled (2026-11-18).
             TMPDIR: await capScratchAtLaunch(workspace.dir),
@@ -1410,7 +1459,11 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       const { session } = await sdk.createAgentSession({
         cwd: workspace.dir,
         sessionManager: sdk.SessionManager.inMemory(workspace.dir),
-        customTools: [reportTool(report)],
+        customTools: [reportTool(report), chainRebaseLockTool(stack, {
+          thread: channel?.thread ?? ticket.id,
+          holder: `the worker on ${channel?.thread ?? ticket.id}`,
+          ...(cfg.githubRepo ? { repo: cfg.githubRepo } : {}),
+        })],
         resourceLoader,
       })
       const view = openWorkerView({ dir: join(cfg.dataDir, 'workers'), log }, {
@@ -1630,6 +1683,21 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         } catch (error) {
           return text(error instanceof UserError ? `refused: ${error.message}` : String(error))
         }
+      },
+    },
+    {
+      name: 'stack_locks', label: 'Chain rebase locks',
+      description: 'Every stacked chain the router has seen: who holds its rebase lock, how long, and which link is stacked on which. '
+        + 'Read-only; a lock goes stale 20 minutes after its last word, so a chain is never stranded by a dead worker.',
+      parameters: STR,
+      execute: () => {
+        const now = deps.now ? Date.parse(deps.now()) : Date.now()
+        const links = repos.kv.get<Record<string, { key: string; thread: string; branch: string; chain: string; basePr?: number; pr?: number }>>(LINKS_KEY) ?? {}
+        return text({
+          locks: Object.values(stack.locks).map(l => ({ chain: l.chain, holder: l.holder, branch: l.branch, thread: l.thread,
+            heldMinutes: Math.round((now - Date.parse(l.at)) / 60_000), quietMinutes: Math.round((now - Date.parse(l.touchedAt)) / 60_000) })),
+          links: Object.values(links).map(l => ({ chain: l.chain, thread: l.thread, branch: l.branch, pr: l.pr ?? null, basePr: l.basePr ?? null })),
+        })
       },
     },
     {

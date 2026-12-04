@@ -4,6 +4,8 @@ import { issuePage, makeJudge, MAX_JUDGE_REFUSALS, piJudge, reportReviewer, type
 import {appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync} from 'node:fs'
 import { basename, join } from 'node:path'
 import { reportTool } from './report-tool.ts'
+import { chainRebaseLockTool } from './stack-tool.ts'
+import { openRebaseLocks } from './stack.ts'
 import { guardExtension } from './workspace.ts'
 import { NOT_ENGLISH, nonEnglish, publishedText } from './english.ts'
 import { PUBLISH_REFUSED, runOnProblems } from './firstpost.ts'
@@ -144,6 +146,19 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   }
   const review = reportReviewer(deps.judge ?? (judgeOn ? makeJudge(
     () => issuePage(env.PI_SUPERAGENT_HOME_REPO ?? '', issue, gh!), piJudge(env.PI_SUPERAGENT_MODEL)) : undefined))
+  // The chain rebase lock (agent-inbox#1315): a stacked chain has one, and the router's store is its keeper. The
+  // worker opens that store directly — its `BEGIN IMMEDIATE` is what makes "the second worker is refused" true
+  // across two processes, where a file in the worker's own directory could say nothing about the other one. No
+  // state directory named means no keeper, and the tool is simply not offered: a ticket with no stack never sees it.
+  const stateDir = env.PI_SUPERAGENT_STATE?.trim()
+  const stackLocks = stateDir ? openRebaseLocks(join(stateDir, 'tickets.db')) : undefined
+  if (stackLocks) {
+    const thread = issue ? `#${issue}` : basename(dir)
+    pi.registerTool(chainRebaseLockTool(stackLocks, {
+      thread, holder: `${thread} (${basename(dir)})`,
+      ...(env.PI_SUPERAGENT_HOME_REPO ? { repo: env.PI_SUPERAGENT_HOME_REPO } : {}),
+    }))
+  }
   let held: { draft: { state: string; summary: string; question?: string | null }; gaps?: string[] } | undefined
   const judgeReport = (draft: { state: string; summary: string; question?: string | null }): { block?: string } => {
     const r = review(draft)
@@ -366,6 +381,7 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   pi.on('session_shutdown', () => {
     if (timer) clearInterval(timer)
     timer = undefined
+    stackLocks?.close()
     // /reload emits this before loading the new copy, which must be free to take the role again.
     rolesHeld().delete(dir)
   })
