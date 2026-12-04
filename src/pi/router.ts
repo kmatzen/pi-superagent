@@ -145,6 +145,9 @@ export interface RouterConfig {
   regrantCap?: number
   /** The same for a priority (labelled) ask. `PI_SUPERAGENT_PRIORITY_REGRANT_CAP`, unset uses 6. */
   priorityRegrantCap?: number
+  /** Unanswered judge work the standing queue will grant into before it defers. `PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG`,
+   *  unset uses 4, about three 45 s beats of judge time: a grant is a Trigger, and a Trigger buys a judge turn. */
+  regrantJudgeBacklog?: number
 }
 
 export interface SdkSurface {
