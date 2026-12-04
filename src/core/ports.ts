@@ -105,6 +105,8 @@ export interface DomainEvents {
   /** A person dropped every ticket's Subscription, or a ticket's Executor its own, for `reason`. */
   'thread.unsubscribed': { threadKey: string; ticketId: string; by: 'person' | 'executor'; reason?: string }
   'trigger.requeued': { triggerId: string }
+  /** Intake dropped a restatement of an ask the Thread's last Decision answered: no Eval, no ticket Input, no wake. */
+  'trigger.repeat': { triggerId: string; threadKey: string; decisionId: string; kind: DecisionKind }
   /** A person's follow-up that reached tickets and that an earlier version also queued for Eval left the queue. */
   'trigger.followup': { triggerId: string }
   'policy.changed': { from: string; to: string }
