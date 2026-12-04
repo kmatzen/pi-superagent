@@ -3169,12 +3169,10 @@ describe('the ready sweep: a free slot asks about a quiet issue', () => {
     acceptAsk(f)
     await f.running.tick()
     expect(f.workers).toHaveLength(1)
-    // PI_SUPERAGENT_SWEEP_EVAL_BOUND defaults to 2, so the second quiet issue is asked about on a slot the judge
-    // is not sitting on. What this pin guards is narrower and stays: with running = maxConcurrent, nothing is asked.
-    const asked = asks(f)
+    const running = f.workers.length, asked = asks(f)
     for (let i = 0; i < 5; i++) { await f.running.tick(); await settle() }
+    expect(f.workers, 'running = maxWorkers: no slot behind a trigger, so no worker').toHaveLength(running)
     expect(asks(f), 'running = maxWorkers: a trigger with no slot behind it is a request nobody will take').toBe(asked)
-    expect(f.running.load().swept).toBe(asked)
   })
 
   // (`liveTicket` 40, `ticketEnded` 3) readable only by replaying a copy of the state DB (agent-inbox#1084).

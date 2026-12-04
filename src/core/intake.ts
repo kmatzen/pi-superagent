@@ -155,6 +155,11 @@ export class Intake extends EnginePart {
       const stored = this.repo.threads.get(thread)
       // Newer than the sweep cursor is live conversation: the comment and review paths already heard it.
       if (stored?.lastAt && stored.lastAt > pass.cursor) { passed.push({ thread, reason: 'liveActivity' }); continue }
+      // The bound is global, so a thread the judge is already deciding is excluded here: the sweep does not put a
+      // second ask on an eval in flight for the same thread.
+      if (stored && ((stored.pending?.length ?? 0) > 0 || stored.evaluating)) {
+        passed.push({ thread, reason: 'evalInFlight' }); continue
+      }
       const onThread = stored ? this.ticketsOnThread(stored) : []
       // A person's stop withdrew the Mandate, so the thread is decided: no slot is free for it, however quiet it is.
       if (onThread.some(ticket => mandateWithdrawn(ticket))) { passed.push({ thread, reason: 'ticketStopped' }); continue }
