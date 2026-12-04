@@ -150,7 +150,13 @@ attempts, and a pane that has carried triage past `PI_SUPERAGENT_JUDGE_STALL_MS`
 the panel and in `health.json`, and every `eval.deliver` line names the `thread=` it asked about.
 
 Settings live in `~/.pi/superagent/config.env`. [`config.example.env`](../config.example.env), shipped
-with the package, explains each setting and its default. Restart to apply a change.
+with the package, explains each setting and its default. Restart to apply a change: the file's value wins over
+what the starting shell inherited, and the script prints the line it replaced (`superagent:
+PI_SUPERAGENT_MAX_WORKERS=14 from …/config.env replaces the inherited PI_SUPERAGENT_MAX_WORKERS=12`), because
+a router stamps its environment into every child it starts and a number it booted with used to be permanent
+and silent — the box ran four hours at `cap=12` on a file declaring 14 (agent-inbox#1434). When a setting you
+changed has not taken effect, `status` names the engine you are talking to and when it booted; a `tick` line
+whose `n` keeps counting is the same router, not a restarted one.
 
 On macOS, the launchd job in [`launchd/`](../launchd/com.example.superagent-health.plist) runs
 `superagent remedy` every five minutes. It **starts** a router that is down (code 1) and **restarts** one that

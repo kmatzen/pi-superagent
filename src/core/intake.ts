@@ -1,12 +1,12 @@
 /** Trigger ingestion, thread correlation, subscription fan-out, evaluation queuing, and the ready sweep. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { isoTime, liveTicket, mandateWithdrawn, parkedWaiting, threadKey } from './model.ts'
+import { askSignature, isoTime, liveTicket, mandateWithdrawn, parkedWaiting, threadKey } from './model.ts'
 import type { ActorRef, ChannelRef, ThreadRef, Ticket, Trigger } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Tickets } from './tickets.ts'
 
-export type ReceiveResult = 'stored' | 'duplicate' | 'filtered'
+export type ReceiveResult = 'stored' | 'duplicate' | 'filtered' | 'repeat'
 
 /**
  * One open issue a Source lists on its board, as the ready sweep is offered it. The sweep builds its own Trigger
@@ -88,6 +88,18 @@ export class Intake extends EnginePart {
       return 'filtered'
     }
     this.repo.triggers.save(trigger)
+    // A restatement of an ask this Thread's last Decision answered buys no judge turn, no ticket Input and no wake:
+    // measured 2026-12-04, 157 deliveries and 140 decisions in six hours, and the judge named the copy on 94 of them.
+    // New words the answer never saw pass, so does every restatement of an ask whose Decision was `unavailable` (the
+    // queue's own failure, which clears the cover in `Evals.record`), and so does the next day's, which is the lane's
+    // contract. `lastAt` stays put: a copy is no activity.
+    const answered = this.thread(trigger.threads[0]!).decided
+    if (answered?.at.slice(0, 10) === this.now().slice(0, 10) && answered.signatures.includes(askSignature(trigger))) {
+      this.repo.triggers.saveDisposition(trigger.id, { fanout: [], at, repeat: { of: answered.decisionId, kind: answered.kind } })
+      this.emit('trigger.repeat', { triggerId: trigger.id, threadKey: threadKey(trigger.threads[0]!),
+        decisionId: answered.decisionId, kind: answered.kind })
+      return 'repeat'
+    }
     const keys = trigger.threads.map(threadKey)
     // Track reached tickets and whether they were reached only via context threads (a ticket's own thread makes `context` false).
     const reached = new Map<string, { ticket: Ticket; context: boolean }>()
@@ -136,8 +148,12 @@ export class Intake extends EnginePart {
    */
   sweep(pass: SweepPass): SweepResult {
     if (pass.slots <= 0) return { skipped: 'no-slots' }
-    // An Eval queued or running is a person's ask in the judge's hands: the sweep does not queue behind it.
-    if (this.repo.threads.active().length) return { skipped: 'eval-busy' }
+    // The bound agent-inbox#1022 exists for, and its default 1 keeps every pin that test sets. What the default
+    // also does is let one standing eval stop every pass: measured 2026-12-04, 51 of 60 passes ended
+    // `skipped=eval-busy` with 0 dispatches, 3 free slots, and 8 ready tickets queued. The knob trades judge
+    // pressure for dispatch; 2 lets the sweep use a slot the judge is not sitting on.
+    const bound = this.options.sweepEvalBound ?? 1
+    if (this.repo.threads.active().length >= bound) return { skipped: 'eval-busy' }
     const passed: { thread: string; reason: string }[] = []
     // The thread swept was a parked one past its wake, not an ask nobody has ever been put on.
     let parked = false
@@ -152,6 +168,11 @@ export class Intake extends EnginePart {
       const stored = this.repo.threads.get(thread)
       // Newer than the sweep cursor is live conversation: the comment and review paths already heard it.
       if (stored?.lastAt && stored.lastAt > pass.cursor) { passed.push({ thread, reason: 'liveActivity' }); continue }
+      // A raised bound is global, so the per-thread exclusion comes with it: the sweep never puts a second ask on
+      // a thread the judge is already deciding. At the default bound the global check above already covers it.
+      if (bound > 1 && stored && ((stored.pending?.length ?? 0) > 0 || stored.evaluating)) {
+        passed.push({ thread, reason: 'evalInFlight' }); continue
+      }
       const onThread = stored ? this.ticketsOnThread(stored) : []
       // A person's stop withdrew the Mandate, so the thread is decided: no slot is free for it, however quiet it is.
       if (onThread.some(ticket => mandateWithdrawn(ticket))) { passed.push({ thread, reason: 'ticketStopped' }); continue }
