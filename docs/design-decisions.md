@@ -455,6 +455,18 @@ reason, on the `tick` line's cadence — one ~120-byte line against the 1,850 `t
 rotation already carries. A count per reason, not the list the pass returns: 43 thread keys in one line are noise,
 and the question a reader brings is "how many went by, and for what?".
 
+## beads was evaluated as a task layer, and kept out (2026-12-04, #194)
+
+The question was whether to run beads (`bd`) under the fleet, for board tickets and for this repository's own
+work. The answer is no: beads hands work to agents that already exist, and the router's job is to *make* the
+worker — checkout, tab, credential, slot, receipt. Its front, its merge slot and its acceptance field are the
+three things worth taking, and all three landed here first (`bar.ts`, `graph.ts`/`front.ts`,
+`lock.ts`/`merge-stack.ts`). Adopting its store would add a Go binary, an embedded Dolt database, and a server
+daemon for concurrent writers, over a store measured today at 1.5 MB and 0.2–0.5 ms per write with eight
+writers at once, and it would collapse `Trigger`/`Thread`/`Decision`/`Ticket` — four lifecycles — into one row.
+The full evaluation, its cost table, and the one condition that would reopen it (a second router arbitrating
+the same tickets) are in [the evaluation](evaluation-beads-task-layer.md).
+
 ## Maintaining the engine
 
 The engine and its test suite match the pinned upstream revision. Local adapters live in
