@@ -30,7 +30,8 @@ function useClock(at = T0) {
 /** The keeper over a Map: the logic, with no database under it. */
 function memoryLocks(clock: () => string, warn?: (event: string, fields: Record<string, unknown>) => void) {
   const rows = new Map<string, unknown>()
-  const store = { kv: { get: <T>(key: string): T | undefined => rows.get(key) as T | undefined, set: (key: string, value: unknown) => { rows.set(key, value) } } }
+  const store = { kv: { get: <T>(key: string): T | undefined => rows.get(key) as T | undefined,
+    set: (key: string, value: unknown) => { rows.set(key, value) }, delete: (key: string) => { rows.delete(key) } } }
   return { locks: new RebaseLocks(store, clock, warn), rows }
 }
 

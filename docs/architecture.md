@@ -57,6 +57,16 @@ blocks the rest, and how deep behind the front each one sits. It is computed, ne
 a retry needs no bookkeeping — an ended blocker is simply out of the way. The router reads it at
 `GET /api/ready-front` and in the `tickets_ready_front` tool, and writes the graph with `ticket_link`.
 
+### The merge floor
+
+A stack of pull requests lands one link at a time: the second lands on what the first moved under it. So the
+router gives the floor to one link and wakes its worker, in `merge-stack.ts`, on the merge it watched land. The
+floor is a lease in the store (`lock.ts`), named by the stack and held by one ticket, so a second router on the
+same directory sees the same turn, and a worker that dies holding it costs the stack its lease (`PI_SUPERAGENT_MERGE_FLOOR_MIN`,
+45 minutes) and no more. A merge that frees two links wakes one of them; the other finds the floor taken and waits
+for the next merge. Nothing merges by itself — the wake tells the link at the front that it is its turn, and the
+lease is what keeps the link behind it quiet while it lands.
+
 ### Router and intake
 
 `src/pi/extension.ts` creates the store, GitHub source, judge, executor, outbox, issue closer and panel. By default
@@ -122,9 +132,10 @@ A restarted router can adopt the tab and resume reading those files.
 
 Inside the session, `worker-role.ts` registers `ticket_report` and the tool guards in `workspace.ts`.
 When the router names its state directory, the worker also gets `chain_rebase_lock`: a stacked chain
-has one rebase lock, kept in the router’s own store, and the second worker to ask for the chain is
-refused and told to leave the branch alone. A lock nobody renews for 20 minutes is takeable, so a
-crashed holder cannot strand the chain. `stack.ts` is the keeper, `stack-tool.ts` its words.
+has one rebase lock, on the core’s lease table in the router’s own store, and the second worker to
+ask for the chain is refused and told to leave the branch alone. A lock nobody renews for 20 minutes
+is takeable, so a crashed holder cannot strand the chain. `stack.ts` is the keeper, `stack-tool.ts`
+its words.
 The worker observes the order of its own events, so it can report a run that ended without a
 report. A crash frees the slot immediately. On the first crash the router starts a replacement in
 the same workspace and includes the previous failure in its brief.
@@ -147,10 +158,12 @@ to reopen.
 A merge also speaks to the stack above it. A chain’s landing order lives in a pull request’s
 prose (“Stacked on #61”), so nothing told the next link that its base had landed and nothing
 stopped two workers rebasing the same link at once. `stack.ts` keeps one exclusive rebase lock per
-repository/branch chain in the router’s own store, and the merge of a link wakes the link above it
-through the same ticket wake a `waiting` report schedules — the news lands on that ticket, not in a
-person’s head. A lock goes stale 20 minutes after its last word, so a dead holder cannot strand a
-chain.
+repository/branch chain on the core’s `Locks` lease (`core/lock.ts`), taken inside the store’s write
+lock, and the merge of a link wakes the link above it through the same ticket wake a `waiting`
+report schedules — the news lands on that ticket, not in a person’s head. A lease runs out 20
+minutes after its last word, so a dead holder cannot strand a chain. A stack the ticket graph
+already knows is woken by the merge floor below, and the chain wake stays quiet for it: one merge,
+one wake.
 
 `receipts.ts` formats reports, questions, crashes and launch failures for the GitHub thread.
 `outbox.ts` queues messages by ID; a sent or dropped row keeps its id and status and gives up its text, because

@@ -7,11 +7,13 @@
  * force-pushing over the other's rebase) and nothing told the next link that the one below had landed, so a
  * person relayed that news by hand: measured 2026-12-02, the cited pair landed 2 h 39 m apart.
  *
- * The router's own store is the lock keeper. `SqliteRepositories.atomic` is a `BEGIN IMMEDIATE` transaction,
- * so a read-then-write acquire here is exclusive across processes — the router's, and every worker's — with no
- * new service and no new process. A worker holds the lock only while it is rebasing; the bound below is what
- * stops a dead holder from stranding the chain.
+ * The router's own store is the lock keeper, on the lease the core already has (`Locks`, core/lock.ts) taken
+ * inside `SqliteRepositories.atomic` — a `BEGIN IMMEDIATE` transaction — which is what makes it exclusive across
+ * processes: the router's, and every worker's. No new service, no new process, and no second lock primitive.
+ * A worker holds the lock only while it is rebasing; the bound below is what stops a dead holder from
+ * stranding the chain.
  */
+import { Locks } from '../core/index.ts'
 import { SqliteRepositories } from './store.ts'
 import type { PullRef } from './pulls.ts'
 
@@ -31,7 +33,7 @@ export const LINKS_KEY = 'router:stack-links'
 
 /** The part of the store this file needs; `SqliteRepositories` satisfies it, and a test can hand a Map. */
 export interface StackStore {
-  kv: { get<T>(key: string): T | undefined; set(key: string, value: unknown): void }
+  kv: { get<T>(key: string): T | undefined; set(key: string, value: unknown): void; delete(key: string): void }
   /** Serializes the read-then-write of one acquire. Optional so an in-memory test store can omit it. */
   atomic?<T>(work: () => T): T
 }
@@ -67,6 +69,8 @@ export interface RebaseLock {
   at: string
   /** When this holder last spoke. The stale bound is measured from here, so a living holder cannot be taken. */
   touchedAt: string
+  /** When the lease runs out and the next worker may take the chain. */
+  takeableAt?: string
   /** The holder this one displaced, and when: the audit trail of a takeover. */
   tookOver?: { from: string; at: string }
 }
@@ -109,15 +113,22 @@ export function resolveChain(links: Record<string, ChainLink>, repo: string,
   return `${norm}#${pr}`
 }
 
-const iso = (ms: number): string => new Date(ms).toISOString()
+/** The floor's name in the router's lock table: one per chain, so the chain is what two workers collide on. */
+export const rebaseLockName = (chain: string): string => `rebase:${chain}`
 
 /**
- * The lock keeper. Every method is one transaction on the router's store, so two workers asking in the same
- * second cannot both be told yes: the second reads the record the first wrote.
+ * The lock keeper. The lease is `Locks` (core/lock.ts) — the same floor the merge floor stands on — taken inside
+ * the store's write lock, so two workers asking in the same second cannot both be told yes. What this file adds is
+ * the chain: the identity every worker rebasing that stack reaches on its own, the record of which link is stacked
+ * on which, and the words a refusal says back. `locks` is that narration; the lease under it is the authority.
  */
 export class RebaseLocks {
+  private readonly leases: Locks
+
   constructor(private readonly store: StackStore, private readonly clock: () => string = () => new Date().toISOString(),
-              private readonly warn?: (event: string, fields: Record<string, unknown>) => void) {}
+              private readonly warn?: (event: string, fields: Record<string, unknown>) => void) {
+    this.leases = new Locks(store.kv, clock)
+  }
 
   get links(): Record<string, ChainLink> { return this.store.kv.get<Record<string, ChainLink>>(LINKS_KEY) ?? {} }
   get locks(): Record<string, RebaseLock> { return this.store.kv.get<Record<string, RebaseLock>>(LOCKS_KEY) ?? {} }
@@ -127,40 +138,52 @@ export class RebaseLocks {
     this.store.kv.set(LOCKS_KEY, locks)
   }
 
+  /** The lease's own words for a holder this file has no record of, so a refusal still names a name. */
+  private said(chain: string, owner: string, at: string, until: string): RebaseLock {
+    return { chain, holder: owner, thread: '', branch: '', at, touchedAt: at, takeableAt: until }
+  }
+
   /** The chain a request lands on, as the next acquire would compute it. */
   chainOf(req: { repo: string; basePr?: number | undefined; baseBranch?: string | undefined; branch: string }): string {
     return resolveChain(this.links, req.repo, req)
   }
 
   /**
-   * Take the chain's lock. Held by the caller: granted, refused with the holder's name and the minute the lock
-   * is takeable, or granted as a takeover of a lock nobody touched for `REBASE_LOCK_STALE_MS`. The record of
-   * the link is written in the same transaction, so the chain the merge wake reads is the chain the lock was taken on.
+   * Take the chain's lock. The floor is the core's `Locks`, taken inside the store's write lock: held by the
+   * caller (granted), refused with the holder's name and the minute the lease runs out, or granted as a takeover
+   * of a lease nobody renewed for `REBASE_LOCK_STALE_MS`. The record of the link is written in the same
+   * transaction, so the chain the merge wake reads is the chain the lock was taken on.
    */
   acquire(req: { repo: string; thread: string; holder: string; branch: string; pr?: number; basePr?: number; baseBranch?: string }): AcquireResult {
     const run = (): AcquireResult => {
       const now = this.clock()
       const links = this.links
       const chain = resolveChain(links, req.repo, req)
+      const name = rebaseLockName(chain)
       const locks = this.locks
-      const held = locks[chain]
+      const held = this.leases.held(name)
       const ms = Date.parse(now)
-      if (held && held.holder !== req.holder && ms - Date.parse(held.touchedAt) < REBASE_LOCK_STALE_MS) {
-        return { granted: false, chain, lock: held, heldForMs: ms - Date.parse(held.touchedAt),
-          takeableAt: iso(Date.parse(held.touchedAt) + REBASE_LOCK_STALE_MS) }
+      if (held && held.owner !== req.holder) {
+        const record = locks[chain]
+        return { granted: false, chain, lock: record ?? this.said(chain, held.owner, held.at, held.until),
+          heldForMs: ms - Date.parse(held.at), takeableAt: held.until }
       }
-      const tookOver = held && held.holder !== req.holder ? held.holder : undefined
+      const tookOver = locks[chain] && locks[chain]!.holder !== req.holder && !held ? locks[chain]!.holder : undefined
+      const lease = this.leases.acquire(name, req.holder, `${req.branch} rebases ${chain}`, REBASE_LOCK_STALE_MS)
+      // The lease is gone between the read and the take: someone won it in this transaction's window.
+      if (!lease) return { granted: false, chain, ...(this.leases.held(name) ? { takeableAt: this.leases.held(name)!.until } : {}) }
+      const heldRecord = locks[chain]
       const lock: RebaseLock = {
         chain, holder: req.holder, thread: req.thread, branch: req.branch,
         // A takeover by the same holder keeps the original `at`: the chain has been its work all along.
-        at: held && (held.holder === req.holder) ? held.at : now,
-        touchedAt: now,
+        at: heldRecord && heldRecord.holder === req.holder ? heldRecord.at : now,
+        touchedAt: now, takeableAt: lease.until,
         ...(tookOver ? { tookOver: { from: tookOver, at: now } } : {}),
       }
       locks[chain] = lock
       links[linkKey({ repo: req.repo, pr: req.pr, thread: req.thread })] = {
         key: linkKey({ repo: req.repo, pr: req.pr, thread: req.thread }), repo: req.repo, thread: req.thread,
-        branch: req.branch, chain, holder: req.holder, at: held?.at ?? now, touchedAt: now,
+        branch: req.branch, chain, holder: req.holder, at: heldRecord?.at ?? now, touchedAt: now,
         ...(req.pr ? { pr: req.pr } : {}), ...(req.basePr ? { basePr: req.basePr } : {}),
         ...(req.baseBranch ? { baseBranch: req.baseBranch } : {}),
       }
@@ -171,21 +194,26 @@ export class RebaseLocks {
     return this.store.atomic ? this.store.atomic(run) : run()
   }
 
-  /** The holder's own heartbeat: moves the stale clock and says the chain is still its work. */
+  /** The holder's own heartbeat: extends its lease and says the chain is still its work. */
   renew(req: { repo: string; thread: string; holder: string; branch: string; pr?: number; basePr?: number; baseBranch?: string }): AcquireResult {
     const run = (): AcquireResult => {
       const now = this.clock()
       const chain = resolveChain(this.links, req.repo, req)
+      const name = rebaseLockName(chain)
       const locks = this.locks
-      const held = locks[chain]
-      if (!held) return { granted: false, chain }
-      if (held.holder !== req.holder && Date.parse(now) - Date.parse(held.touchedAt) < REBASE_LOCK_STALE_MS) {
-        return { granted: false, chain, lock: held, heldForMs: Date.parse(now) - Date.parse(held.touchedAt),
-          takeableAt: iso(Date.parse(held.touchedAt) + REBASE_LOCK_STALE_MS) }
+      const held = this.leases.held(name)
+      const record = locks[chain]
+      if (!held && !record) return { granted: false, chain }
+      if (held && held.owner !== req.holder) {
+        return { granted: false, chain, lock: record ?? this.said(chain, held.owner, held.at, held.until),
+          heldForMs: Date.parse(now) - Date.parse(held.at), takeableAt: held.until }
       }
-      const tookOver = held.holder !== req.holder ? held.holder : undefined
-      locks[chain] = { ...held, holder: req.holder, branch: req.branch, thread: req.thread, touchedAt: now,
-        ...(tookOver ? { tookOver: { from: tookOver, at: now } } : {}) }
+      const tookOver = record && record.holder !== req.holder && !held ? record.holder : undefined
+      const lease = this.leases.acquire(name, req.holder, `${req.branch} rebases ${chain}`, REBASE_LOCK_STALE_MS)
+      // The lease is gone between the read and the take: someone won it in this transaction's window.
+      if (!lease) return { granted: false, chain, ...(this.leases.held(name) ? { takeableAt: this.leases.held(name)!.until } : {}) }
+      locks[chain] = { chain, holder: req.holder, thread: req.thread, branch: req.branch, at: now, touchedAt: now,
+        takeableAt: lease.until, ...(tookOver ? { tookOver: { from: tookOver, at: now } } : {}) }
       this.store.kv.set(LOCKS_KEY, locks)
       if (tookOver) this.warn?.('stack.lock_taken_over', { chain, from: tookOver, by: req.holder, staleMs: REBASE_LOCK_STALE_MS })
       return { granted: true, chain, lock: locks[chain], ...(tookOver ? { tookOver } : {}) }
@@ -202,9 +230,9 @@ export class RebaseLocks {
     const run = (): { released: boolean; chain: string; heldBy?: string } => {
       const chain = req.chain ?? this.chainOf({ repo: req.repo, basePr: req.basePr, baseBranch: req.baseBranch, branch: req.branch })
       const locks = this.locks
-      const held = locks[chain]
-      if (!held) return { released: true, chain }
-      if (held.holder !== req.holder) return { released: false, chain, heldBy: held.holder }
+      const held = this.leases.held(rebaseLockName(chain))
+      if (held && held.owner !== req.holder) return { released: false, chain, heldBy: held.owner }
+      this.leases.release(rebaseLockName(chain), req.holder)
       delete locks[chain]
       this.store.kv.set(LOCKS_KEY, locks)
       return { released: true, chain }
@@ -223,10 +251,10 @@ export class RebaseLocks {
       const link = this.chainOfPull(pull)
       if (!link) return
       const locks = this.locks
-      if (locks[link.chain]?.thread === link.thread) {
-        delete locks[link.chain]
-        this.store.kv.set(LOCKS_KEY, locks)
-      }
+      if (locks[link.chain]?.thread !== link.thread) return
+      this.leases.release(rebaseLockName(link.chain), locks[link.chain]!.holder)
+      delete locks[link.chain]
+      this.store.kv.set(LOCKS_KEY, locks)
     }
     if (this.store.atomic) this.store.atomic(run); else run()
   }
