@@ -83,7 +83,7 @@ the collapse that `docs/design-ask-vs-delivery.md` was written to analyse.
 
    | | 1,200 tickets, one writer | eight writers at once |
    | --- | --- | --- |
-   | this repository's store | 1.5 MB, ~0.1 ms/write, `open()` ~2 ms | 0.2–0.5 ms/write |
+   | this repository's store | 1.5 MB, ~0.1 ms/write, `open()` ~2 ms | 0.1–0.5 ms/write |
    | beads, as measured in #194 | 52 MB for ~1,200 issues, 1.2 s/write | 10.3 s/write |
 
    Read that honestly: part of the gap is the feature — Dolt keeps history and cell-level merge, this
