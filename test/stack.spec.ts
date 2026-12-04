@@ -11,7 +11,7 @@ import { SqliteRepositories } from '../src/pi/store.ts'
 import { LINKS_KEY, RebaseLocks, REBASE_LOCK_STALE_MS, linksAbove, wakeStackAbove, type ChainLink, type StackWake } from '../src/pi/stack.ts'
 import { chainRebaseLockTool } from '../src/pi/stack-tool.ts'
 
-const REPO = 'Research-Adobe/cubist'
+const REPO = 'kmatzen/cubist'
 const T0 = '2026-12-02T10:00:00.000Z'
 const MIN = 60_000
 
@@ -66,7 +66,7 @@ describe('the chain rebase lock', () => {
     const second = locks.acquire(link62)
     const third = locks.acquire(link63)
     expect(second.chain, 'a worker rebasing #63 collides with the one rebasing #62').toBe(third.chain)
-    expect(third.chain, 'the chain is named by its root link').toBe('research-adobe/cubist#61')
+    expect(third.chain, 'the chain is named by its root link').toBe('kmatzen/cubist#61')
     expect(linksAbove(locks.links, { repo: REPO, number: 61 }).map(l => l.thread), 'only the link stacked on #61 sits above it').toEqual(['#62'])
   })
 
@@ -76,7 +76,7 @@ describe('the chain rebase lock', () => {
     const a = locks.acquire({ repo: REPO, thread: '#70', holder: '#70 (a)', branch: 'wt/b', baseBranch: 'wt/ci-smoke-honesty' })
     const b = locks.acquire({ repo: REPO, thread: '#71', holder: '#71 (b)', branch: 'wt/c', baseBranch: 'wt/ci-smoke-honesty' })
     expect(b.chain).toBe(a.chain)
-    expect(a.chain).toBe('research-adobe/cubist:wt/ci-smoke-honesty')
+    expect(a.chain).toBe('kmatzen/cubist:wt/ci-smoke-honesty')
     expect(b.granted).toBe(false)
   })
 
@@ -137,7 +137,7 @@ describe('the chain rebase lock', () => {
     const { locks } = memoryLocks(c.clock)
     const tool = chainRebaseLockTool(locks, { thread: '#62', holder: '#62 (aaaa)', repo: REPO }, c.now)
     expect(tool.execute('c', { action: 'acquire', branch: 'wt/ci-smoke-honesty', pr: 62, basePr: 61 }).content[0]!.text)
-      .toContain('lock held: chain research-adobe/cubist#61')
+      .toContain('lock held: chain kmatzen/cubist#61')
     expect(tool.execute('c', { action: 'renew', branch: 'wt/ci-smoke-honesty', pr: 62, basePr: 61 }).content[0]!.text,
       'a renew of a chain the worker holds moves its own clock').toContain('lock held')
 
@@ -148,7 +148,7 @@ describe('the chain rebase lock', () => {
     expect(other.execute('c', { action: 'release', branch: 'wt/report-bar', pr: 63, basePr: 62 }).content[0]!.text)
       .toContain('not released')
     expect(tool.execute('c', { action: 'release', branch: 'wt/ci-smoke-honesty', pr: 62, basePr: 61 }).content[0]!.text)
-      .toContain('released: chain research-adobe/cubist#61 is free')
+      .toContain('released: chain kmatzen/cubist#61 is free')
     expect(noRepo.execute('c', { action: 'acquire', branch: 'wt/report-bar', pr: 63, basePr: 62 }).isError,
       'a chain lock with no repository named is a question, not a lock').toBe(true)
   })
@@ -170,7 +170,7 @@ describe('the merge wake for the link above', () => {
       also: recorded({ thread: '#62', key: 'thread:#62-also', branch: 'wt/other', pr: 64 }),
       ended: recorded({ thread: '#65', pr: 65 }),
       below: recorded({ thread: '#61', key: 'thread:#61', basePr: null, pr: 61 }),
-      elsewhere: recorded({ thread: '#70', key: 'thread:#70', repo: 'matzen_adobe/caramel' }),
+      elsewhere: recorded({ thread: '#70', key: 'thread:#70', repo: 'kmatzen/widget' }),
     }
     const wakes: StackWake[] = []
     const woke = wakeStackAbove(links, { repo: REPO, number: 61 }, {
@@ -199,7 +199,7 @@ describe('the merge wake for the link above', () => {
     const store = new SqliteRepositories(file)
     new RebaseLocks(store, c.clock).acquire(link62)
     const links = new SqliteRepositories(file).kv.get<Record<string, ChainLink>>(LINKS_KEY)
-    expect(links!['pr:research-adobe/cubist#62']!.basePr, 'a restart still knows #62 is stacked on #61').toBe(61)
+    expect(links!['pr:kmatzen/cubist#62']!.basePr, 'a restart still knows #62 is stacked on #61').toBe(61)
     store.close()
   })
 })
