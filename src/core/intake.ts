@@ -43,6 +43,15 @@ export interface SweepPass {
    * wake table lives in the caller's store; absent, no parked thread is eligible.
    */
   wakePassed?: (thread: string) => boolean
+  /**
+   * Re-arms this thread has already spent today on an ENDED ticket (see `SWEEP_REARM_BOUND`). The counter lives in
+   * the caller's store; absent, the thread reads as never re-armed, which is what a one-pass caller wants.
+   */
+  rearmUsed?: (thread: string, day: string) => number
+  /** Spend one re-arm on this thread today. */
+  spendRearm?: (thread: string, day: string) => void
+  /** The per-issue re-arm bound for the day; `SWEEP_REARM_BOUND` when absent. */
+  rearmBound?: number
 }
 
 /** What one sweep pass did: `passed` answers why a free slot stayed free, the question the panel gets asked. */
@@ -54,8 +63,21 @@ export interface SweepResult {
   skipped?: 'no-slots' | 'eval-busy' | 'no-eligible-issue'
   /** The thread swept was parked on a `waiting` worker past its wake, not an ask nobody has ever been put on. */
   parked?: boolean
+  /**
+   * The thread swept was a re-arm: its tickets have all ENDED, so the ask restarts work nobody is on rather than
+   * asking about an issue that never had a ticket. Carried so the pass line can say which kind of ask it was.
+   */
+  rearmed?: boolean
   passed?: { thread: string; reason: string }[]
 }
+
+/**
+ * Re-arms per issue per day for a thread whose tickets have all ended (the operator's rule, 2026-12-04: "if someone
+ * is working on an issue, then fine. But if no one is, then the superagent needs to get it moving"). Two, then the
+ * sweep stops re-arming it and says so in the pass line, so a hard issue cannot loop a worker into a slot every
+ * pass. Measured on the box at 20:20Z that day: 7 issues skipped as `ticketEnded` while the lane ran 1 of 14 slots.
+ */
+export const SWEEP_REARM_BOUND = 2
 
 /** The sweep's order: priority label first, then the oldest ask; ties by thread key, so a pass is deterministic. */
 export const sweepRank = (board: readonly SweepCandidate[]): SweepCandidate[] =>
@@ -157,6 +179,8 @@ export class Intake extends EnginePart {
     const passed: { thread: string; reason: string }[] = []
     // The thread swept was a parked one past its wake, not an ask nobody has ever been put on.
     let parked = false
+    // The thread swept had only ended tickets on it: work nobody is on, which the sweep exists to get moving.
+    let rearmed = false
     for (const candidate of sweepRank(pass.board)) {
       const thread = threadKey(candidate.thread)
       // A public board lists strangers' issues, and the write-access scope is what keeps one from reaching a judge,
@@ -195,11 +219,26 @@ export class Intake extends EnginePart {
         // Ended with that last word: the thread is unowned work again, and the judge decides what it deserves.
         parked = true
       } else if (onThread.some(ticket => liveTicket(ticket))) { passed.push({ thread, reason: 'liveTicket' }); continue }
-      else if (onThread.length) { passed.push({ thread, reason: 'ticketEnded' }); continue }
-      if (pass.cooled?.(thread, pass.day)) { passed.push({ thread, reason: 'sweptToday' }); continue }
+      // Every ticket on the thread has ENDED and none withdrew the Mandate: the worker finished, stalled, or died, and
+      // the issue is open and agent-ready with nobody on it. Skipped forever, that is the box's 7 `ticketEnded` rows
+      // against 13 free slots, so it is eligible now — a live worker, a pending wake, and a person's turn are all
+      // checked above and stay skipped, and the day's re-arms are bounded here so a hard issue cannot loop.
+      else if (onThread.length) {
+        // A wake still ahead of it is somebody watching: `schedulesWake` keeps that appointment alive across the end,
+        // so the wake lane, not the sweep, owns the thread until its time passes.
+        if (pass.wakePassed?.(thread) === false) { passed.push({ thread, reason: 'wakePending' }); continue }
+        const bound = pass.rearmBound ?? SWEEP_REARM_BOUND
+        if ((pass.rearmUsed?.(thread, pass.day) ?? 0) >= bound) { passed.push({ thread, reason: 'rearmExhausted' }); continue }
+        rearmed = true
+      }
+      // The re-arm lane is bounded by its own counter, not the day's one ask, so it does not also spend that one.
+      if (!rearmed && pass.cooled?.(thread, pass.day)) { passed.push({ thread, reason: 'sweptToday' }); continue }
       const trigger: Trigger = {
-        // One per issue per day, and stable across a replay of the same pass: the engine dedups ids forever.
-        id: `sweep:${thread}:${pass.day}`,
+        // One per issue per day, and stable across a replay of the same pass: the engine dedups ids forever. A re-arm
+        // is the day's second, third, … ask, so its id carries the attempt the engine would otherwise dedup away.
+        id: rearmed
+          ? `sweep:${thread}:${pass.day}:rearm:${pass.rearmUsed?.(thread, pass.day) ?? 0}`
+          : `sweep:${thread}:${pass.day}`,
         source: candidate.thread.source,
         threads: [candidate.thread],
         actor: candidate.actor,
@@ -211,9 +250,10 @@ export class Intake extends EnginePart {
         meta: { ...candidate.meta, via: 'sweep', sweep: true },
       }
       this.receive(trigger)
-      pass.spend?.(thread, pass.day)
-      this.emit('trigger.swept', { triggerId: trigger.id, threadKey: thread, passed })
-      return { swept: thread, ...(parked ? { parked: true } : {}), passed }
+      if (rearmed) pass.spendRearm?.(thread, pass.day)
+      else pass.spend?.(thread, pass.day)
+      this.emit('trigger.swept', { triggerId: trigger.id, threadKey: thread, passed, ...(rearmed ? { rearmed: true } : {}) })
+      return { swept: thread, ...(parked ? { parked: true } : {}), ...(rearmed ? { rearmed: true } : {}), passed }
     }
     return { skipped: 'no-eligible-issue', passed }
   }
