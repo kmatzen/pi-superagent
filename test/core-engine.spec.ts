@@ -87,6 +87,76 @@ describe('intake', () => {
     expect(h.repo.threads.get('gh:run-9')).toMatchObject({ pending: [], correlated: ['gh:pr-7'] })
   })
 })
+// A Source that re-reads an ask it has read before gives it a new id: the GitHub request id hashes the issue's
+// `updated_at`, which the router's own receipt comment moves. Measured 2026-12-04, six hours: 157 deliveries, 140
+// decisions, and the judge's own words named the copy on 94 of them — board issue 1417 alone arrived four times in
+// 56 minutes. These rules drop the copy, and the two that must never drop with it.
+describe('repeat suppression', () => {
+  it('drops a restatement of the ask the thread\'s last Decision answered, and asks the judge once', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const decision = h.decide(h.requests.at(-1)!, { kind: 'ignore', reason: 'chatter' })
+    expect(h.engine.receive(trigger('2', { text: 'message 1' }))).toBe('repeat')
+    expect(h.assessor.request, 'the copy buys no judge turn').toHaveBeenCalledOnce()
+    expect(h.repo.threads.get('chat:t1')!.pending).toEqual([])
+    expect(h.repo.triggers.disposition('2')?.repeat).toEqual({ of: decision.id, kind: 'ignore' })
+  })
+  it('emits the drop with the Decision that covers it, so the count is one grep', () => {
+    const events: { type: string; data: Record<string, unknown> }[] = []
+    const h = harness({}, { emit: event => events.push(event) })
+    h.engine.receive(trigger('1')); h.pump()
+    const decision = h.decide(h.requests.at(-1)!, { kind: 'ignore', reason: 'chatter' })
+    h.engine.receive(trigger('2', { text: 'message 1' }))
+    expect(events).toContainEqual({ type: 'trigger.repeat', at: expect.any(String),
+      data: { triggerId: '2', threadKey: 'chat:t1', decisionId: decision.id, kind: 'ignore' } })
+  })
+  it('keeps the copy out of every ticket: no Input, no wake, no launch', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    const { inputs, undelivered } = h.repo.tickets.get(ticketId)!
+    h.engine.receive(trigger('2', { text: 'message 1' })); h.pump()
+    expect(h.repo.tickets.get(ticketId)).toMatchObject({ inputs, undelivered })
+    expect(h.executor.start).toHaveBeenCalledOnce()
+  })
+  it('leaves the thread\'s lastAt where the answer left it, so a copy is not read as live activity', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    h.decide(h.requests.at(-1)!, { kind: 'ignore', reason: 'chatter' })
+    const { lastAt } = h.repo.threads.get('chat:t1')!
+    h.engine.receive(trigger('2', { text: 'message 1' }))
+    expect(h.repo.threads.get('chat:t1')!.lastAt).toBe(lastAt)
+  })
+  it('passes a person\'s new words on a decided thread to the judge', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    h.decide(h.requests.at(-1)!, { kind: 'ignore', reason: 'chatter' })
+    expect(h.engine.receive(trigger('2'))).toBe('stored')
+    h.pump()
+    expect(h.requests.map(candidate => candidate.triggers.map(each => each.id))).toEqual([['1'], ['2']])
+  })
+  it('passes what a person writes on a closed thread: intake stores it, the drop never speaks for a person', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    h.engine.report(ticketId, { state: 'ready', summary: 'done' })
+    h.pump()
+    expect(h.engine.receive(trigger('2', { text: 'the keys are wrong, rotate them again' }))).toBe('stored')
+    h.pump()
+    expect(h.repo.triggers.disposition('2')?.repeat, 'a person\'s words are never the copy').toBeUndefined()
+    expect(h.repo.tickets.get(ticketId)!.inputs.some(input => input.kind === 'resumed'), 'it walks the person\'s door')
+      .toBe(true)
+  })
+  it('asks again when the Decision is unavailable, because the queue dropped the ask and the judge never saw it', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const deliver = () => h.engine.candidateDelivered(h.requests.at(-1)!.evalId)
+    deliver(); h.tick(61); h.pump(); deliver(); h.tick(61); h.pump(); deliver(); h.tick(61); h.pump()
+    expect(h.repo.decisions.byThread('chat:t1')).toEqual([expect.objectContaining({ kind: 'unavailable' })])
+    expect(h.repo.threads.get('chat:t1'), 'the queue\'s failure covers nothing').not.toHaveProperty('decided')
+    expect(h.engine.receive(trigger('2', { text: 'message 1' }))).toBe('stored')
+    h.pump()
+    expect(h.requests.at(-1)!.triggers.map(each => each.id)).toEqual(['2'])
+  })
+})
 describe('eval', () => {
   it('ignores at the gate without an assessor when nothing is admissible', async () => {
     const h = harness()

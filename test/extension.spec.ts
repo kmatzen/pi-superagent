@@ -176,7 +176,11 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
   const running = createRouterExtension(pi, { config, sdk, ...(herdr ? { herdr } : {}), githubApi: api, now: () => new Date(options.clock?.() ?? Date.now()).toISOString(),
     ...(options.workerTiming ? { workerTiming: options.workerTiming } : {}), ...(options.pullApi ? { pullApi: options.pullApi } : {}),
     ...(options.freshnessMemoMs === undefined ? {} : { freshnessTiming: { memoMs: options.freshnessMemoMs } }),
-    ...(options.pullEveryMs === undefined ? {} : { pullTiming: { everyMs: options.pullEveryMs } }),
+    // A test that hands the router a pull API reads on every pass unless it names a cadence: the fake's open-thread
+    // list answers issues only (this `GithubApi` has no `pullsOpen`), so a followed pull request of the watched
+    // repository is never in that list, and every pull test here is written against reading it again on the next
+    // pass. A test that pins the cadence names one: `pullEveryMs: 1000` is the #311 gate, `0` is "every pass".
+    ...(options.pullApi ? { pullTiming: { everyMs: options.pullEveryMs ?? 0 } } : {}),
     scopesWork: () => options.scopesWork ?? false, capWorkerGroup: () => options.groupCap ?? true, ...(options.sizeOf ? { sizeOf: options.sizeOf } : {}) })
   live.push(running)
   // A deterministic stand-in for the model: the tests bind the wiring, not the judgement.

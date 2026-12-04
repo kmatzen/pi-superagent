@@ -147,6 +147,8 @@ export interface RouterConfig {
   regrantCap?: number
   /** The same for a priority (labelled) ask. `PI_SUPERAGENT_PRIORITY_REGRANT_CAP`, unset uses 6. */
   priorityRegrantCap?: number
+  /** Evaluations in flight before the ready sweep stands down. `PI_SUPERAGENT_SWEEP_EVAL_BOUND`, default 2. */
+  sweepEvalBound?: number
 }
 
 export interface SdkSurface {

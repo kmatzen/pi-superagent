@@ -158,6 +158,14 @@ Two numbers, because one number answered two questions silently and disagreed wi
 
 - **`unanswered`** — open asks with no worker on them now. A live session, a queued launch, `ready` awaiting
   review, and `blocked` awaiting a person all clear it. Answers *what does the board still owe an answer to?*
+- **`declined`** (2026-12-04, agent-inbox#1428) — open issues whose ask the judge has answered by refusing it: the
+  last Decision on their thread is `ignore`, and nothing newer is with the judge. They are counted apart from
+  `starved`, on the tick line and the panel, because the count is published and the operator reads it as work.
+  Measured 2026-12-04: of fourteen asks one reading called starved, six were refusals the judge had already given,
+  so 468 readings in six hours all read above zero and the oldest never moved. `unavailable` is the judge failing
+  to answer, not an answer, so that ask stays starved; a new trigger on the thread puts the question back to the
+  judge, and the ask is starved again from that moment. `unanswered` keeps counting a refusal: the issue is open
+  and nobody is on it, which is what that number asks.
 - The gap `unanswered - starved` is work that ran and ended on a ticket nobody reviewed. Capacity does not close
   it; only review does. Measured at deploy: `starved=2`, `unanswered=4`, oldest 46.9h.
 - No label is counted: labels were deleted on 2026-11-11 (see `docs/design-decisions.md`, "Delete the labels").
@@ -353,3 +361,30 @@ parked worker, `busy: false`.
   and the lease now owns that case.
 - **`running` can exceed `cap` while a leased run wakes.** The gate bounds launches; it does not cancel a worker
   resuming its own work. The alternative is a router that kills legitimate long runs, which the 2026-11 rules forbid.
+
+## The judge's repeat drop (2026-12-04, agent-inbox#1417)
+
+Measured on the box, 2026-12-03T23:18Z to 2026-12-04T05:18Z, from `engine.log` and the state db: **157 `eval.deliver`
+and 140 `eval.decided`** in six hours — 101 `ignore`, 34 `accept`, 5 `unavailable` — and the judge's own words named
+the copy on **94 of the 140** ("Standing ignore, fourth copy today", "Fifteenth copy of this thread"). Per thread,
+the same ask arrived as 3 to 4 triggers in under an hour: board issue 1417 at 04:10:04Z came in as
+`github:#1417:issue:8fc7ea39` plus three `grant`s `…:grant:7400fd54:2026-12-04.[1-3]`, and 26 threads carried 39
+repeat rows in the window.
+
+The ids differ, so intake's own dedupe cannot see it: `requestTrigger` hashes `title + updated_at`, and the router's
+receipt comment on the issue moves `updated_at`; a grant adds its own name. The words never move.
+
+- **Intake drops the restatement, for the day the answer was given.** `askSignature` (model.ts) is the ask's identity —
+  thread, actor, `human`, text — and `Thread.decided` carries the signatures the last Decision answered. A trigger
+  whose signature is in it, on the same engine day, is stored with a `repeat` disposition, emits `trigger.repeat` (the
+  router logs one line per drop), and reaches no Eval, no ticket Input and no wake. `lastAt` stays where it was: a copy
+  is not activity, and the sweep's cursor rule reads `lastAt`.
+- **A person's new words are never the copy.** New text is a new signature, so a comment on any thread — open, closed,
+  decided — passes, and on a closed thread it walks `resumes` and calls the worker back.
+- **A Decision the queue never delivered covers nothing.** `unavailable` is the judge never having seen the candidate,
+  so `Evals.record` clears the cover and the next restatement is judged.
+- **The day ends the cover, because the lanes are per-day.** `regrantPlan` grants 2 a day (6 labelled) and `SWEEP_CAP`
+  sweeps 1, and `refuses the second ask in a day, then grants the next day` is a standing pin. The drop leaves each
+  thread one judge turn a day, which is where the 94 copies went.
+- **The ready sweep needs no rule of its own:** its trigger id is `sweep:<thread>:<day>`, so the day lane already
+  bounds it and it can never produce a restatement.
