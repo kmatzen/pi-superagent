@@ -9,6 +9,8 @@ export interface EngineOptions {
   policy: () => Policy
   /** Decides whether a Source listens to a trigger; one it does not listen to is stored with a `filtered` disposition. */
   scope: SourceScope
+  /** How many evaluations may be in flight before the ready sweep stands down. 1 is today: any eval blocks it. */
+  sweepEvalBound?: number
   assessor: Assessor
   executor: Executor
   outbox: Outbox

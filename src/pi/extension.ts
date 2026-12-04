@@ -79,6 +79,8 @@ export const standingAskEntitled = (
  * oldestStarvedH=65.6`, and no knob — the lane was widened by editing this file, and the next install lost it.
  */
 export const REGRANT_CAP = 2
+/** Evaluations in flight that stand the ready sweep down. `PI_SUPERAGENT_SWEEP_EVAL_BOUND`, default 1: any eval. */
+export const SWEEP_EVAL_BOUND = 1
 
 /** A labelled ask is an explicit operator request, so 6 a day (3x) where the queue gets 2: measured 2026-11-19, those 2 left 43 starved tickets and zero launches, and one launch per poll bounds the loop. */
 export const PRIORITY_REGRANT_CAP = 6
@@ -607,10 +609,16 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     repo: repos,
     scope: scopeOf(cfg),
     policy,
+    sweepEvalBound: cfg.sweepEvalBound ?? SWEEP_EVAL_BOUND,
     assessor,
     // The engine's record, not the judge tool's call: a memo-answered eval decides work and reaches no tool,
     // and a watchdog keyed on the tool alone alarms on a fleet that is deciding fine.
-    emit: event => { if (event.type === 'decision.recorded') noteDecision(event.data.kind) },
+    emit: event => {
+      if (event.type === 'decision.recorded') noteDecision(event.data.kind)
+      // One line per drop, so the count the operator wants is a grep: the judge's turns are the currency here.
+      else if (event.type === 'trigger.repeat') log.line('info', 'trigger.repeat', { trigger: event.data.triggerId,
+        thread: event.data.threadKey, decided: event.data.decisionId, kind: event.data.kind })
+    },
     executor: {
       start: (ticket, assignment) => afterCommit('start', async () => {
         // A poll can launch the assignment before this callback, and a crash can already have replaced it.
@@ -2887,6 +2895,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const reportCap = positiveNumber('PI_SUPERAGENT_REPORT_CAP', env.PI_SUPERAGENT_REPORT_CAP)
   const freshnessHours = positiveNumber('PI_SUPERAGENT_FRESHNESS_REDISPATCH_HOURS', env.PI_SUPERAGENT_FRESHNESS_REDISPATCH_HOURS)
   const regrantCap = positiveNumber('PI_SUPERAGENT_REGRANT_CAP', env.PI_SUPERAGENT_REGRANT_CAP)
+  const sweepEvalBound = positiveNumber('PI_SUPERAGENT_SWEEP_EVAL_BOUND', env.PI_SUPERAGENT_SWEEP_EVAL_BOUND)
   const priorityRegrantCap = positiveNumber('PI_SUPERAGENT_PRIORITY_REGRANT_CAP', env.PI_SUPERAGENT_PRIORITY_REGRANT_CAP)
   const workerMemoryGb = positiveNumber('PI_SUPERAGENT_WORKER_MEMORY_GB', env.PI_SUPERAGENT_WORKER_MEMORY_GB)
   const judgeReadyMs = positiveNumber('PI_SUPERAGENT_JUDGE_READY_MS', env.PI_SUPERAGENT_JUDGE_READY_MS)
@@ -2929,6 +2938,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(spinTurns === undefined ? {} : { workerSpinTurns: Math.floor(spinTurns) }),
     ...(reportCap === undefined ? {} : { reportCap: Math.floor(reportCap) }),
     ...(regrantCap === undefined ? {} : { regrantCap: Math.floor(regrantCap) }),
+    ...(sweepEvalBound === undefined ? {} : { sweepEvalBound: Math.floor(sweepEvalBound) }),
     ...(priorityRegrantCap === undefined ? {} : { priorityRegrantCap: Math.floor(priorityRegrantCap) }),
     workerLimits: {
       ...(env.PI_SUPERAGENT_WORKER_LIMITS === 'off' ? { off: true } : {}),
