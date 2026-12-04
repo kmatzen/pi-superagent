@@ -58,6 +58,10 @@ export const renderCandidateFor = (repo?: string) => (c: Candidate): string => {
     + 'request number — IS the request: the person wants it diagnosed and resolved, so answer accept with that '
     + 'as the scope, name the rules you inferred (rules: ["artifact-implies-request"]) so the policy admits an '
     + 'inferred accept, and title the ticket after the thing to fix. '
+    // inbox#1390 opened as a bare Slack permalink, and the accept invented its subject: a link carries no ask.
+    + 'A link whose text never came with it — a Slack permalink, a doc link — is the pointer, not the ask: you '
+    + 'cannot read what it holds. Answer unavailable naming "the ask is text behind a link I cannot open" so a '
+    + 'person sees the gap; never title a ticket after a subject you guessed. '
     + 'ignore is the answer for '
     + 'chatter, for messages addressed to a person, and for a request whose ticket is already open.'
 }

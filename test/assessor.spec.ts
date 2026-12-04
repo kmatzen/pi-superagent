@@ -178,6 +178,23 @@ describe('SessionAssessor', () => {
     expect(text, 'an inferred accept needs named rules, or the policy refuses it')
       .toContain('artifact-implies-request')
   })
+
+  it('a thread that is only a link the judge cannot read is a gap to report, not a subject to invent', () => {
+    const candidate = {
+      evalId: 'e2', key: 'github:#1390', id: '#1390', strength: 'explicit', policyVersion: 'v1',
+      thread: { key: 'github:#1390' } as never,
+      triggers: [{
+        id: 't1', actor: { source: 'github', id: 'matzen' }, human: true, at: '2026-12-03T18:04:00Z',
+        text: 'https://workspace.slack.com/archives/D05JU0AS4GM/p1796320926289549',
+      } as never],
+      tickets: [],
+    } as unknown as Candidate
+    const text = renderCandidateFor('o/r')(candidate)
+    expect(text, 'a bare link carries no ask: the judge names the gap instead of guessing a subject')
+      .toMatch(/link whose text never came with it[\s\S]*unavailable[\s\S]*never title a ticket after a subject you guessed/)
+    expect(text, 'a sentry link is still a real ask, so the artifact rule has to survive this one')
+      .toMatch(/An artifact on its own[\s\S]*IS the request/)
+  })
 })
 
 describe('the assessor memo', () => {
