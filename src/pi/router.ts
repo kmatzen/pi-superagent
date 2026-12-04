@@ -28,6 +28,10 @@ export interface RouterConfig {
   scratchCapGb?: number
   /** How often one `disk.low` is repeated into the log and the board while the floor stays breached. Default 15 min. */
   diskLowEveryMs?: number
+  /** How often every running job's working folder is measured, in ms (a `du` per job, so not every beat). Default 5 min. */
+  folderWatchMs?: number
+  /** How often the same job is warned again while its folder keeps growing under the floor. Default: `folderWatchMs`. */
+  folderWarnEveryMs?: number
   /** Per-worker scope limits (PI_SUPERAGENT_WORKER_LIMITS/MEMORY_GB/CPUS/TASKS); unset means machine-derived. */
   workerLimits?: import('./worker-limits.ts').WorkerLimitSettings
   /**

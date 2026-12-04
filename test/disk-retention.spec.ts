@@ -4,8 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import {
-  capScratch, configFrom, diskHealth, diskLowEmitter, mergedWorktrees, sweepWorktrees, writeHealth, WORKER_TMP,
+  capScratch, configFrom, diskHealth, diskLowEmitter, folderGrowthWarnings, folderGrowthWarner, mergedWorktrees,
+  sweepWorktrees, writeHealth, WORKER_TMP,
 } from '../src/pi/extension.ts'
+import type { FolderSample } from '../src/pi/extension.ts'
 import type { Ticket } from '../src/core/index.ts'
 
 const dirs: string[] = []
@@ -160,5 +162,90 @@ describe('the disk floor as one number on every surface', () => {
     expect(configFrom(base)?.scratchCapGb, 'unset leaves the cap to the default').toBeUndefined()
     expect(configFrom({ ...base, PI_SUPERAGENT_SCRATCH_CAP_GB: '9' })?.scratchCapGb).toBe(9)
     expect(configFrom({ ...base, PI_SUPERAGENT_DISK_LOW_EVERY_MS: '60000' })?.diskLowEveryMs).toBe(60_000)
+    expect(configFrom({ ...base, PI_SUPERAGENT_FOLDER_WATCH_MS: '60000' })?.folderWatchMs).toBe(60_000)
+    expect(configFrom({ ...base, PI_SUPERAGENT_FOLDER_WARN_EVERY_MS: '900000' })?.folderWarnEveryMs).toBe(900_000)
+  })
+})
+
+const reading = (entries: Record<string, readonly [bytes: number, free: number]>): Map<string, FolderSample> =>
+  new Map(Object.entries(entries).map(([job, [bytes, free]]) => [job, { bytes, free }]))
+
+describe('a running job\'s folder growth against the free-space floor', () => {
+  const FLOOR = 22 * GB
+
+  it('names the job whose growth took the box under the floor, with the size it measured', () => {
+    const alerts = folderGrowthWarnings(reading({ 'tk-a': [8 * GB, 26 * GB] }), reading({ 'tk-a': [20 * GB, 12 * GB] }), FLOOR)
+    expect(alerts).toMatchObject([{ job: 'tk-a', bytes: 20 * GB, grewBytes: 12 * GB, freeGb: 12, floorGb: 22 }])
+    expect(alerts[0]!.detail, 'the size a person acts on, and the job it belongs to, are in the line').toContain('tk-a')
+    expect(alerts[0]!.detail).toContain('20 GB')
+    expect(alerts[0]!.detail).toContain('12 GB free')
+  })
+
+  it('says nothing while the box stays above the floor', () => {
+    expect(folderGrowthWarnings(reading({ a: [8 * GB, 40 * GB] }), reading({ a: [20 * GB, 30 * GB] }), FLOOR)).toEqual([])
+  })
+
+  it('says nothing about a folder that did not grow: that breach is disk.low\'s to say', () => {
+    expect(folderGrowthWarnings(reading({ a: [20 * GB, 26 * GB] }), reading({ a: [20 * GB, 12 * GB] }), FLOOR)).toEqual([])
+    expect(folderGrowthWarnings(reading({ a: [20 * GB, 26 * GB] }), reading({ a: [18 * GB, 12 * GB] }), FLOOR),
+      'a folder that shrank with the box under the floor is not the cause').toEqual([])
+  })
+
+  it('says nothing when the growth is smaller than the shortfall, so it is not the growth that did it', () => {
+    expect(folderGrowthWarnings(reading({ a: [8 * GB, 22 * GB] }), reading({ a: [9 * GB, 12 * GB] }), FLOOR)).toEqual([])
+  })
+
+  it('names the jobs that filled it together, biggest grower first', () => {
+    const alerts = folderGrowthWarnings(
+      reading({ big: [2 * GB, 22 * GB], small: [2 * GB, 22 * GB] }),
+      reading({ big: [8 * GB, 12 * GB], small: [7 * GB, 12 * GB] }), FLOOR)
+    expect(alerts.map(a => a.job), '12 GB is under the floor by 10, and the two folders grew 6 and 5 GB').toEqual(['big', 'small'])
+  })
+
+  it('names a job that keeps filling a box already deep under the floor', () => {
+    // A bar on the shortfall alone goes silent about a steady filler at the moment it does the most damage.
+    const alerts = folderGrowthWarnings(reading({ a: [24 * GB, 8 * GB] }), reading({ a: [27 * GB, 6 * GB] }), FLOOR)
+    expect(alerts.map(a => a.job)).toEqual(['a'])
+  })
+
+  it('has no opinion without a floor, without a previous reading, or on a filesystem it cannot read', () => {
+    expect(folderGrowthWarnings(reading({ a: [8 * GB, 12 * GB] }), reading({ a: [20 * GB, 12 * GB] }), 0),
+      'no floor configured is no opinion').toEqual([])
+    expect(folderGrowthWarnings(new Map(), reading({ a: [20 * GB, 12 * GB] }), FLOOR),
+      'a first reading is a baseline, and a router restart re-baselines').toEqual([])
+    expect(folderGrowthWarnings(reading({ a: [8 * GB, Number.POSITIVE_INFINITY] }),
+      reading({ a: [20 * GB, Number.POSITIVE_INFINITY] }), FLOOR),
+      'an unreadable filesystem invents no accusation').toEqual([])
+  })
+
+  it('warns once per period per job, speaks again when the period is due, and afresh as soon as the floor clears', () => {
+    let now = 1_000_000
+    const said: string[] = []
+    const warn = folderGrowthWarner(900_000, g => said.push(g.job), () => now)
+    const floor = FLOOR
+    expect(warn(reading({ a: [8 * GB, 26 * GB] }), floor), 'the first reading is a baseline').toEqual([])
+    now += 60_000
+    expect(warn(reading({ a: [20 * GB, 12 * GB] }), floor), 'the growth that crossed speaks').toHaveLength(1)
+    now += 60_000
+    expect(warn(reading({ a: [26 * GB, 9 * GB] }), floor), 'the next pass stays quiet').toEqual([])
+    now += 840_000
+    expect(warn(reading({ a: [30 * GB, 8 * GB] }), floor), 'the period is due, and it is still growing').toHaveLength(1)
+    now += 60_000
+    expect(warn(reading({ a: [30 * GB, 40 * GB] }), floor), 'space back above the floor says nothing').toEqual([])
+    now += 60_000
+    expect(warn(reading({ a: [44 * GB, 11 * GB] }), floor), 'a fresh crossing speaks at once').toHaveLength(1)
+    expect(said).toEqual(['a', 'a', 'a'])
+  })
+
+  it('throttles each job on its own clock, because the warning lands on that ticket', () => {
+    let now = 0
+    const said: string[] = []
+    const warn = folderGrowthWarner(900_000, g => said.push(g.job), () => now)
+    warn(reading({ a: [1 * GB, 26 * GB], b: [1 * GB, 26 * GB] }), FLOOR)
+    now += 60_000
+    expect(warn(reading({ a: [9 * GB, 14 * GB], b: [8 * GB, 14 * GB] }), FLOOR), 'both grew over the shortfall').toHaveLength(2)
+    now += 60_000
+    expect(warn(reading({ a: [14 * GB, 10 * GB] }), FLOOR), 'only a grew on this pass, and it is throttled').toEqual([])
+    expect(said.sort()).toEqual(['a', 'b'])
   })
 })
