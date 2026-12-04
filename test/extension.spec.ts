@@ -375,7 +375,7 @@ describe('the router extension', () => {
 
   it("registers the router's tools", () => {
     const f = fixture()
-    expect([...f.pi.tools.keys()].sort()).toEqual(['engine_pause', 'engine_tick', 'ticket_decide', 'ticket_show', 'tickets_open'])
+    expect([...f.pi.tools.keys()].sort()).toEqual(['engine_pause', 'engine_tick', 'ticket_decide', 'ticket_link', 'ticket_show', 'tickets_open', 'tickets_ready_front'])
   })
 
   it('issue comment -> candidate in the conversation -> decision -> worker -> receipt on the issue', async () => {

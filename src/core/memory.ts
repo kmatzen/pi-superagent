@@ -1,5 +1,6 @@
 /** In-memory repository implementation for testing and ephemeral engine instances. */
-import { latestAssignment, type Decision, type Thread, type Ticket, type Trigger, type TriggerDisposition } from './model.ts'
+import { latestAssignment, type Decision, type Thread, type Ticket, type TicketEdge, type TicketEdgeKind, type Trigger, type TriggerDisposition } from './model.ts'
+import { edgeKey } from './model.ts'
 import type { Repositories } from './ports.ts'
 
 const clone = <T>(value: T): T => structuredClone(value)
@@ -13,8 +14,9 @@ export class MemoryRepositories implements Repositories {
   private readonly threadRows = new Map<string, Thread>()
   private readonly ticketRows = new Map<string, Ticket>()
   private readonly decisionRows = new Map<string, Decision>()
+  private readonly edgeRows = new Map<string, TicketEdge>()
   atomic<T>(work: () => T): T {
-    const maps: Map<string, unknown>[] = [this.triggerRows, this.dispositions, this.threadRows, this.ticketRows, this.decisionRows]
+    const maps: Map<string, unknown>[] = [this.triggerRows, this.dispositions, this.threadRows, this.ticketRows, this.decisionRows, this.edgeRows]
     const snapshot = maps.map(map => new Map(map))
     try { return work() }
     catch (error) {
@@ -46,5 +48,13 @@ export class MemoryRepositories implements Repositories {
     get: (id: string) => clone(this.decisionRows.get(id)),
     save: (decision: Decision) => { this.decisionRows.set(decision.id, clone(decision)) },
     byThread: (key: string) => [...this.decisionRows.values()].filter(decision => decision.threadKey === key).map(clone),
+  }
+  readonly edges = {
+    list: () => [...this.edgeRows.values()].map(clone),
+    save: (edge: TicketEdge) => {
+      const k = edgeKey(edge)
+      if (!this.edgeRows.has(k)) this.edgeRows.set(k, clone(edge))
+    },
+    remove: (kind: TicketEdgeKind, from: string, to: string) => this.edgeRows.delete(`${kind}:${from}->${to}`),
   }
 }

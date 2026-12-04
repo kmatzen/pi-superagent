@@ -43,6 +43,20 @@ or queues an evaluation. `evals.ts` turns an accepted evaluation into a ticket.
 retries and wake-ups. `replies.ts` gives each acknowledgement or reply a stable queue key.
 The synchronous engine reaches storage, processes and models through the interfaces in `ports.ts`.
 
+### Parent, child, and the ready front
+
+A four-arm investigation and a stack of pull requests are both the same shape: several pieces of work, and an
+order among them. `graph.ts` records that shape as two kinds of edge between tickets — `parent` (parent → child)
+and `blocks` (blocker → blocked) — in the `edges` repository, next to tickets in the same SQLite file. A link is
+not an input: stating a parentage changes no worker’s turn, so it writes no ticket row, queues no message and
+starts no session. The writes refuse a self-link, a child with a parent already, and any link that would put a
+ticket behind itself, because a cycle makes the answer “nothing can start” forever.
+
+`front.ts` answers the question the board answers by opening every child issue: which of these can go now, what
+blocks the rest, and how deep behind the front each one sits. It is computed, never stored, so a merge, a stop or
+a retry needs no bookkeeping — an ended blocker is simply out of the way. The router reads it at
+`GET /api/ready-front` and in the `tickets_ready_front` tool, and writes the graph with `ticket_link`.
+
 ### Router and intake
 
 `src/pi/extension.ts` creates the store, GitHub source, judge, executor, outbox, issue closer and panel. By default
