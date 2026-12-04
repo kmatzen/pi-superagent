@@ -1,5 +1,6 @@
 /** What a person reads on the thread when a worker's run ends: what happened, and what they can do next. */
 import type { ReportOrigin } from './report-tool.ts'
+import type { SavedPatch } from './patch-archive.ts'
 
 export interface ReportedRun {
   state: string
@@ -15,6 +16,8 @@ export interface ReportedRun {
   branch?: string
   /** The ticket workspace that holds `branch`, so the receipt's push command is copy-paste. */
   workspace?: string
+  /** The bundle the router wrote of `branch`, when it could. A workspace is swept when the disk fills; this is not. */
+  patch?: SavedPatch
 }
 
 const STILL_OPEN = 'The worker is still open: reply here to steer it, or close the issue to drop the ticket.'
@@ -48,12 +51,16 @@ function pullLines(urls: readonly string[], tracker?: string): string {
 /**
  * The patch a person pushes. Measured 2026-12-01: five tickets ended "done, and someone with rights must push
  * it" with no branch named on the issue, so the reader had to go hunting for the work (agent-inbox#1304).
+ * The bundle is named too, because the workspace is on the disk the fleet keeps under a free-space floor: on
+ * 2026-12-05 one of these patches was swept out of the very directory this line points at.
  */
-function patchLines(branch: string, workspace?: string): string {
+function patchLines(branch: string, workspace?: string, patch?: SavedPatch): string {
   const safe = branch.replace(/[`\s]/g, '').slice(0, 200)
-  if (!workspace) return `\n\n**Patch, ready for a person to push:** branch \`${safe}\` in this ticket's workspace.`
+  const saved = patch ? `\n\nSafe copy (the workspace is swept when the disk fills; this is not): \`${patch.file}\` `
+    + `\u2014 \`git clone --branch ${safe} ${patch.file}\` takes it with the history.` : ''
+  if (!workspace) return `\n\n**Patch, ready for a person to push:** branch \`${safe}\` in this ticket's workspace.${saved}`
   return `\n\n**Patch, ready for a person to push:** branch \`${safe}\` in \`${workspace}\`. One command: `
-    + `\`git -C ${workspace} push origin ${safe}\``
+    + `\`git -C ${workspace} push origin ${safe}\`${saved}`
 }
 /**
  * The terminal end, said out loud. A `ready` report with no pull request ends the ticket in the engine and
@@ -63,6 +70,11 @@ function patchLines(branch: string, workspace?: string): string {
  */
 const FINISHED = 'This ticket ends with the report: no pull request is open on it, so nothing runs it now, and this issue closes with it. '
   + 'A comment on the closed issue, or reopening it, starts the work again; nothing else does.'
+/** A `ready` report whose work sits on an unpushed branch is not finished work: it lands when a person pushes it.
+ *  Saying "the work that landed" here is how a closed ticket reads as shipped code that never left the box (#1304). */
+const FINISHED_PATCH = 'This ticket ends with the report: no pull request is open on it, and this work lands when a person pushes '
+  + 'the branch above. Nothing runs it now, and this issue closes with it. A comment on the closed issue, or reopening it, '
+  + 'starts the work again; nothing else does. Push it, or comment here to keep the ticket open for it.'
 
 // checksPending (inbox#667): a followed pull's checks are still running, so an event, not the timer, is the next check.
 export function receiptText(thread: string, origin: ReportOrigin, run: ReportedRun, relaunched = false, tracker?: string,
@@ -82,7 +94,7 @@ export function receiptText(thread: string, origin: ReportOrigin, run: ReportedR
       return `${thread}: the worker stopped without reporting a result.\n\n${STILL_OPEN}`
     case 'worker': {
       const pulls = run.pullRequests?.length ? pullLines(run.pullRequests, tracker) : ''
-      const patch = run.branch ? patchLines(run.branch, run.workspace) : ''
+      const patch = run.branch ? patchLines(run.branch, run.workspace, run.patch) : ''
       const next = !run.wakeAt ? '' : checksPending
         ? `\n\nNext check: a fresh worker the moment its pull-request checks finish; a timed backstop looks at it at ${run.wakeAt.slice(11, 16)} UTC if nothing fires.`
         : `\n\nNext check: a fresh worker looks at it at ${run.wakeAt.slice(11, 16)} UTC.`
@@ -95,7 +107,7 @@ export function receiptText(thread: string, origin: ReportOrigin, run: ReportedR
         ? `${pasteHead}${pulls}${patch}\n\n${PASTE_WAIT}`
         : `${head}${pulls}${patch}${next}`
       if (run.state === 'failed') return `${head}${pulls}${patch}\n\n${STILL_OPEN}`
-      if (run.state === 'ready' && !pulls) return `${head}${patch}\n\n${FINISHED}`
+      if (run.state === 'ready' && !pulls) return `${head}${patch}\n\n${run.branch ? FINISHED_PATCH : FINISHED}`
       return run.state === 'ready' && pulls ? `${head}${pulls}\n\n${(run.pullRequests?.length ?? 0) > 1 ? IN_REVIEW_MANY : IN_REVIEW}` : `${head}${pulls}`
     }
   }

@@ -33,6 +33,7 @@ import { cpus, totalmem } from 'node:os'
 import { capWorkerGroup, groupLimits, installShim, limitsBrief, limitsFor, scopesWork, type GroupLimits } from './worker-limits.ts'
 import { reportTool, type ReportOrigin } from './report-tool.ts'
 import { pullEndText, receiptText, type ReportedRun } from './receipts.ts'
+import { archivePatch, isSaved, type PatchFailure, type SavedPatch } from './patch-archive.ts'
 import { isListed } from './authors.ts'
 import { workerRole } from './worker-role.ts'
 import { createPanelServer } from './server.ts'
@@ -207,6 +208,8 @@ export interface ExtensionDeps {
   freshnessTiming?: { memoMs?: number }
   /** Tests read a followed pull request every pass instead of every 120 s; production leaves it alone. */
   pullTiming?: { everyMs?: number }
+  /** Tests replace the copy of a patch the worker's credential could not push; production writes a git bundle. */
+  patchArchive?: (request: { ticketId: string; branch: string; workspace: string }) => Promise<SavedPatch | PatchFailure>
 }
 
 export interface RunningRouter {
@@ -790,18 +793,37 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   const checksPending = (ticket: Ticket): boolean => (ticket.follows ?? []).some(follow =>
     !follow.closed && follow.thread.startsWith('github:')
       && pullStates.get(follow.thread.slice('github:'.length))?.checks?.state === 'pending')
+  // One report, one copy: committed work the worker's credential could not push lives in a directory the disk
+  // sweep walks when the box runs out of room, and the ticket that reports it is about to close. Measured on this
+  // ticket's own workspace, 2026-12-05: the janitor deleted it and the finished patch went to an ad-hoc archive
+  // directory no receipt names. The state directory is not swept, so the copy goes there (agent-inbox#1304).
+  const productionPatchArchive = (req: { ticketId: string; branch: string; workspace: string }): Promise<SavedPatch | PatchFailure> =>
+    archivePatch({
+      checkouts: checkoutsIn(req.workspace), branch: req.branch,
+      dir: join(cfg.dataDir, 'patches', req.ticketId),
+    })
+  const savePatch = deps.patchArchive ?? productionPatchArchive
+
   // One message per assignment, ending and text; a failed launch drops the text, since it retries every poll.
-  const announce = (ticket: Ticket, assignmentId: string, origin: ReportOrigin, run: ReportedRun, relaunched: boolean): void => {
+  // `patch` is the copy in flight: the receipt names its path, so the receipt goes out when the copy answers.
+  // The close it precedes is a tick away and `IssueCloser.flush` drains replies first, so the words still land
+  // before the door, and git's work stays off the router's event loop (the 47 s sync-git tick is the scar).
+  const announce = (ticket: Ticket, assignmentId: string, origin: ReportOrigin, run: ReportedRun, relaunched: boolean,
+                     patch?: Promise<SavedPatch | undefined>): void => {
     const channel = ticket.channels[0]
     if (!channel) return
     const said = origin === 'launch' ? ''
       : createHash('sha1').update(JSON.stringify([run.state, run.summary, run.question ?? null, run.pullRequests ?? [], run.branch ?? null])).digest('hex').slice(0, 12)
-    outbox.send({ id: `report:${assignmentId}:${origin}:${said}`, channel, kind: 'reply', ticketId: ticket.id,
-      // The receipt is egress to a human-facing issue: restore control tokens the boundary escaped, so
-      // quoted context reads as its author wrote it (agent-inbox#1085).
-      text: unescapeControlTokens(receiptText(channel.thread, origin,
-        { ...run, ...(run.branch ? { workspace: `${cfg.worktreeRoot}/${ticket.id}` } : {}) },
-        relaunched, tracker.url(ticket.id), checksPending(ticket))) })
+    const send = (saved?: SavedPatch): void => {
+      outbox.send({ id: `report:${assignmentId}:${origin}:${said}`, channel, kind: 'reply', ticketId: ticket.id,
+        // The receipt is egress to a human-facing issue: restore control tokens the boundary escaped, so
+        // quoted context reads as its author wrote it (agent-inbox#1085).
+        text: unescapeControlTokens(receiptText(channel.thread, origin,
+          { ...run, ...(run.branch ? { workspace: `${cfg.worktreeRoot}/${ticket.id}` } : {}), ...(saved ? { patch: saved } : {}) },
+          relaunched, tracker.url(ticket.id), checksPending(ticket))) })
+    }
+    if (patch) void patch.then(send, () => send())
+    else send()
   }
   // One fresh worker per crash, per ticket per process; the engine's retry requeues comments the dead one never read.
   const relaunched = new Set<string>()
@@ -814,8 +836,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   const awaitsAHuman = awaitsAHumanState
 
   const reported = (ticket: Ticket, assignmentId: string, origin: ReportOrigin, run: ReportedRun): void => {
-    let fresh = false
-    // A crash of a worker that had already reported `ready`, `blocked`, or `waiting` is not unfinished work: the
+    let fresh = false    // A crash of a worker that had already reported `ready`, `blocked`, or `waiting` is not unfinished work: the
     // delivery exists, or a person is the only blocker. Relaunching those re-ran shipped changes (measured
     // 2026-11-10: after four panes closed, all four tickets relaunched, two of them already merged-ready PRs).
     const saidItsPiece = run.state === 'ready' || awaitsAHuman(run.state)
@@ -833,7 +854,25 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       log.line('info', 'worker.relaunch_skipped', { ticket: ticket.id, assignment: assignmentId, state: run.state })
       releaseIfWaiting(ticket.id, assignmentId, run.state)
     }
-    announce(ticket, assignmentId, origin, run, fresh)
+    // A report that ends the ticket with a branch and no pull request is `patch-and-receipt`: the work is
+    // committed on a box that will sweep it, and no pull request exists to track it. Copy it out at this step,
+    // and the receipt the person reads names the durable path (agent-inbox#1304).
+    const patch = origin === 'worker' && run.branch && !run.pullRequests?.length
+      ? savePatch({ ticketId: ticket.id, branch: run.branch, workspace: `${cfg.worktreeRoot}/${ticket.id}` })
+        .then(saved => {
+          if (isSaved(saved)) {
+            log.line('info', 'patch.archived', { ticket: ticket.id, branch: run.branch, file: saved.file, sha: saved.sha.slice(0, 12) })
+            return saved
+          }
+          log.line('warn', 'patch.archive_failed', { ticket: ticket.id, branch: run.branch, error: saved.error })
+          return undefined
+        })
+        .catch((error: unknown) => {
+          log.line('warn', 'patch.archive_failed', { ticket: ticket.id, branch: run.branch, error: String(error).slice(0, 200) })
+          return undefined
+        })
+      : undefined
+    announce(ticket, assignmentId, origin, run, fresh, patch)
     if (run.pullRequests?.length) { tracker.ordered(repos.tickets.get(ticket.id) ?? ticket, run.pullRequests); refreshTracker(ticket.id) }
     // The operator's rule 2026-11-08 and its 2026-11-09 extension: a worker gives up its agent, tab and slot
     // whenever a person is the only thing it can be waiting for — it asked, it needs an answer, or it finished
@@ -2880,8 +2919,9 @@ export function ticketsInUse(root: string, proc = '/proc'): Set<string> {
 /** Every git checkout in a ticket's workspace: the ticket directory, `repo`, or a clone named for its repository
  *  (`widget`, `repos/widget`, `worktrees/widget/<branch>`), which is the layout most tickets on the box use and the
  *  one the sweeps never saw (2026-11-18): the pressure pass skipped it, and the settled pass called it bare and deleted
- *  it without asking git. Real directories only, so a symlink never leads a delete outside the workspace. */
-function checkoutsIn(dir: string, depth = 3): string[] {
+ *  it without asking git. Real directories only, so a symlink never leads a delete outside the workspace.
+ *  Exported for the patch archive, which has to look in the same nested clones the sweep looks in (#1304). */
+export function checkoutsIn(dir: string, depth = 3): string[] {
   if (existsSync(join(dir, '.git'))) return [dir]
   if (depth === 0) return []
   let names: string[] = []
