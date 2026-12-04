@@ -26,9 +26,13 @@ const decision = (kind: Decision['kind'], at: string): Decision => ({
   id: `d-${kind}-${at}`, evalId: `e-${at}`, threadKey: 'github:#7', triggerIds: ['trg'], policyVersion: 'v1', at, kind,
   reason: [{ code: 'noAdmissible' }], strength: 'explicit',
 })
-/** The counter's own inputs, with the judge's history supplied per thread. */
+/**
+ * The counter's own inputs, with the judge's history supplied per thread. `now` is pinned to the fixture's own
+ * moment: the counter reads the wall clock for ages (the tick line is a live reading), so an unpinned fixture
+ * asserts `oldestStarvedH` against the runner's clock and fails at whatever hour CI happens to run.
+ */
 const count = (over: Partial<Parameters<typeof starvationOf>[0]> = {}) => {
-  const input = { board: [], open: [], all: [], askOf: () => ({ decisions: [], judging: false }) satisfies AskHistory, ...over }
+  const input = { board: [], open: [], all: [], now: NOW, askOf: () => ({ decisions: [], judging: false }) satisfies AskHistory, ...over }
   return starvationOf(input)
 }
 
@@ -74,9 +78,13 @@ describe('an ask the judge has answered is not an ask starving for a slot', () =
       board: [...refusedIssues, neverAsked, dispatched],
       open: [ticket('#8', 'pending')],
       all: [ticket('#8', 'pending')],
+      // #7 was never put to the judge, so it has no answer to be refused by; #8 is dispatched, its queued launch
+      // is the work in progress; the six refusals are the floor.
       askOf: thread => thread === '#8'
         ? { decisions: [decision('accept', iso(1))], judging: false }
-        : { decisions: [decision('ignore', iso(2))], judging: false },
+        : thread === '#7'
+          ? { decisions: [], judging: false }
+          : { decisions: [decision('ignore', iso(2))], judging: false },
     })
     expect(out.starved, 'the never-asked issue, plus the ticket whose only assignment is a queued launch').toBe(2)
     expect(out.declined, 'the six refusals are the floor that was never drainable').toBe(6)
@@ -134,13 +142,21 @@ async function boot() {
     }
   }
   /**
-   * Refuse every ask, to the point where the router stops asking: the ready sweep takes one quiet issue per pass,
-   * so a refusal is followed by the sweep's own ask, and the day's cooldown ends that on the pass after it. Two
-   * rounds settles the board on the judge's answer.
+   * Refuse every ask the judge is given, and keep ticking until the router stops asking, to a bound. It does not
+   * stop at the first refusal: a refused ask goes straight back on the queue — the standing queue re-grants it
+   * (twice a day) and the ready sweep asks about it (once a day) — and while any of that is with the judge the
+   * thread reads `judging`, which is no answer, so the ask is counted as starving right up to the pass that
+   * spends the last of them. Counting rounds is what made this flake; the settle reads the router's own numbers.
    */
   const settle = async () => {
-    for (let round = 0; round < 3; round++) { answer(); await running.tick() }
-    return running.load()
+    let out = running.load()
+    for (let round = 0; round < 12; round++) {
+      answer()
+      await running.tick()
+      out = running.load()
+      if (out.declined > 0 && out.starved === 0 && running.assessor.waiting().length === 0) break
+    }
+    return out
   }
   await tick()
   return { running, ask, tick, answer, settle, load: () => running.load(), log: () => readFileSync(join(dir, 'engine.log'), 'utf8') }
