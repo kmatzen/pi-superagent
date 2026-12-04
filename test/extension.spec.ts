@@ -86,7 +86,7 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
                    workerTiming?: { pollMs?: number; livenessMs?: number }; panelPort?: number | string;
                    workerQuietMinutes?: number; pullApi?: PullApi; blocked?: string[];
                    judgeFails?: boolean; workerTokenFile?: string; claimsFile?: string; watchRepoIsAsks?: boolean;
-                   freshnessMemoMs?: number; pullEveryMs?: number;
+                   freshnessMemoMs?: number; pullEveryMs?: number; openPulls?: number[];
                    maxConcurrent?: number; launchDrainMs?: number; tickStallMs?: number; tickStallReportMs?: number; tickAbandonMs?: number;
                    workerStartMs?: number; closeRecheckMs?: number; scopesWork?: boolean; groupCap?: boolean; clock?: () => number; sizeOf?: (dir: string) => Promise<number>;
                    judgeReadyMs?: number; judgeStallMs?: number; judgeStallReportMs?: number; alertIssue?: number } = {}) {
@@ -102,6 +102,11 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
     issues: async () => [...feed.issues],
     issueState: async (issue: number) => ((feed.closedIssues ?? []).includes(issue) ? 'closed' : 'open') as 'closed' | 'open',
     comments: async () => [...feed.comments],
+    // The listing the real source makes (gh-api.ts `pullsOpen`), and the reason a pull request in the watched
+    // repository is an OPEN thread the pull follower never reads: its talk arrives on the source's own poll.
+    // A fake without this line calls every followed pull request of the watched repository a thread the source
+    // has never seen, so it is due on every pass, and a cost test reads the fake's missing listing, not the router.
+    pullsOpen: async () => [...(options.openPulls ?? [])],
     postComment: async (issue, body, repo) => { calls.push(`post:${issue}`); feed.posts.push({ issue, body, ...(repo ? { repo } : {}) }) },
     closeIssue: async issue => { calls.push(`close:${issue}`); closes.push(issue) },
     // A fleet alert is an issue on the board: the test reads what a person would see without ssh.
@@ -2035,7 +2040,10 @@ describe('a pull request per ticket', () => {
     const pulls = pullsFake()
     let reads = 0
     const api: PullApi = { ...pulls.api, pull: async (repo, n) => { reads += 1; return pulls.api.pull(repo, n) } }
-    const f = fixture(true, undefined, undefined, undefined, { pullApi: api, pullEveryMs: 1000 })
+    // `openPulls: [92]` says the pull request is open in the watched repository, which is what `pulls.open` above
+    // writes, and what `gh api repos/o/r/pulls?state=open` answers on the box. The source's listing of it is the
+    // fact that makes the follower read nothing on the pass, so the count below is the gate's cost (#311).
+    const f = fixture(true, undefined, undefined, undefined, { pullApi: api, pullEveryMs: 1000, openPulls: [92] })
     const ticket = await working(f, '503')
     pulls.open('o/r', 92, { headSha: 'sha-loop', updatedAt: '2026-11-09T04:00:00Z' })
     f.workers[0]!.report!({
@@ -2049,6 +2057,10 @@ describe('a pull request per ticket', () => {
     for (let n = 0; n < 40; n += 1) { await f.running.tick(); await settle() }
     expect(f.workers.length, '40 passes on an unchanged state recruited nobody').toBe(1)
     expect(reads - readsAtStart, 'the gate did not read the pull request once per pass').toBeLessThan(40)
+    // Pinned because the count above passed on `main` for a day with no follow at all, on a report the wall refused.
+    expect(ticket().follows, 'the ticket follows the pull request: the state the pass would read').toMatchObject([
+      { thread: 'github:#92', own: true },
+    ])
     expect(ticket().assignments.length).toBe(1)
     f.running.stop()
   })
