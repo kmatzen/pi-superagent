@@ -121,7 +121,8 @@ Tripwire, so this is falsifiable and not a mood: reopen beads (or Dolt itself, w
 the two) when **either** (a) routers on two machines must arbitrate the same ticket set, **or** (b) ticket
 state has to be recovered from a corrupted store twice in a rolling month, **or** (c) a write against the
 router's store passes ~50 ms at fleet writer count, measured the way it is measured above. Today: one
-router, zero recoveries, 0.2–0.4 ms per write at eight writers.
+router, zero recoveries, ~0.3 ms per write at eight
+writers, 0.1–0.5 across two runs.
 
 ## Method, and two corrections to #194
 
