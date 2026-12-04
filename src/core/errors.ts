@@ -46,6 +46,9 @@ export const USER_ERRORS = {
   noLabels: ['refused', 'This Source has no names to refresh'],
   nothingToSync: ['refused', 'The {source} Source\'s part of the Policy has nothing to sync from, or the Source is off or waiting for setup'],
   sweepNotHuman: ['refused', 'The ready sweep asks on its own account: a sweep trigger cannot carry human: true'],
+  selfEdge: ['refused', 'A ticket cannot be linked to itself'],
+  hasParent: ['refused', 'Ticket {child} is already a part of {parent}; a ticket has one parent'],
+  edgeCycle: ['refused', '{from} already sits downstream of {to}, so that link would put a ticket behind itself'],
 } as const satisfies Record<string, readonly ['missing' | 'refused', string]>
 export type UserErrorCode = keyof typeof USER_ERRORS
 

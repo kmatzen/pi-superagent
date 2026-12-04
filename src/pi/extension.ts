@@ -9,7 +9,7 @@ import { promisify } from 'node:util'
 
 const runGit = promisify(execFile)
 import { join, resolve } from 'node:path'
-import { Engine, endedByItsPulls, latestReport, type AssessmentOutcome, type Assessor, type Candidate, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
+import { Engine, endedByItsPulls, latestReport, UserError, type AssessmentOutcome, type Assessor, type Candidate, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import { SqliteRepositories } from './store.ts'
 import {GithubSource, PRIORITY_GRANTS_PER_POLL, WON_SLOT_KEY, publishBody, wonSlotReason, type GithubApi, type IssueState} from './source-github.ts'
 import { ghApi, ghCall, ghPulls } from './gh-api.ts'
@@ -1407,6 +1407,34 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       execute: (_id, args) => {
         const t = repos.tickets.get((args as unknown as { ticketId: string }).ticketId)
         return text(t ?? 'no such ticket')
+      },
+    },
+    {
+      name: 'tickets_ready_front', label: 'Ready front of the graph',
+      description: 'One read over the parent/child graph: every linked ticket, its wave, the tickets that block it, and which can go now.',
+      parameters: STR,
+      execute: () => text(engine.readyFront()),
+    },
+    {
+      name: 'ticket_link', label: 'State parentage or landing order',
+      description: 'Record real parentage and order between tickets: {kind:"parent",from:<parentId>,to:<childId>}; '
+        + '{kind:"blocks",from:<blockerId>,to:<blockedId>} so the second lands after the first; {kind:"unblock",...} drops a block. '
+        + 'Refused on a self-link, a child with a parent already, and any link closing a cycle. A link wakes nothing: it says '
+        + 'where work sits, not who works on it.',
+      parameters: {
+        type: 'object',
+        properties: { kind: { type: 'string', enum: ['parent', 'blocks', 'unblock'] }, from: { type: 'string' }, to: { type: 'string' } },
+        required: ['kind', 'from', 'to'],
+      },
+      execute: (_id, args) => {
+        const a = args as unknown as { kind: 'parent' | 'blocks' | 'unblock'; from: string; to: string }
+        try {
+          if (a.kind === 'parent') return text(engine.linkChild(a.from, a.to))
+          if (a.kind === 'blocks') return text(engine.blockWork(a.from, a.to))
+          return text(engine.unblockWork(a.from, a.to) ? `unblocked ${a.to}` : `no block from ${a.from} on ${a.to} to drop`)
+        } catch (error) {
+          return text(error instanceof UserError ? `refused: ${error.message}` : String(error))
+        }
       },
     },
     {

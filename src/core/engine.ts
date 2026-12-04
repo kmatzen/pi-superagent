@@ -1,7 +1,7 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket } from './model.ts'
-import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, TicketStopKind, Trigger } from './model.ts'
+import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, TicketEdge, TicketStopKind, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
@@ -9,6 +9,8 @@ import { Evals, type Outcome } from './evals.ts'
 import { Intake, type ReceiveResult, type SweepPass, type SweepResult } from './intake.ts'
 import { Replies, type Reply, type ReplyRequest } from './replies.ts'
 import { Tickets } from './tickets.ts'
+import { Graph } from './graph.ts'
+import type { ReadyFrontEntry } from './front.ts'
 
 export type { EngineOptions } from './part.ts'
 export type { WorkerReport } from './assignments.ts'
@@ -16,6 +18,7 @@ export type { Outcome } from './evals.ts'
 export type { ReceiveResult } from './intake.ts'
 export type { SweepCandidate, SweepPass, SweepResult } from './intake.ts'
 export type { Reply, ReplyRequest } from './replies.ts'
+export type { ReadyFrontEntry } from './front.ts'
 
 /**
  * Single transactional entry point for mutating Triggers, Threads, Decisions, Tickets, and Assignments.
@@ -29,6 +32,7 @@ export class Engine {
   private readonly assignments: Assignments
   private readonly evals: Evals
   private readonly intake: Intake
+  private readonly graph: Graph
   constructor(private readonly options: EngineOptions) {
     this.repo = options.repo
     this.replies = new Replies(options)
@@ -36,6 +40,7 @@ export class Engine {
     this.assignments = new Assignments(options, this.tickets, this.replies)
     this.evals = new Evals(options, this.tickets)
     this.intake = new Intake(options, this.tickets)
+    this.graph = new Graph(options)
   }
 
   // Sources
@@ -282,6 +287,23 @@ export class Engine {
     this.repo.atomic(() => { this.assignments.interrupted(ticketId, assignmentId) })
   }
 
+  // The graph over tickets
+
+  /** Which tickets in the graph can go now, and what stands in the way of the rest, in one read. */
+  readyFront(): ReadyFrontEntry[] { return this.graph.front() }
+  /**
+   * Record that `childId` is a part of `parentId`, with no effect on either ticket's worker.
+   * @throws UserError for an unknown ticket, a self-link, a child with a parent already, or a cycle.
+   */
+  linkChild(parentId: string, childId: string): TicketEdge { return this.repo.atomic(() => this.graph.parent(parentId, childId)) }
+  /**
+   * Record that `blockedId` cannot land until `blockerId` has — the landing order of a stack, stated once.
+   * @throws UserError for an unknown ticket, a self-link, or a cycle.
+   */
+  blockWork(blockerId: string, blockedId: string): TicketEdge { return this.repo.atomic(() => this.graph.block(blockerId, blockedId)) }
+  /** Drop a block set by {@link blockWork}. @returns whether there was one to drop. */
+  unblockWork(blockerId: string, blockedId: string): boolean { return this.repo.atomic(() => this.graph.unblock(blockerId, blockedId)) }
+
   // Settings
 
   /**
@@ -296,7 +318,8 @@ export class Engine {
 /** What Sources ask and tell the Engine. */
 export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>
 /** What the main Session asks of the Engine. */
-export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
+export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'
+  | 'readyFront' | 'linkChild' | 'blockWork' | 'unblockWork'>
 /** What people ask of the Engine, through the panel or the main Session. */
 export type EngineForPeople = Pick<Engine, 'stopTicket' | 'abandonPull' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 /** What Settings tells the Engine. */
