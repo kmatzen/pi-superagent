@@ -16,6 +16,15 @@
 > one, whose start time made the queued relaunch look stale; a launch re-checks its assignment when its slot frees;
 > each grant carries its own name, because the engine keeps trigger ids forever; and an issue whose request is
 > still with the judge is not granted. `formal/Ticket.tla` R7 is the claim: an orphan eventually has a worker.
+>
+> **Amendment, 2026-12-04: the lane defers behind the judge it feeds.** A grant is a Trigger, and a Trigger buys a
+> judge turn; the lane was the only writer on that queue that never read it. Measured over six hours of one router:
+> 89 grants issued while the judge session was reaped 3 times, one re-open costing 323 s and an answered turn
+> 27-56 s. `judgeBacklog` (queued Triggers, Evals in flight, prompts the session never got) at 4 —
+> `PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG` — defers the pass, spends no grant, and logs `regrant.deferred` once per
+> thread per day, so R7's "eventually" now carries one more condition: the judge's queue drains. That is the bound
+> the ready sweep's `eval-busy` rule already relied on, and the judge watchdog's reap-and-reopen is what keeps it
+> honest.
 
 Status: L2 shipped (2026-11-10); L1, L3, L4 proposed. Owner: the router's operator. Affects `src/pi` (executor,
 extension), the panel's load line, `formal/`, and one scheduled audit. No `src/core` change is required for the

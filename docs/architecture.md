@@ -77,7 +77,10 @@ comments by the bot login or a hidden marker. Labels play no part: an issue open
 look is a request, and every open issue is standing work the router
 may re-grant — an open ticket by the state of its work, an issue that never had a ticket because it is
 starved, never an issue whose tickets all ended (`regrantable` in `extension.ts`), two launches per issue
-per day at most. The source writes no label and reads none. `scopeOf` in `router.ts` checks each
+per day at most. A grant is a Trigger, and a Trigger buys a judge turn, so the lane defers while the judge
+has `REGRANT_JUDGE_BACKLOG` unanswered (`judgeBacklog`: queued Triggers, Evals in flight, prompts the session
+never got); a deferral spends no grant, and `regrant.deferred` says it once per thread per day. The source
+writes no label and reads none. `scopeOf` in `router.ts` checks each
 author’s GitHub association or the configured login list before the trigger can reach a judge or
 worker. `gh-api.ts` runs the CLI asynchronously, paginates issue and PR lists, and reads comments
 forward from the saved position.
