@@ -2,7 +2,7 @@
 import { key } from './ids.ts'
 import { passBar } from './bar.ts'
 import { UserError } from './errors.ts'
-import { liveTicket, threadKey } from './model.ts'
+import { askSignature, liveTicket, threadKey } from './model.ts'
 import type { Decision, DecisionKind, Evaluation, Mandate, MandateBasis, Strength, Thread, Trigger } from './model.ts'
 import type { AssessmentOutcome, Candidate, Policy } from './ports.ts'
 import { said, type Reason } from './reasons.ts'
@@ -348,6 +348,14 @@ export class Evals extends EnginePart {
       policyVersion: evaluation.policyVersion, at, kind: outcome.kind, reason: outcome.reason, strength: evaluation.strength,
       ...(outcome.ticketId ? { ticketId: outcome.ticketId } : {}), ...(outcome.mandate ? { mandate: outcome.mandate } : {}), ...(outcome.audit ? { audit: outcome.audit } : {}) }
     this.repo.decisions.save(decision)
+    // The answer covers the asks the judge saw, so Intake drops their restatements. `unavailable` is the queue's
+    // failure, not an answer — the candidate reached no Session — so it clears the cover and the ask is judged again.
+    if (outcome.kind === 'unavailable') delete thread.decided
+    else {
+      const signatures = evaluation.triggerIds.flatMap(id => { const t = this.repo.triggers.get(id); return t ? [askSignature(t)] : [] })
+      thread.decided = { at, evalId: evaluation.id, decisionId: decision.id, kind: outcome.kind, signatures }
+    }
+    this.repo.threads.save(thread)
     for (const id of evaluation.triggerIds) {
       const disposition = this.repo.triggers.disposition(id) ?? { fanout: [], at }
       this.repo.triggers.saveDisposition(id, { ...disposition, evalId: evaluation.id, decisionId: decision.id })

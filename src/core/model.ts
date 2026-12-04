@@ -1,4 +1,5 @@
 /** Domain model of a proactive agent: the concepts and their invariants, independent of any source, policy, or executor. */
+import { key } from './ids.ts'
 import type { Reason } from './reasons.ts'
 
 /** Actor identity in the source's own vocabulary; Policy decides which actors may originate work on that Source. */
@@ -57,8 +58,18 @@ export interface TriggerDisposition {
   handbacks?: { ticketId: string; reason: string; at: string }[]
   /** The tickets whose Executor acknowledged it or answered it, taking it up as within the ticket. */
   acked?: string[]
+  /** Intake dropped it as a restatement of an ask this Thread's last Decision answered; `of` names that Decision. */
+  repeat?: { of: string; kind: DecisionKind }
   at: string
 }
+/**
+ * The identity of one ask as its Source restates it: the words, the writer, the Thread — never the Trigger's id, which
+ * a Source re-derives from `updated_at` and so moves when nothing was asked. Measured 2026-12-04: board issue 1417
+ * arrived as four Triggers in 56 minutes (one `issue`, three `grant`s) and the judge spent a turn on each.
+ */
+export const askSignature = (trigger: Pick<Trigger, 'threads' | 'actor' | 'human' | 'text'>): string =>
+  key(threadKey(trigger.threads[0]!), trigger.actor.id, String(trigger.human), trigger.text)
+
 /** What deciding a follow-up's owners reads: the stored tickets, Threads and dispositions, as the Store and the core keep them. */
 export interface FollowupRecords {
   tickets: { get(id: string): Ticket | undefined }
@@ -187,6 +198,11 @@ export interface Thread {
   evaluating?: Evaluation
   /** How many Evals of its queued Triggers expired in a row, each of which queued them again; a Decision clears it. */
   expired?: number
+  /**
+   * The Triggers its last Decision answered, by {@link askSignature}: what Intake drops that day's restatements
+   * against. A Decision the judge never saw (`unavailable`) clears it, so an ask the queue never delivered is judged again.
+   */
+  decided?: { at: string; evalId: string; decisionId: string; kind: DecisionKind; signatures: string[] }
   /**
    * Source-native attributes needed by channels or readers (for example a Feishu thread id). Its Source may also describe
    * the thread for people: `label`, a display name, and `facts`, a {@link ThreadFacts} map.

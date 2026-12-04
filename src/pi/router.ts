@@ -14,6 +14,8 @@ export interface RouterConfig {
   sdkPath?: string
   maxConcurrent?: number
   workerQuietMinutes?: number
+  /** Give a run's slot back to the lane after this much silence, keeping the worker alive. 0 disables. */
+  workerLeaseMinutes?: number
   /** Settled checkouts to keep at startup, newest first. Measured: each one is about 570 MB. */
   keepWorktrees?: number
   /** GB cap for the work root; settled checkouts over it are swept oldest-first. Default 200. */
@@ -144,6 +146,8 @@ export interface RouterConfig {
   regrantCap?: number
   /** The same for a priority (labelled) ask. `PI_SUPERAGENT_PRIORITY_REGRANT_CAP`, unset uses 6. */
   priorityRegrantCap?: number
+  /** Evaluations in flight before the ready sweep stands down. `PI_SUPERAGENT_SWEEP_EVAL_BOUND`, default 2. */
+  sweepEvalBound?: number
 }
 
 export interface SdkSurface {

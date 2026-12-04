@@ -741,6 +741,35 @@ echo '{"abandoned":"github:o/r#14","reason":"the fork is archived"}'
     expect(run(['abandon-pull', 'TK-1']).status, 'a thread is not optional').toBe(2)
   })
 
+  it('the value config.env declares is the value the router starts with, not the one the shell inherited', () => {
+    // agent-inbox#1434, measured on the box: config.env declared PI_SUPERAGENT_MAX_WORKERS=14 and
+    // PI_SUPERAGENT_REGRANT_CAP=1 (with the operator's reason as a trailing comment), the running router's
+    // `/proc/<pid>/environ` carried 12 and 2, and every tick reported `cap=12` for four hours with the lane
+    // reading `starved=9`. Two things made the declared file unable to speak: an inherited value won and said
+    // nothing (a router stamps its environment into every child, the watchdog's `restart` included, so a
+    // booted number became permanent), and the trailing comment made the value not-a-number, which
+    // `configFrom` refuses at startup. The file wins now, the comment is the operator's note and not the
+    // value, and the shadow is printed, so a declared setting cannot be mistaken for the running one.
+    writeFileSync(join(state, 'config.env'),
+      'PI_SUPERAGENT_MAX_WORKERS=14   # load 6.9 at 12 workers, builds offloaded\n'
+      + 'PI_SUPERAGENT_REGRANT_CAP=1   # the sweep yields to any eval\n')
+    const r = started({ PI_SUPERAGENT_MAX_WORKERS: '12', PI_SUPERAGENT_REGRANT_CAP: '2' })
+    const tab = routerTab()
+    expect(tab).toContain('--env PI_SUPERAGENT_MAX_WORKERS=14')
+    expect(tab).toContain('--env PI_SUPERAGENT_REGRANT_CAP=1')
+    expect(tab, 'the inherited number is gone, not appended after it').not.toContain('PI_SUPERAGENT_MAX_WORKERS=12')
+    expect(tab, 'the inherited number is gone, not appended after it').not.toContain('PI_SUPERAGENT_REGRANT_CAP=2')
+    expect(tab, 'the operator\'s note is not part of the value').not.toContain('# load 6.9')
+    expect(r.stderr).toMatch(/PI_SUPERAGENT_MAX_WORKERS=14 from .*config.env replaces the inherited PI_SUPERAGENT_MAX_WORKERS=12/)
+  })
+
+  it('a caller that must keep its own number names the key in PI_SUPERAGENT_ENV_OVERRIDE', () => {
+    writeFileSync(join(state, 'config.env'), 'PI_SUPERAGENT_MAX_WORKERS=14\nPI_SUPERAGENT_REGRANT_CAP=1\n')
+    started({ PI_SUPERAGENT_MAX_WORKERS: '12', PI_SUPERAGENT_ENV_OVERRIDE: 'PI_SUPERAGENT_MAX_WORKERS' })
+    expect(routerTab()).toContain('--env PI_SUPERAGENT_MAX_WORKERS=12')
+    expect(routerTab(), 'an override for one key does not override the others').toContain('--env PI_SUPERAGENT_REGRANT_CAP=1')
+  })
+
   it('reads only PI_SUPERAGENT_* from config.env, and survives CRLF and stray spaces', () => {
     // config.env is a 0600 file the operator edits by hand: a foreign key must not reach the router's
     // environment, a file edited on Windows must not put \r in every value, and `KEY = value` must not
