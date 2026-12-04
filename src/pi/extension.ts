@@ -9,11 +9,12 @@ import { promisify } from 'node:util'
 
 const runGit = promisify(execFile)
 import { join, resolve } from 'node:path'
-import { Engine, endedByItsPulls, latestReport, UserError, type AssessmentOutcome, type Assessor, type Candidate, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
+import { Engine, endedByItsPulls, latestReport, Locks, UserError, type AssessmentOutcome, type Assessor, type Candidate, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import { SqliteRepositories } from './store.ts'
 import {GithubSource, PRIORITY_GRANTS_PER_POLL, WON_SLOT_KEY, publishBody, wonSlotReason, type GithubApi, type IssueState} from './source-github.ts'
 import { ghApi, ghCall, ghPulls } from './gh-api.ts'
 import { followedPulls, parsePull, parseThread, pullUrl, PullFollower, threadOfPull, wakeOnChecks, type ChecksState, type CheckWakePorts, type PullApi, type PullRef, type PullState, type ReconcileReport } from './pulls.ts'
+import { mergeFloor, type MergeFloorPorts } from './merge-stack.ts'
 import { PullTracker } from './tracker.ts'
 import { FreshnessGate } from './freshness.ts'
 import { CommentOutbox } from './outbox.ts'
@@ -996,6 +997,26 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     })
     log.line('info', 'pull.merged_part', { ticket: ticketId, thread: thread.id, left: left.length })
   }
+  // The merge floor: a stack lands one link at a time, and the lease in the store says which link's turn it is.
+  const mergeLocks = new Locks(repos.kv, () => (deps.now ? deps.now() : new Date().toISOString()))
+  const mergeFloorPorts: MergeFloorPorts = {
+    tickets: () => repos.tickets.open(),
+    edges: () => repos.edges.list(),
+    locks: mergeLocks,
+    leaseMs: () => cfg.mergeFloorMs ?? 45 * 60_000,
+    now: () => (deps.now ? deps.now() : new Date().toISOString()),
+    log: (event, fields) => log.line('info', event, fields),
+    wake: (ticket, text, merged) => {
+      const channel = ticket.channels[0]
+      if (!channel) return
+      engine.receive({
+        id: `merge-floor:${ticket.id}:${merged.ticketId}`, source: channel.source,
+        threads: [{ source: channel.source, id: channel.thread }],
+        actor: { source: 'github', id: merged.by ?? 'github' }, human: true, at: merged.at, text,
+        channel, meta: { via: 'merge-floor', merged: merged.url },
+      })
+    },
+  }
   // Marks telling each (ticket, pull request) pair that its pull request is unreadable, so a restart says it once.
   const BLIND_KEY = 'pull-blind-notices'
   const CLOSED_NOTICE_KEY = 'conversation-closed-notices'
@@ -1069,7 +1090,12 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       log.line('info', 'pull.closed', { thread: thread.id, outcome, url: pullUrl(pull), tickets: waiting.length })
       for (const t of waiting) {
         pullEnded(t.id, asked.get(t.id))
-        if (outcome === 'merged') mergedPart(t.id, thread, pull, at, state?.mergedBy)
+        if (outcome === 'merged') {
+          mergedPart(t.id, thread, pull, at, state?.mergedBy)
+          // This link landed, so the floor moves: one wake, to the next link in the stack and nobody else.
+          mergeFloor(mergeFloorPorts, { ticketId: t.id, url: pullUrl(pull), at,
+            ...(state?.mergedBy ? { by: state.mergedBy } : {}) })
+        }
         refreshTracker(t.id)
       }
     },
@@ -2896,6 +2922,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const tickAbandonMs = positiveNumber('PI_SUPERAGENT_TICK_ABANDON_MS', env.PI_SUPERAGENT_TICK_ABANDON_MS)
   const pullReadsPerTick = positiveNumber('PI_SUPERAGENT_PULL_READS_PER_TICK', env.PI_SUPERAGENT_PULL_READS_PER_TICK)
   const pullReadBudgetMs = positiveNumber('PI_SUPERAGENT_PULL_READ_BUDGET_MS', env.PI_SUPERAGENT_PULL_READ_BUDGET_MS)
+  const mergeFloorMin = positiveNumber('PI_SUPERAGENT_MERGE_FLOOR_MIN', env.PI_SUPERAGENT_MERGE_FLOOR_MIN)
   const panelPort = positiveNumber('PI_SUPERAGENT_PANEL_PORT', env.PI_SUPERAGENT_PANEL_PORT)
   const panelHosts = (env.PI_SUPERAGENT_PANEL_HOSTS ?? '').split(',').map(s => s.trim()).filter(Boolean)
   const panelTokenAll = env.PI_SUPERAGENT_PANEL_TOKEN_ALL === '1'
@@ -2934,6 +2961,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(tickAbandonMs === undefined ? {} : { tickAbandonMs }),
     ...(pullReadsPerTick === undefined ? {} : { pullReadsPerTick: Math.floor(pullReadsPerTick) }),
     ...(pullReadBudgetMs === undefined ? {} : { pullReadBudgetMs }),
+    ...(mergeFloorMin === undefined ? {} : { mergeFloorMs: Math.floor(mergeFloorMin) * 60_000 }),
     ...(panelPort === undefined ? {} : { panelPort }),
     ...(panelHosts.length === 0 ? {} : { panelHosts }),
     ...(panelTokenAll ? { panelTokenAllRequests: true } : {}),
