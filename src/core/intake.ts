@@ -136,8 +136,11 @@ export class Intake extends EnginePart {
    */
   sweep(pass: SweepPass): SweepResult {
     if (pass.slots <= 0) return { skipped: 'no-slots' }
-    // An Eval queued or running is a person's ask in the judge's hands: the sweep does not queue behind it.
-    if (this.repo.threads.active().length) return { skipped: 'eval-busy' }
+    // The bound agent-inbox#1022 exists for, and its default 1 keeps every pin that test sets. What the default
+    // also does is let one standing eval stop every pass: measured 2026-12-04, 51 of 60 passes ended
+    // `skipped=eval-busy` with 0 dispatches, 3 free slots, and 8 ready tickets queued. The knob trades judge
+    // pressure for dispatch; 2 lets the sweep use a slot the judge is not sitting on.
+    if (this.repo.threads.active().length >= (this.options.sweepEvalBound ?? 1)) return { skipped: 'eval-busy' }
     const passed: { thread: string; reason: string }[] = []
     // The thread swept was a parked one past its wake, not an ask nobody has ever been put on.
     let parked = false
