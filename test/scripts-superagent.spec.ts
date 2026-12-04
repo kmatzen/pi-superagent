@@ -782,4 +782,81 @@ echo '{"abandoned":"github:o/r#14","reason":"the fork is archived"}'
     expect(routerEnv, 'a key that is not the router\'s is not exported').not.toContain('NODE_OPTIONS')
     expect(routerEnv).not.toMatch(/\r/)
   })
+
+  // agent-inbox#1451, measured 2026-12-04 18:18Z: an eval worker's pane was registered under the router's own
+  // name, `running` proved the router by that bare name alone, and `start` refused with `already running:
+  // herdr agent superagent` for 20 minutes while the lane launched nothing. The router now proves its agent by
+  // what it owns — the pane/tab it recorded, the pi session id it recorded, the pane's cwd — so a pane wearing
+  // its name costs the router a name, never a start, a keystroke, or a tab close.
+  describe('a pane wearing the router name is not the router', () => {
+    // What herdr answers for the router's name when a stranger took it: the name, and no proof of ours.
+    const wearRouterName = (name = 'superagent') => {
+      writeFileSync(join(herdrDir, `agent.${name}`), 'w1:p99')
+      writeFileSync(join(herdrDir, `agent.${name}.meta`),
+        'pane=w1:p99\ntab=w1:t99\ncwd=/home/eval/worker-pane\nsession=11111111-2222-3333-4444-555555555555\nstatus=working\n')
+    }
+    const strangerPane = () => readFileSync(join(herdrDir, 'agent.superagent'), 'utf8')
+    const calls = () => readFileSync(join(herdrDir, 'calls'), 'utf8')
+
+    it('starts the router under its own name instead of refusing with "already running"', () => {
+      wearRouterName()
+      const r = run(['start'])
+      expect(r.status, `${portHint()}\n${r.stderr}`).toBe(0)
+      expect(r.stderr, 'the operator reads a name collision, not a broken start')
+        .toMatch(/herdr agent superagent is a pane that is not this router/)
+      expect(existsSync(join(herdrDir, 'start.superagent-r2.args')), 'the router booted under a numbered name').toBe(true)
+      expect(readFileSync(join(state, 'router.herdr'), 'utf8'), 'and recorded the name it owns').toContain('name=superagent-r2')
+      expect(strangerPane(), "the stranger's pane is untouched: renaming it is a person's call").toBe('w1:p99')
+      expect(existsSync(join(herdrDir, 'closed')) ? readFileSync(join(herdrDir, 'closed'), 'utf8') : '',
+        'no tab of a session this router does not own was closed').not.toContain('w1:t99')
+      expect(run(['status']).status, 'the router is healthy under its own name').toBe(0)
+      expect(run(['start']).stderr, 'and a second start sees the router, by the recorded name')
+        .toMatch(/already running: herdr agent superagent-r2/)
+    })
+
+    it('says not running with code 1, so the health check starts a router it cannot prove', () => {
+      wearRouterName()
+      const r = run(['status'])
+      expect(r.stdout + r.stderr).toMatch(/not running/)
+      expect(r.status, 'code 1 is the code whose remedy is a start').toBe(1)
+      expect(r.stdout + r.stderr, 'a pane that is not ours is never reported as the router tab').not.toMatch(/tab: up/)
+      expect(run(['remedy']).status, 'and the remedy brings the router up around the stranger').toBe(0)
+      expect(existsSync(join(herdrDir, 'start.superagent-r2.args'))).toBe(true)
+    })
+
+    it('takes a pane by its cwd: the router tab is the only one opened in the state dir', () => {
+      // No place file and no recorded session: the state a router booted by an older build is in. herdr
+      // reports the pane's cwd, and only `start` opens a tab with --cwd "$STATE" — a worker pane is a ticket
+      // checkout under $WORKTREES — so the cwd alone separates the router from every worker on the box.
+      writeFileSync(join(herdrDir, 'agent.superagent'), 'w1:p7')
+      writeFileSync(join(herdrDir, 'agent.superagent.meta'), `pane=w1:p7\ntab=w1:t7\ncwd=${state}\nsession=\nstatus=idle\n`)
+      const r = run(['status'])
+      expect(r.stdout + r.stderr).toMatch(/tab: up \(herdr agent superagent in workspace superagent\)/)
+      expect(r.stdout + r.stderr, 'a tab with no engine is code 2, whose remedy is a restart').toMatch(/running and not beating/)
+    })
+
+    it('asks its own agent to exit, and never the stranger wearing the name', () => {
+      started()
+      wearRouterName() // the router's pane is gone and a stranger took the name while the router kept running
+      const r = run(['stop'])
+      expect(r.status, r.stdout + r.stderr).toBe(0)
+      expect(strangerPane(), 'the stranger keeps its session: in pi a second ctrl+c exits it').toBe('w1:p99')
+      expect(existsSync(join(herdrDir, 'agent.superagent.meta'))).toBe(true)
+      expect(calls(), 'no keystroke went to a pane this router cannot prove').not.toMatch(/agent send-keys superagent/)
+    })
+
+    it('an engine alive under a stranger name is code 5, and the remedy recovers the lane', restartCase, () => {
+      started()
+      rmSync(join(herdrDir, 'agent.superagent'))
+      rmSync(join(herdrDir, 'agent.superagent.meta'))
+      wearRouterName()
+      const s = run(['status'])
+      expect(s.status, s.stdout + s.stderr).toBe(5)
+      expect(s.stdout + s.stderr, 'the engine is the router, the tab is not').toMatch(/running with no herdr tab/)
+      const r = run(['remedy'])
+      expect(r.status, r.stdout + r.stderr).toBe(0)
+      expect(existsSync(join(herdrDir, 'start.superagent-r2.args')), 'recovered under its own name').toBe(true)
+      expect(strangerPane(), 'and the stranger was never touched by the recovery').toBe('w1:p99')
+    })
+  })
 })
