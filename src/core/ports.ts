@@ -1,5 +1,5 @@
 /** Ports the core depends on. Sources, policies, assessors, executors, and channels are project-specific. */
-import type { Assignment, ChannelRef, Decision, DecisionKind, Mandate, MandateBasis, Strength, Thread, Ticket, TicketEndBy, TicketOutcome, Trigger }
+import type { Assignment, ChannelRef, Decision, DecisionKind, Mandate, MandateBasis, Strength, Thread, Ticket, TicketEdge, TicketEdgeKind, TicketEndBy, TicketOutcome, Trigger }
   from './model.ts'
 import type { Reason } from './reasons.ts'
 
@@ -91,6 +91,11 @@ export interface DomainEvents {
   'eval.started': { evalId: string; threadKey: string; triggerIds: string[]; strength: Strength }
   'decision.recorded': { decisionId: string; kind: DecisionKind; threadKey: string }
   'ticket.created': { ticketId: string; decisionId: string; strength: Strength }
+  /** A real parent/child edge between two tickets, stated by the main Session. */
+  'ticket.linked': { parent: string; child: string }
+  /** A `blocks` edge: `blocked` cannot land until `blocker` does. */
+  'ticket.blocked': { blocker: string; blocked: string }
+  'ticket.unblocked': { blocker: string; blocked: string }
   'ticket.resumed': { ticketId: string; triggerId: string }
   /** The router's own wake-up came due and called a fresh worker onto the ticket it parked (agent-inbox#1127). */
   'ticket.recalled': { ticketId: string; assignmentId: string }
@@ -137,5 +142,13 @@ export interface Repositories {
     get(id: string): Decision | undefined
     save(decision: Decision): void
     byThread(key: string): Decision[]
+  }
+  /** The graph over tickets: parent/child and what blocks what, read whole by the front-line view. */
+  edges: {
+    list(): TicketEdge[]
+    /** Insertion order, one row per {@link edgeKey}; saving an edge that stands keeps the first. */
+    save(edge: TicketEdge): void
+    /** @returns whether there was an edge to remove. */
+    remove(kind: TicketEdgeKind, from: string, to: string): boolean
   }
 }

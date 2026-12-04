@@ -140,6 +140,15 @@ board idle for 26 minutes raised the alarm in the tick its first new eval arrive
 it (agent-inbox#1281). `start` also closes the tabs a dead pi left
 behind: 10 labelled `engine` with no pi in them survived the restart that day, and each `start` added one.
 
+The pane fallback has its own part, because answering from your own pane is not healthy triage and reads as
+healthy. A pane decides in about a minute, so no eval is ever owed for 15 minutes, so the stall rule above never
+fires — and the stall rule was the only thing that reopened a reaped session. Measured 2026-12-03: one reap at
+08:36, then 177 judgements answered in the operator's pane over 17 hours, `engine: up`, `health.json` green, and
+no `judge.reopen` line at all. Now the fallback asks for the session back itself, bounded by the same three
+attempts, and a pane that has carried triage past `PI_SUPERAGENT_JUDGE_STALL_MS` fails `status` with
+`no judge session: 177 judgement(s) answered in the operator's pane for 1020 min`. `paneFallbacks` counts them on
+the panel and in `health.json`, and every `eval.deliver` line names the `thread=` it asked about.
+
 Settings live in `~/.pi/superagent/config.env`. [`config.example.env`](../config.example.env), shipped
 with the package, explains each setting and its default. Restart to apply a change: the file's value wins over
 what the starting shell inherited, and the script prints the line it replaced (`superagent:
@@ -476,6 +485,41 @@ A worker runs as you. It is a pi in a herdr tab with your whole harness loaded, 
 logins (operator, 2026-11-10: "agents should have all the power"). Its `gh` acts as the bot: the router names
 the bot's token file in the tab (`PI_SUPERAGENT_WORKER_TOKEN_FILE`, from `PI_SUPERAGENT_WORKER_TOKEN_FILE` in
 config.env), and the worker role reads it, so the token never appears on a command line.
+
+### The repository the bot cannot push to (2026-12-02)
+
+One token for every repository is one credential for every worker, and it is the wrong shape as soon as the fleet
+watches more than one account. Measured 2026-12-01: five tickets on a personal repository finished their work, ran
+their tests, and ended on "the bot cannot open a pull request here" — the router had handed each of them the bot's
+token and a brief demanding a pull request, and the run spent itself reaching a wall the deployment already knew
+about. `gh api repos/<repo> --jq .permissions.push` answers that question in one call, before the worker exists.
+
+Set `PI_SUPERAGENT_WORKER_TOKEN_FILES` to `owner/repo=/path/token` entries (`owner/*`, or `*`) and the router names
+the file that matches the ticket's repository, falling back to `PI_SUPERAGENT_WORKER_TOKEN_FILE`. Selection is the
+only widening this does, and it is in one direction: a repository the list never names gets the deployment token and
+never sees the other one. The preflight then reads `permissions.push` for that pair, cached ten minutes because the
+router polls and a probe per ticket per poll spends the shared rate limit:
+
+- **can push** — the normal brief: branch, push, `gh pr create`, report the URL.
+- **reads, cannot push** — the brief scopes the task at the start to *a patch and a receipt*: commit on a branch in
+  the workspace, report `branch`, and say a person pushes. The receipt names the branch, the workspace, and the one
+  command (`git -C <workspace> push origin <branch>`), so handing over is a copy-paste, not a hunt. This is the mode
+  for a personal repository you choose not to grant.
+- **cannot read it at all** — the launch is refused with the reason, and the ticket gets that sentence on the issue
+  instead of a full worker run.
+
+Mint the per-repository credential as a fine-grained token for that one repository, `contents: write` and
+`pull_requests: write`, no admin, with an expiry, in a 0600 file that lives in the state directory beside the
+others. Revocation is a web-UI action and it is the entire rollback: the file's contents are the credential, and no
+git config, remote URL, or repo state holds a copy (the credential guard in `src/pi/git-credentials.ts` is what
+keeps it that way). Do not put a token in a URL, and do not reuse the operator's own `repo`-scope classic token for
+this: `repo` is read/write on every repository that account reaches, which makes every worker on every repository a
+holder of the operator's whole account access, and rotating it means touching every place it was copied.
+
+One consequence to expect on a personal repository: a pull request's author is the account whose token opened it, so
+a worker that opens a pull request there opens it as that account, not as the bot. Say so in the request body —
+`kmatzen/pi-superagent` documents it as "agent-authored, operator identity by request" — because the board can no
+longer tell an agent's pull request from the person's own typing by its author.
 
 What bounds a worker is the guard in its own pi: the commands in `PI_SUPERAGENT_BLOCKED` are refused, and writes
 stay inside its workspace. Treat both as guardrails for an honest agent, not confinement: a name block is a

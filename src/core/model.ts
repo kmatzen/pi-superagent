@@ -428,3 +428,63 @@ export const endedByItsPulls = (ticket: Ticket): boolean => ticket.ended?.by ===
 export const parkedWaiting = (ticket: Ticket): boolean => !!ticket.ended
   ? !ticket.attention && !mandateWithdrawn(ticket) && !runningAssignment(ticket) && latestAssignment(ticket)?.report?.state === 'waiting'
   : waitsForTrigger(ticket)
+
+// The graph over tickets: parent, child, and what blocks what.
+
+/**
+ * A real edge between two tickets. `parent` runs parent → child; `blocks` runs blocker → blocked, the landing
+ * order a stack of pull requests states in prose today. Both join tickets, not issues, so the graph outlives the
+ * thread an edge was read from.
+ */
+export type TicketEdgeKind = 'parent' | 'blocks'
+export interface TicketEdge { kind: TicketEdgeKind; from: string; to: string; at: string }
+/** One edge per (kind, from, to): the key it is stored, replaced, and deleted by. */
+export const edgeKey = (edge: Pick<TicketEdge, 'kind' | 'from' | 'to'>): string => `${edge.kind}:${edge.from}->${edge.to}`
+const byTarget = (edges: readonly TicketEdge[], kind: TicketEdgeKind): Map<string, string[]> => {
+  const into = new Map<string, string[]>()
+  for (const edge of edges) {
+    if (edge.kind !== kind) continue
+    const list = into.get(edge.to)
+    if (list) list.push(edge.from); else into.set(edge.to, [edge.from])
+  }
+  return into
+}
+/**
+ * Whether adding `from` → `to` closes a cycle over the edges that exist, read across both kinds: a cycle would put
+ * every ticket in it behind itself, so the ready front answers "nothing" forever and the write is refused at the door.
+ */
+export function createsCycle(edges: readonly TicketEdge[], from: string, to: string): boolean {
+  const out = new Map<string, string[]>()
+  for (const edge of edges) {
+    const list = out.get(edge.from)
+    if (list) list.push(edge.to); else out.set(edge.from, [edge.to])
+  }
+  const seen = new Set<string>([to])
+  const queue = [to]
+  while (queue.length) {
+    const id = queue.shift()!
+    if (id === from) return true
+    for (const next of out.get(id) ?? []) if (!seen.has(next)) { seen.add(next); queue.push(next) }
+  }
+  return false
+}
+/**
+ * The `blocks` edges into `ticketId`, and what blocks those, over the tickets still open: an ended blocker is out
+ * of the way, and a ticket already counted is never followed twice, so data from before the cycle guard cannot hang it.
+ */
+export function openBlockers(ticketId: string, tickets: readonly Ticket[], edges: readonly TicketEdge[]): string[] {
+  const open = new Set(tickets.filter(liveTicket).map(ticket => ticket.id))
+  const into = byTarget(edges, 'blocks')
+  const found: string[] = []
+  const seen = new Set<string>([ticketId])
+  const queue = [...(into.get(ticketId) ?? [])]
+  while (queue.length) {
+    const id = queue.shift()!
+    if (seen.has(id)) continue
+    seen.add(id)
+    if (!open.has(id)) continue
+    found.push(id)
+    queue.push(...(into.get(id) ?? []))
+  }
+  return found
+}

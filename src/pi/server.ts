@@ -1,7 +1,7 @@
 /** Panel and management API over the engine's own store: the panel can show no count the API denies. */
 import { readFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import type { Engine, Ticket } from '../core/index.ts'
+import { readyFront, type Engine, type Ticket } from '../core/index.ts'
 import type { SqliteRepositories } from './store.ts'
 import type { SessionAssessor } from './assessor.ts'
 import type { RouterConfig } from './router.ts'
@@ -92,6 +92,8 @@ export function readModel(src: PanelSource) {
       screen: `/worker?ticket=${encodeURIComponent(t.id)}`,
       issue: t.channels[0]?.source === 'github' ? t.channels[0].thread : '', url: issueUrl(t, src.config.githubRepo),
       worker: (() => { const w = src.workers().find(w => w.ticketId === t.id); return w ? `${w.busy === false ? 'parked · ' : ''}watch ${w.watch || w.workspace} · ${w.events} events · quiet ${w.quietSeconds}s` : '' })() })),
+    // Launchable first; an empty array means no link was ever stated, which is not a fault.
+    readyFront: readyFront(tickets, src.repos.edges.list()),
     workers: src.workers(),
     // Newest first: list() is insertion order, so the panel reverses rather than the store lying about it.
     ended: tickets.filter(t => t.ended).reverse().slice(0, 50).map(t => ({ id: t.id, title: t.title, outcome: t.ended!.outcome, at: t.ended!.at })),
@@ -157,6 +159,11 @@ ${m.judge.stalled === true ? `<div class="ask"><strong>The judge has decided not
 ${rows(m.workers.map(w => ({ thread: w.ticketId.slice(0, 8), title: w.workspace.split('/').pop() ?? w.workspace, state: w.busy === false ? 'parked' : 'running', screen: `/worker?ticket=${encodeURIComponent(w.ticketId)}`, detail: `${w.watch || w.workspace} · ${w.events} events · quiet ${w.quietSeconds}s` })), ['thread', 'title', 'state', 'detail', 'screen'])}</section>
 <section id="execution"><h2>Execution <span class="count">(${m.open.length} open, ${m.load.running}/${m.load.maxWorkers} working, ${m.load.parked} parked, ${m.load.queued} queued)</span></h2>
 ${rows(m.open, ['thread', 'title', 'state', 'wonSlot', 'waitsFor', 'worker', 'screen', 'stop'])}
+${m.readyFront.length ? `<h2>Ready front <span class="count">(${m.readyFront.filter(e => e.ready).length} of ${m.readyFront.length} can go now)</span></h2>
+${rows(m.readyFront.map(e => ({ ticket: e.ticketId.slice(0, 8), title: e.title, wave: `wave ${e.wave}`, state: e.state,
+  parent: e.parent ? e.parent.slice(0, 8) : '', children: String(e.children.length),
+  blockedBy: e.blockedBy.map(b => b.slice(0, 8)).join(', ') || '—', ready: e.ready ? 'ready' : '', screen: `/ticket?id=${encodeURIComponent(e.ticketId)}` })),
+  ['ticket', 'title', 'wave', 'state', 'ready', 'blockedBy', 'parent', 'children', 'screen'])}` : ''}
 <h2>Ended</h2>${rows(m.ended, ['id', 'title', 'outcome', 'at'])}</section>
 <section id="settings"><h2>Settings</h2><p class="count">policy ${esc(m.policy.version)} · paused=${m.paused} · state ${esc(process.env.PI_SUPERAGENT_STATE ?? '')}</p>
 <p class="muted">Settings live in config.env in the state directory; restart to apply them. POST /api/executor/pause pauses processing.</p></section>
@@ -254,6 +261,8 @@ export function createPanelServer(src: PanelSource): { server: Server; url(port:
     if (url.pathname === '/api/settings') return json(res, 200, { policyVersion: m.policy.version, paused: m.paused, revision: 1 })
     if (url.pathname === '/api/sources') return json(res, 200, [{ id: 'github', state: m.source.repo ? 'ready' : 'off', stats: { triggers24h: m.counts.triggers24h, filtered24h: m.counts.filtered24h } }])
     if (url.pathname === '/api/tickets') return json(res, 200, m.open)
+    // One read for "which children can launch now, and what do the rest wait on".
+    if (url.pathname === '/api/ready-front') return json(res, 200, { now: m.now, ready: m.readyFront.filter(e => e.ready), entries: m.readyFront })
     if (url.pathname === '/api/decisions') return json(res, 200, m.recentDecisions)
     if (url.pathname === '/api/executor/pause' && req.method === 'POST') {
       let body = ''

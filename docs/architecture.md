@@ -43,6 +43,20 @@ or queues an evaluation. `evals.ts` turns an accepted evaluation into a ticket.
 retries and wake-ups. `replies.ts` gives each acknowledgement or reply a stable queue key.
 The synchronous engine reaches storage, processes and models through the interfaces in `ports.ts`.
 
+### Parent, child, and the ready front
+
+A four-arm investigation and a stack of pull requests are both the same shape: several pieces of work, and an
+order among them. `graph.ts` records that shape as two kinds of edge between tickets — `parent` (parent → child)
+and `blocks` (blocker → blocked) — in the `edges` repository, next to tickets in the same SQLite file. A link is
+not an input: stating a parentage changes no worker’s turn, so it writes no ticket row, queues no message and
+starts no session. The writes refuse a self-link, a child with a parent already, and any link that would put a
+ticket behind itself, because a cycle makes the answer “nothing can start” forever.
+
+`front.ts` answers the question the board answers by opening every child issue: which of these can go now, what
+blocks the rest, and how deep behind the front each one sits. It is computed, never stored, so a merge, a stop or
+a retry needs no bookkeeping — an ended blocker is simply out of the way. The router reads it at
+`GET /api/ready-front` and in the `tickets_ready_front` tool, and writes the graph with `ticket_link`.
+
 ### Router and intake
 
 `src/pi/extension.ts` creates the store, GitHub source, judge, executor, outbox, issue closer and panel. By default
@@ -77,7 +91,10 @@ comments by the bot login or a hidden marker. Labels play no part: an issue open
 look is a request, and every open issue is standing work the router
 may re-grant — an open ticket by the state of its work, an issue that never had a ticket because it is
 starved, never an issue whose tickets all ended (`regrantable` in `extension.ts`), two launches per issue
-per day at most. The source writes no label and reads none. `scopeOf` in `router.ts` checks each
+per day at most. A grant is a Trigger, and a Trigger buys a judge turn, so the lane defers while the judge
+has `REGRANT_JUDGE_BACKLOG` unanswered (`judgeBacklog`: queued Triggers, Evals in flight, prompts the session
+never got); a deferral spends no grant, and `regrant.deferred` says it once per thread per day. The source
+writes no label and reads none. `scopeOf` in `router.ts` checks each
 author’s GitHub association or the configured login list before the trigger can reach a judge or
 worker. `gh-api.ts` runs the CLI asynchronously, paginates issue and PR lists, and reads comments
 forward from the saved position.

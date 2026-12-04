@@ -3,8 +3,9 @@
 import { DatabaseSync } from 'node:sqlite'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { threadKey, type Decision, type Thread, type Ticket, type Trigger, type TriggerDisposition, type ThreadRef, latestAssignment }
+import { threadKey, type Decision, type Thread, type Ticket, type TicketEdge, type TicketEdgeKind, type Trigger, type TriggerDisposition, type ThreadRef, latestAssignment }
   from '../core/model.ts'
+import { edgeKey } from '../core/model.ts'
 import type { Repositories } from '../core/ports.ts'
 
 const clone = <T>(value: T): T => structuredClone(value)
@@ -24,6 +25,7 @@ CREATE TABLE IF NOT EXISTS trigger_thread (
 );
 CREATE INDEX IF NOT EXISTS trigger_thread_order ON trigger_thread (thread, at, id);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS edge (kind TEXT NOT NULL, src TEXT NOT NULL, dst TEXT NOT NULL, seq INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY (kind, src, dst));
 `
 
 export class SqliteRepositories implements Repositories {
@@ -156,6 +158,18 @@ export class SqliteRepositories implements Repositories {
         .run(decision.id, decision.threadKey, JSON.stringify(decision))
     },
     byThread: (key: string): Decision[] => this.rows<Decision>('SELECT value FROM decision WHERE thread = ? ORDER BY rowid', key),
+  }
+
+  /** `seq` is assigned once, as on `ticket`: an edge keeps the place it was stated in, across later writes. */
+  readonly edges = {
+    list: (): TicketEdge[] => this.rows<TicketEdge>('SELECT value FROM edge ORDER BY seq'),
+    save: (edge: TicketEdge): void => {
+      this.db.prepare(`INSERT INTO edge (kind, src, dst, seq, value)
+         VALUES (?,?,?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM edge), ?) ON CONFLICT(kind, src, dst) DO NOTHING`)
+        .run(edge.kind, edge.from, edge.to, JSON.stringify(edge))
+    },
+    remove: (kind: TicketEdgeKind, from: string, to: string): boolean =>
+      this.db.prepare('DELETE FROM edge WHERE kind = ? AND src = ? AND dst = ?').run(kind, from, to).changes === 1,
   }
 
   /** Small durable values: the sources' read positions and the outbox. */
