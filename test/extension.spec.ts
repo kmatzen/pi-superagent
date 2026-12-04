@@ -3169,9 +3169,12 @@ describe('the ready sweep: a free slot asks about a quiet issue', () => {
     acceptAsk(f)
     await f.running.tick()
     expect(f.workers).toHaveLength(1)
+    // PI_SUPERAGENT_SWEEP_EVAL_BOUND defaults to 2, so the second quiet issue is asked about on a slot the judge
+    // is not sitting on. What this pin guards is narrower and stays: with running = maxConcurrent, nothing is asked.
+    const asked = asks(f)
     for (let i = 0; i < 5; i++) { await f.running.tick(); await settle() }
-    expect(asks(f), 'running = maxWorkers: a trigger with no slot behind it is a request nobody will take').toBe(1)
-    expect(f.running.load().swept).toBe(1)
+    expect(asks(f), 'running = maxWorkers: a trigger with no slot behind it is a request nobody will take').toBe(asked)
+    expect(f.running.load().swept).toBe(asked)
   })
 
   // (`liveTicket` 40, `ticketEnded` 3) readable only by replaying a copy of the state DB (agent-inbox#1084).
@@ -3191,6 +3194,8 @@ describe('the ready sweep: a free slot asks about a quiet issue', () => {
     f.running.engine.report(parked.id, { state: 'waiting', summary: 'The run finishes near 01:00.' })
     f.running.engine.release(parked.id, parked.assignments.at(-1)!.id)
     expect(f.running.load().unanswered, 'a parked worker is nobody on the work').toBe(1)
+    // One sweep action per thread per day, and at bound 2 the day's action went to the first ask: the re-ask is tomorrow's.
+    now += 24 * 3600 * 1000
     await f.running.tick(); await settle()
     expect(log(), 'the pass names the thread, the ticket, and the lane').toMatch(/sweep\.reasked thread=github:#21 day=\S+ passed=\d+ ticket=\S+ parked=true/)
     expect(log(), 'the judge is asked nothing: its accept would be overruled over an open ticket').not.toMatch(/sweep\.emitted thread=github:#21/)
