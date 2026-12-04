@@ -50,6 +50,20 @@ const envFor = (extra: Record<string, string> = {}) => ({
 const run = (args: string[], extra: Record<string, string> = {}) => spawnSync(SCRIPT, args, { encoding: 'utf8', env: envFor(extra) })
 /** The same command from a binary of the test's choosing: the guard must hold when `superagent` is a symlink. */
 const runFrom = (bin: string, args: string[], extra: Record<string, string> = {}) => spawnSync(bin, args, { encoding: 'utf8', env: envFor(extra) })
+// Real SQLite through python3, the way `backup` in scripts/superagent makes its copy: the sqlite3 CLI is a second
+// install, and where it is missing (measured 2026-12-04: this box, and a remote build box that has no `nc`
+// either) the case below failed at `Error: spawnSync sqlite3 ENOENT` on this branch and on the merge base alike.
+const PY_SQLITE = [
+  'import sqlite3, sys',
+  'con = sqlite3.connect(sys.argv[1])',
+  'rows = []',
+  'for stmt in (s.strip() for s in sys.argv[2].split(";")):',
+  '    if stmt:',
+  '        rows += [" ".join(str(f) for f in r) for r in con.execute(stmt).fetchall()]',
+  'con.commit()',
+  'sys.stdout.write("\\n".join(rows))',
+].join('\n')
+const sqlite = (db: string, sql: string) => execFileSync('python3', ['-c', PY_SQLITE, db, sql], { encoding: 'utf8' })
 // Every case that needs a router: a start that failed says what it hit, port and pid included.
 const started = (extra: Record<string, string> = {}) => {
   const r = run(['start'], extra)
@@ -387,12 +401,12 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
   })
 
   it('backup keeps one sqlite-safe copy of the database per day, and the last 14 days', () => {
-    execFileSync('sqlite3', [join(state, 'tickets.db'), 'create table t(x); insert into t values (42);'])
+    sqlite(join(state, 'tickets.db'), 'create table t(x); insert into t values (42);')
     expect(run(['backup']).status).toBe(0)
     const day = new Date().toISOString().slice(0, 10).replace(/-/g, '')
     const dest = join(state, 'archive', `tickets-${day}.db`)
     expect(existsSync(dest), "today's copy").toBe(true)
-    expect(execFileSync('sqlite3', [dest, 'select x from t']).toString().trim(), 'the copy is readable').toBe('42')
+    expect(sqlite(dest, 'select x from t').trim(), 'the copy is readable').toBe('42')
     expect(run(['backup']).stdout).toMatch(/today's copy exists/)
     rmSync(dest)
     for (let i = 1; i <= 15; i++) {
