@@ -1,5 +1,5 @@
 // The router published `starved=9..14` with nine slots free while the judge had already answered every one of
-// those asks — six refused, the rest dispatched (matzen_adobe/agent-inbox#1428, measured 2026-12-04: 468
+// those asks — six refused, the rest dispatched (board issue agent-inbox#1428, measured 2026-12-04: 468
 // readings in six hours, every one above zero, mean 8.4). The counter read the board listing and the ticket rows
 // and never the judge's answer, so the number the fleet is told to act on had a floor no worker could drain.
 // An ask the judge has decided is decided work, not starvation; real starvation still counts, and still shows.
