@@ -14,6 +14,23 @@ export interface ReportedRun {
 }
 
 const STILL_OPEN = 'The worker is still open: reply here to steer it, or close the issue to drop the ticket.'
+/**
+ * Whether a `waiting` report waits on a person to paste something: a token, the address a sign-in lands on, a
+ * code. Measured 2026-12-01 on agent-inbox#448 — the worker's report said "paste the address you land on here
+ * within two minutes" in its first line and "it runs until 06:40 UTC" in its last. The clock is the part that
+ * reads as a demand, and it is the part a person away from the keyboard cannot meet.
+ */
+export const waitsOnPaste = (summary: string): boolean => /\bpaste[sd]?\b|\bpasting\b/i.test(summary)
+
+/**
+ * A minute-window deadline in the report's own words. A paste-dependent report loses it — the sentence it sat in
+ * stays, the demand inside it goes. Nothing else is scrubbed: "within 20 minutes" about a build is a fact.
+ */
+const MINUTE_WINDOW = /[,(\s]*\bwithin\s+(?:a few|several|\d+|one|two|three|four|five|six|ten|fifteen|thirty|sixty)\s*(?:minutes?|mins?|min|seconds?|secs?|hours?|hrs?)\b[^.;\n]*/gi
+
+/** The long fallback, named: the reply is the trigger, the watcher is only the fast path (agent-inbox#1321). */
+const PASTE_WAIT = 'The paste is accepted at any hour: this report does not run out, and your reply is what starts the work again. '
+  + 'A watcher polls this thread as the fast path, and a paste that lands after it stopped costs nothing.'
 const IN_REVIEW = 'This ticket stays open until the pull request is merged or closed; comments and reviews on it go to the worker.'
 const IN_REVIEW_MANY = 'This ticket stays open until its pull requests are merged or closed; comments, reviews and each merge go to the worker.'
 
@@ -36,6 +53,9 @@ const FINISHED = 'This ticket ends with the report: no pull request is open on i
 export function receiptText(thread: string, origin: ReportOrigin, run: ReportedRun, relaunched = false, tracker?: string,
   checksPending = false): string {
   const head = `${thread} ${run.state}: ${run.summary}`
+  // A paste-dependent `waiting` end reads with its minute-window demand removed (agent-inbox#1321); the double
+  // space the strip leaves is the only trace, and the sentence that carried it keeps its subject.
+  const pasteHead = `${thread} ${run.state}: ${run.summary.replace(MINUTE_WINDOW, '')}`.replace(/\s{2,}/g, ' ')
   switch (origin) {
     case 'crash':
       return relaunched
@@ -53,7 +73,11 @@ export function receiptText(thread: string, origin: ReportOrigin, run: ReportedR
       if (run.state === 'blocked') {
         return `${head}${pulls}\n\n${run.question ? `**Question:** ${run.question}\n\n` : ''}Reply here; the worker reads every comment.${next}`
       }
-      if (run.state === 'waiting') return `${head}${pulls}${next}`
+      // A person's paste gets the indefinite wording, not a clock: the wake is a re-check of the thread, and the
+      // reply is what resumes the ticket (PR 28 `release-on-report`, PR 49 `wt/resume-on-person-reply`).
+      if (run.state === 'waiting') return waitsOnPaste(run.summary)
+        ? `${pasteHead}${pulls}\n\n${PASTE_WAIT}`
+        : `${head}${pulls}${next}`
       if (run.state === 'failed') return `${head}${pulls}\n\n${STILL_OPEN}`
       if (run.state === 'ready' && !pulls) return `${head}\n\n${FINISHED}`
       return run.state === 'ready' && pulls ? `${head}${pulls}\n\n${(run.pullRequests?.length ?? 0) > 1 ? IN_REVIEW_MANY : IN_REVIEW}` : `${head}${pulls}`
