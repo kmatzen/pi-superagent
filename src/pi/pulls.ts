@@ -123,7 +123,10 @@ export interface FollowerOptions {
   /** Every checks answer, `pending` included — only settled ones reach `checksSettled`, so nothing stored said `pending`. */
   checksSeen?(thread: ThreadRef, pull: PullRef, checks: { sha: string; state: ChecksState }, state: PullState): void
   now?: () => number
-  /** How often a pull request outside the watched repository is read: three calls each time, against GitHub's hourly limit. */
+  /** How often a thread is read: the pull poll's cadence, the watched repository's own threads included. A thread
+   *  in the watched repository rides it only when the poll's open-thread list does not answer that thread — while
+   *  the list answers it, the read is free and the poll has already made it. Three calls each read, against GitHub's
+   *  hourly limit. */
   everyMs?: number
   /**
    * How long a thread that this account cannot read stays out of the queue. Measured 2026-11-10: 330 read
@@ -243,7 +246,9 @@ export class PullFollower {
   /** Threads whose blip has been complained about in this process; a parked thread is silent until it recovers. */
   private readonly unread = new Set<string>()
   /** Threads whose recorded close this process has already re-checked. A close is a fact about the past, so one
-   *  look per start is enough to catch the ones a failed read wrote; re-checking them every poll would buy nothing. */
+   *  look per start is enough to catch the ones a failed read wrote; re-checking them every poll would buy nothing.
+   *  Measured 2026-12-04 (#311), this set DID stop the repeat probe: what cost a read per pass was the follow the
+   *  repair reopened, because the read of a watched-repository thread carried no cadence stamp. */
   private readonly probed = new Set<string>()
   /** Threads whose failed check read is already complained about: once, not every poll. */
   private readonly unreadChecks = new Set<string>()
@@ -264,11 +269,19 @@ export class PullFollower {
       }
     }
     const open = this.options.openThreads()
+    // The cadence every read of a thread rides: the pull poll's. A thread in the watched repository is exempt from
+    // it only while the poll's own open-thread list answers that thread — that is the read the source already paid
+    // for, and the only reason the watched repository was ever left ungated. When the list does not answer it, the
+    // read is a real `gh` call, and an ungated one is a read per pass: 159 reads of one unchanged pull request in
+    // 40 passes (measured 2026-12-04, the #311 gate). The list answers issues, and — the comment below this loop
+    // says it itself — a pull request thread missing from it proves nothing.
+    const cadence = this.options.everyMs ?? 120_000
+    const cadenceReached = (id: string): boolean => now - (this.polled.get(id) ?? -Infinity) >= cadence
     const due: Array<{ id: string; pull: PullRef; local: boolean; reopen?: boolean }> = []
     for (const [id, pull] of followed) {
       const local = id.startsWith('#')
       if (local && (!open || open.has(id))) continue
-      if (!local && now - (this.polled.get(id) ?? -Infinity) < (this.options.everyMs ?? 120_000)) continue
+      if (!cadenceReached(id)) continue
       // A parked thread is not due: the answer that put it there (a repository this account cannot read) does not
       // change between passes, and its one probe per `cooldownMs` is what notices access being granted.
       if (!local && this.parked(id, now)) continue
@@ -286,7 +299,10 @@ export class PullFollower {
       for (const follow of ticket.follows ?? []) {
         if (follow.closed?.outcome !== 'closed' || !follow.thread.startsWith('github:')) continue
         const id = follow.thread.slice('github:'.length)
-        const pull = this.probed.has(id) || followed.has(id) ? undefined : parseThread(id, home)
+        const probedBefore = this.probed.has(id)
+        // A thread this process already probed is not probed again (a close is a fact about the past), and a thread
+        // the ticket follows open is read by the loop above, not repaired.
+        const pull = !probedBefore && !followed.has(id) ? parseThread(id, home) : undefined
         if (pull) recorded.set(id, pull)
       }
     }
@@ -295,8 +311,11 @@ export class PullFollower {
       if (this.parked(id, now)) continue
       // The watched repository answers this from the poll already in hand: a thread open there denies the close, so
       // that reopen costs no API call. Its absence proves nothing — the list answers issues, and a pull request
-      // thread missing from it is not a closed pull request — so the rest are read, once each.
+      // thread missing from it is not a closed pull request — so the rest are read, once each, on the cadence.
       if (id.startsWith('#') && open?.has(id)) { this.heal(id, pull); continue }
+      // The repair outranks a routine read (it is the row followed by nothing and ended by nothing), and the
+      // cadence is what stops it from becoming a read per pass: the pass that probed is the pass that reads.
+      if (!cadenceReached(id)) continue
       due.push({ id, pull, local: id.startsWith('#'), reopen: true })
     }
     // The watched repository's own threads cost nothing extra (the source has already read them), so they are
@@ -326,8 +345,10 @@ export class PullFollower {
         // first, which is the difference between a slow tick and a tick that never ends.
         if (!next.local && clock() - now >= budgetMs) { queue.unshift(next); break }
         // Polled when the read starts, not when it is scheduled: a read this pass deferred stays due, and a
-        // timestamp for a read that never ran is how a follow goes twenty minutes without one look.
-        if (!next.local) this.polled.set(next.id, now)
+        // timestamp for a read that never ran is how a follow goes twenty minutes without one look. Stamped for the
+        // watched repository too — that stamp is the only thing gating its reads once the open-thread list stops
+        // answering the thread, and an unstamped thread is read on every pass (#311).
+        this.polled.set(next.id, now)
         read += 1
         await this.read(next.id, next.pull, next.local, now, next.reopen)
       }
