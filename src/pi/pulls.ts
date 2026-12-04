@@ -305,6 +305,7 @@ export class PullFollower {
     // A recorded close awaiting repair goes to the head of the queue, above that rotation: on the first pass after
     // a start nothing carries a `polled` stamp, so a repair sorting only by staleness ties with every follow and
     // lands last of a full fan-out, and the row it is repairing is the one followed by nothing and ended by nothing.
+    if (process.env.SA_READ_DEBUG) console.error('[PASS] followed=[' + [...followed.keys()].join(',') + '] open=[' + (open ? [...open].join(',') : 'undef') + '] probed=' + this.probed.size + ' polled=' + JSON.stringify([...this.polled.entries()]) + ' due=[' + due.map(e => e.id + (e.local ? ':L' : ':X') + (e.reopen ? ':R' : '') + ']').join(',') + '] follows=' + JSON.stringify(tickets.map(t => (t.follows ?? []).map(f => f.thread + (f.closed ? '/closed:' + f.closed.outcome : '') + (f.own ? '/own' : '')))))
     const stamp = (id: string): number => this.polled.get(id) ?? -1
     const local = due.filter(entry => entry.local)
     const external = due.filter(entry => !entry.local)
