@@ -9,7 +9,7 @@ import { promisify } from 'node:util'
 
 const runGit = promisify(execFile)
 import { join, resolve } from 'node:path'
-import { Engine, endedByItsPulls, latestReport, Locks, UserError, type AssessmentOutcome, type Assessor, type Candidate, type Decision, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
+import { Engine, endedByItsPulls, latestReport, Locks, passBar, UserError, type AssessmentOutcome, type Assessor, type Candidate, type Decision, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import { SqliteRepositories } from './store.ts'
 import {GithubSource, PRIORITY_GRANTS_PER_POLL, WON_SLOT_KEY, publishBody, wonSlotReason, type GithubApi, type IssueState} from './source-github.ts'
 import { ghApi, ghCall, ghPulls } from './gh-api.ts'
@@ -18,7 +18,7 @@ import { mergeFloor, type MergeFloorPorts } from './merge-stack.ts'
 import { PullTracker } from './tracker.ts'
 import { FreshnessGate } from './freshness.ts'
 import { CommentOutbox } from './outbox.ts'
-import { ACK_FORMAT, ACK_LEAD_WORDS, ACK_REFUSED, MAX_ACK_REFUSALS, fallbackAcknowledgement, runOnProblems } from './firstpost.ts'
+import { ACK_FORMAT, ACK_LEAD_WORDS, ACK_REFUSED, BAR_PARKED, BAR_REFUSED, MAX_ACK_REFUSALS, MAX_BAR_REFUSALS, NO_BAR_NOTICE, fallbackAcknowledgement, runOnProblems } from './firstpost.ts'
 import { voiceProblems } from './voice.ts'
 import { IssueCloser } from './issue-closer.ts'
 import { PiExecutor } from './executor.ts'
@@ -176,6 +176,7 @@ export const DECIDE_SCHEMA = {
     evalId: { type: 'string' },
     kind: { type: 'string', enum: ['accept', 'ignore', 'stop', 'unavailable'] },
     title: { type: 'string' }, scope: { type: 'string' }, reason: { type: 'string' },
+    bar: { type: 'string', description: 'The acceptance its worker is judged against: the ask\'s own pass bar, or one line naming the change that must be in and the check that proves it.' },
     acknowledgement: { type: 'string', description: ACK_FORMAT }, rules: { type: 'array', items: { type: 'string' } },
     name: { type: 'string' }, note: { type: 'string' }, ticketId: { type: 'string' },
   },
@@ -183,6 +184,9 @@ export const DECIDE_SCHEMA = {
 }
 
 const STR = { type: 'object', properties: {}, additionalProperties: false }
+
+/** What an eval was asked about, in the asker's words: the text a pass bar is derived from. */
+const askText = (candidate: Candidate | undefined): string => (candidate?.triggers ?? []).map(item => item.text).join('\n\n')
 
 export interface ExtensionDeps {
   config: RouterConfig
@@ -1502,10 +1506,12 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   executorRef = executor
 
   const ackRefusals = new Map<string, number>()
+  const barRefusals = new Map<string, number>()
   const decideTool: RegisteredTool = {
     name: 'ticket_decide', label: 'Judge a candidate',
-    description: 'Answer one eval the engine delivered: accept (title, scope, reason, acknowledgement), ignore, stop (ticketId), '
-      + 'or unavailable. The acknowledgement is the first post on the person\'s issue and is refused unless it renders in blocks.',
+    description: 'Answer one eval the engine delivered: accept (title, scope, bar, reason, acknowledgement), ignore, stop (ticketId), '
+      + 'or unavailable. The acknowledgement is the first post on the person\'s issue and is refused unless it renders in blocks. '
+      + 'The bar is the acceptance its worker is judged against; an accept that yields none is refused.',
     parameters: DECIDE_SCHEMA,
     execute: (_id, args) => {
       const a = args as unknown as { evalId: string; kind: AssessmentOutcome['kind'] } & Record<string, string>
@@ -1535,6 +1541,26 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
           ackRefusals.delete(a.evalId)
           log.line('warn', 'ack.replaced', { eval: a.evalId, title: (a.title ?? '').slice(0, 120) })
         }
+      }
+      // A mandate with no pass bar launches a worker that cannot be shown done. The engine derives the mandate's
+      // bar from the ask's text; this is the judge's chance to state it, then the asker's notice (agent-inbox#1313).
+      if (a.kind === 'accept' && !(a.bar ?? '').trim() && !passBar(askText(assessor.candidateOf(a.evalId)))) {
+        const tries = (barRefusals.get(a.evalId) ?? 0) + 1
+        if (tries <= MAX_BAR_REFUSALS) {
+          barRefusals.set(a.evalId, tries)
+          log.line('warn', 'accept.bar_refused', { eval: a.evalId, tries })
+          return text(BAR_REFUSED)
+        }
+        barRefusals.delete(a.evalId)
+        // Park it where the person will see it: the refusal is the Decision, this is the word on their issue.
+        const asker = assessor.candidateOf(a.evalId)?.triggers.find(item => item.human && !!item.channel)
+        if (asker) {
+          try { engine.reply({ purpose: 'answer', triggerId: asker.id, text: NO_BAR_NOTICE }) }
+          catch (error) { log.line('warn', 'accept.bar_notice_failed', { eval: a.evalId, error: String(error).slice(0, 200) }) }
+        }
+        log.line('warn', 'accept.no_pass_bar', { eval: a.evalId, thread: assessor.threadOf(a.evalId) ?? '' })
+        assessor.decide(a.evalId, { kind: 'unavailable', reason: { code: 'noPassBar' } })
+        return text(BAR_PARKED)
       }
       assessor.decide(a.evalId, a as unknown as AssessmentOutcome)
       ackRefusals.delete(a.evalId)

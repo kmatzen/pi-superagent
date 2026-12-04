@@ -11,6 +11,9 @@ export const RUN_ON_WORDS = 160
 
 export const MAX_ACK_REFUSALS = 2
 
+/** A judge that will not write a bar gets this many asks before the accept is parked for a person. */
+export const MAX_BAR_REFUSALS = 2
+
 /** A receipt's line 1 carries the router's `#123 ready:` prefix, so the gate gives it 23 words; an
  *  acknowledgement is posted bare and gets the whole 25. */
 export const ACK_LEAD_WORDS = 25
@@ -96,3 +99,20 @@ export const PUBLISH_REFUSED = (problems: readonly string[]): string =>
   'Not sent: what this command publishes would not render as written:\n' + problems.map(p => `- ${p}`).join('\n') + '\n'
   + POST_STRUCTURE + '\n'
   + 'Rewrite the body in blocks and send it again.'
+
+/** The judge's named refusal when its accept carries no bar and the ask's own text yields none either. */
+export const BAR_REFUSED = 'Not accepted: this mandate names no pass bar, so nothing says what done looks like and a '
+  + '`ready` report would be the worker\'s own word for it. Call ticket_decide again with the same evalId, kind, title, '
+  + 'scope and reason, plus `bar`: the acceptance the ask states, or, when it states none, one line naming the change '
+  + 'that must be in and the check that proves it. Nothing is decided yet.'
+
+/** What the judge is told when its barless accept is parked for a person instead of decided. */
+export const BAR_PARKED = 'Not accepted: recorded as `noPassBar` and parked for the person who asked, with the reason '
+  + 'posted on their issue. No worker started, and nothing runs on it until they write the bar.'
+
+/** What the person who asked reads on their issue when the accept is parked for want of a bar. */
+export const NO_BAR_NOTICE = 'I started no worker on this ask: it names no way to tell done from not-done, so there '
+  + 'is nothing to hold the work to.\n\n'
+  + 'Add a pass bar — the command that must pass, the behaviour to see, the number to hit — and comment here. '
+  + 'The work starts from your words.\n\n'
+  + 'Nothing runs on this issue now, and it stays open for you.'
