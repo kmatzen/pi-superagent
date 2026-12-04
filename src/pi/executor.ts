@@ -420,7 +420,9 @@ export class PiExecutor {
    *  after the lease still lands, which `release` loses (2026-11-11: 6 of 10 late reports, 4 `ready`). */
   lease(minutes: number): WorkerView[] {
     if (minutes <= 0) return []
-    const due = this.workers().filter(w => w.busy && w.quietSeconds >= minutes * 60)
+    // A `ready` report settled its ticket, so the run is over: leasing it would hand a finished ticket back to
+    // dispatch, and the pull gate then reads that pull request on every pass (test/extension.spec.ts, #311).
+    const due = this.workers().filter(w => w.busy && w.lastState !== 'ready' && w.quietSeconds >= minutes * 60)
     for (const w of due) {
       const live = this.live.get(w.ticketId)
       if (!live) continue

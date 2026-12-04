@@ -96,6 +96,16 @@ describe('PiExecutor', () => {
       expect(f.sessions[0]!.aborted).toBe(0)
     })
 
+    it('leaves a run whose last word was ready: its ticket is settled, so leasing it recruits work', async () => {
+      const f = fixture()
+      f.executor.start(ticket(), assignment('A1', { state: 'ready', summary: 'The gate runs on the pull poll.' }))
+      await f.executor.idle()
+      const at = Date.parse(f.executor.workers()[0]!.lastEventAt) + 20 * 60_000
+      vi.useFakeTimers(); vi.setSystemTime(at)
+      expect(f.executor.lease(20).map(w => w.ticketId), 'a settled ticket back in dispatch reads its pull request every pass').toEqual([])
+      vi.useRealTimers()
+    })
+
     it('reads a report filed after the lease, which is what releasing loses', async () => {
       const f = await silentFor(20)
       f.executor.lease(20)
