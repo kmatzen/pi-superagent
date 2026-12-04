@@ -1463,6 +1463,32 @@ describe('a pull request per ticket', () => {
     expect(f.receipts('490')).not.toContain('Stopped: this conversation closed')
   })
 
+  it('a pull request that merged between the worker\'s last look and its report is posted as merged, with no merge ask (#180)', async () => {
+    // kmatzen/pi-superagent#180, measured 2026-12-01 on board #1261: viewpath#432 merged at 03:16:39Z, and the
+    // receipt posted at 03:24:14Z asked the operator for the merge click that had already happened.
+    const pulls = pullsFake()
+    const f = fixture(true, undefined, undefined, undefined, { pullApi: pulls.api })
+    await working(f, '491')
+    pulls.open('o/r', 432)
+    await f.running.tick()                                            // the worker's last look: it is open
+    pulls.end('o/r', 432, true, '2026-12-01T03:16:39Z', 'fleet-bot')  // it merges while the worker writes
+    f.workers[0]!.report!({
+      state: 'ready',
+      summary: 'Published the audit as a browser-tested report. PR 432 sits open waiting for your merge click.',
+      pullRequests: ['https://github.com/o/r/pull/432'],
+    })
+    await f.running.tick()
+    await settle()
+    const text = f.receipts('491')
+    expect(text, 'the receipt states the state read as it posted')
+      .toMatch(/\*\*Pull request:\*\* https:\/\/github\.com\/o\/r\/pull\/432 — merged at 03:16 UTC by fleet-bot/)
+    expect(text).toMatch(/\*\*Already merged:\*\*/)
+    expect(text, 'and no ask about a merge that already happened').not.toMatch(/merge click|waiting for your merge/i)
+    expect(text, 'the work it reported is still reported').toContain('Published the audit as a browser-tested report.')
+    expect(readFileSync(`${f.dir}/engine.log`, 'utf8'), 'the read is in the log a person can grep')
+      .toMatch(/report\.pull_merged_at_report ticket=\S+ pulls=https:\/\/github\.com\/o\/r\/pull\/432/)
+  })
+
   it('a ticket that ends a second time says so and closes its issue again', async () => {
     // 2026-11-13, #387: the closing note and the close were once per ticket, so its end after a reopen left the issue open in silence.
     const pulls = pullsFake()

@@ -34,7 +34,7 @@ import { capWorkerGroup, groupLimits, installShim, limitsBrief, limitsFor, scope
 import { reportTool, type ReportOrigin } from './report-tool.ts'
 import { chainRebaseLockTool } from './stack-tool.ts'
 import { LINKS_KEY, RebaseLocks, wakeStackAbove } from './stack.ts'
-import { pullEndText, receiptText, type ReportedRun } from './receipts.ts'
+import { pullEndText, receiptText, type PullReport, type ReportedRun } from './receipts.ts'
 import { archivePatch, isSaved, type PatchFailure, type SavedPatch } from './patch-archive.ts'
 import { isListed } from './authors.ts'
 import { workerRole } from './worker-role.ts'
@@ -795,6 +795,41 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   const checksPending = (ticket: Ticket): boolean => (ticket.follows ?? []).some(follow =>
     !follow.closed && follow.thread.startsWith('github:')
       && pullStates.get(follow.thread.slice('github:'.length))?.checks?.state === 'pending')
+  /** How long the report-time pull read may take before the receipt goes out on the worker's own words. */
+  const PULL_READ_MS = 5_000
+  /**
+   * The state of the pull requests a report names, read as the report goes out (kmatzen/pi-superagent#180).
+   * Measured 2026-12-01: viewpath#432 merged at 03:16:39Z and the receipt posted at 03:24:14Z told the operator
+   * "PR 432 sits open waiting for your merge click" — a report states the state of the read it was written from,
+   * and the worker's read predated its own merge. The router already reads these pulls a moment later for the
+   * freshness gate; this is that read, taken in front of the receipt and stated in it.
+   *
+   * Fails open: a pull this account cannot see, a GitHub hiccup, a read that hangs past `PULL_READ_MS`, all
+   * answer `unknown`/empty, and the receipt is the one this code wrote before the read existed. A remembered
+   * state is never upgraded to a merge it did not see.
+   */
+  const namedPullStates = (urls: readonly string[]): Promise<readonly PullReport[]> => {
+    const reads = Promise.all(urls.map(async (url): Promise<PullReport> => {
+      const ref = parsePull(url)
+      if (!ref) return { url, state: 'unknown' }
+      try {
+        const state = await pullApi.pull(ref.repo, ref.number)
+        if (!state) return { url, state: 'unknown' }
+        return {
+          url,
+          state: state.merged ? 'merged' : state.open ? 'open' : 'closed',
+          ...(state.merged && state.closedAt ? { mergedAt: state.closedAt } : {}),
+          ...(state.merged && state.mergedBy ? { mergedBy: state.mergedBy } : {}),
+        }
+      } catch {
+        return { url, state: 'unknown' }
+      }
+    }))
+    return Promise.race([
+      reads,
+      new Promise<readonly PullReport[]>(resolve => { setTimeout(() => resolve([]), PULL_READ_MS).unref?.() }),
+    ])
+  }
   // One report, one copy: committed work the worker's credential could not push lives in a directory the disk
   // sweep walks when the box runs out of room, and the ticket that reports it is about to close. Measured on this
   // ticket's own workspace, 2026-12-05: the janitor deleted it and the finished patch went to an ad-hoc archive
@@ -811,21 +846,24 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   // The close it precedes is a tick away and `IssueCloser.flush` drains replies first, so the words still land
   // before the door, and git's work stays off the router's event loop (the 47 s sync-git tick is the scar).
   const announce = (ticket: Ticket, assignmentId: string, origin: ReportOrigin, run: ReportedRun, relaunched: boolean,
-                     patch?: Promise<SavedPatch | undefined>): void => {
+                     patch?: Promise<SavedPatch | undefined>, pullReads?: Promise<readonly PullReport[]>): void => {
     const channel = ticket.channels[0]
     if (!channel) return
     const said = origin === 'launch' ? ''
       : createHash('sha1').update(JSON.stringify([run.state, run.summary, run.question ?? null, run.pullRequests ?? [], run.branch ?? null])).digest('hex').slice(0, 12)
-    const send = (saved?: SavedPatch): void => {
+    const send = (saved?: SavedPatch, reads: readonly PullReport[] = []): void => {
       outbox.send({ id: `report:${assignmentId}:${origin}:${said}`, channel, kind: 'reply', ticketId: ticket.id,
         // The receipt is egress to a human-facing issue: restore control tokens the boundary escaped, so
         // quoted context reads as its author wrote it (agent-inbox#1085).
         text: unescapeControlTokens(receiptText(channel.thread, origin,
           { ...run, ...(run.branch ? { workspace: `${cfg.worktreeRoot}/${ticket.id}` } : {}), ...(saved ? { patch: saved } : {}) },
-          relaunched, tracker.url(ticket.id), checksPending(ticket))) })
+          relaunched, tracker.url(ticket.id), checksPending(ticket), reads)) })
     }
-    if (patch) void patch.then(send, () => send())
-    else send()
+    // Synchronous when nothing is in flight: the receipt of a report that closes its issue must be on the thread
+    // before the door closes, and a promise — even a resolved one — puts it after (the close is in this tick).
+    if (!patch && !pullReads) send()
+    else void Promise.all([patch ?? Promise.resolve(undefined), pullReads ?? Promise.resolve([])])
+      .then(([saved, reads]) => send(saved, reads), () => send())
   }
   // One fresh worker per crash, per ticket per process; the engine's retry requeues comments the dead one never read.
   const relaunched = new Set<string>()
@@ -874,7 +912,14 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
           return undefined
         })
       : undefined
-    announce(ticket, assignmentId, origin, run, fresh, patch)
+    // A report that names pull requests gets their state read in front of its receipt: the ask a worker writes
+    // about a pull request that merged while it worked is the ask this ticket exists to stop (#180).
+    const reads = origin === 'worker' && run.pullRequests?.length ? namedPullStates(run.pullRequests) : undefined
+    if (reads) void reads.then(rows => {
+      const merged = rows.filter(r => r.state === 'merged').map(r => r.url)
+      if (merged.length) log.line('info', 'report.pull_merged_at_report', { ticket: ticket.id, pulls: merged.join(',') })
+    })
+    announce(ticket, assignmentId, origin, run, fresh, patch, reads)
     if (run.pullRequests?.length) { tracker.ordered(repos.tickets.get(ticket.id) ?? ticket, run.pullRequests); refreshTracker(ticket.id) }
     // The operator's rule 2026-11-08 and its 2026-11-09 extension: a worker gives up its agent, tab and slot
     // whenever a person is the only thing it can be waiting for — it asked, it needs an answer, or it finished

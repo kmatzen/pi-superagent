@@ -280,6 +280,16 @@ export const pullBrief = (closes?: string, mode: PullMode | boolean = 'pull-requ
     'shows that order with each one\'s state, and when one merges you hear about it to make the follow-on change the rest need.',
     'A review reaches you with its comments on the code numbered: answer every number, by changing the code or by saying',
     'why not, and in ticket_report list each number with what you did. A comment left unanswered is the review not done.',
+    'Say who can merge from what you checked, not from what you assume. Read the repository first: '
+    + '`gh pr view <url> --json state,mergedAt,autoMergeRequest`. Where auto-merge is enabled the fleet merges green '
+    + 'pull requests: arm it with `gh pr merge <n> --auto` and the repository\'s merge method, prove the arming by '
+    + 'reading `autoMergeRequest` back non-null, and report the merge that is coming. Never ask a person for a merge '
+    + 'click you are allowed to arm. Ask a person to merge only where auto-merge is off and your account cannot merge '
+    + 'it, and name the read that told you so.',
+    'A report states a pull request\'s state as read while you write it, not as read when you last looked: re-read it '
+    + 'in the same breath as the report. A pull request that merged while you worked is reported merged and asks no '
+    + 'one for anything — the router reads the pull requests a report names before it posts the receipt, so an ask '
+    + 'about a merged pull request is struck from it as the moot ask it is.',
   ].join('\n')
 }
 

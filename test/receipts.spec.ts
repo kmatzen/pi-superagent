@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { pullEndText, receiptText } from '../src/pi/receipts.ts'
+import { mergeAsk, pullEndText, receiptText } from '../src/pi/receipts.ts'
 
 describe('what the thread reads when a run ends', () => {
   it('a run that left something going says when the next look is', () => {
@@ -127,6 +127,60 @@ describe('what the thread reads when a run ends', () => {
     expect(both).toMatch(/merged: https:\/\/github\.com\/o\/r\/pull\/9\. This ticket is done\./)
     expect(both).toMatch(/I cannot see https:\/\/github\.com\/o\/r\/pull\/12/)
     expect(both).not.toMatch(/pull\/12 closed without merging/)
+  })
+
+  describe('the state a report states is the state of the read it was written from (kmatzen/pi-superagent#180)', () => {
+    // Measured 2026-12-01 on board #1261: viewpath#432 merged at 03:16:39Z, and the receipt posted at 03:24:14Z said
+    // "PR 432 sits open waiting for your merge click". The operator answered a question eight minutes moot.
+    const URL432 = 'https://github.com/o/r/pull/432'
+    const run = {
+      state: 'ready',
+      summary: 'Published the audit as a browser-tested report. PR 432 sits open waiting for your merge click.',
+      pullRequests: [URL432],
+    }
+    const merged = [{ url: URL432, state: 'merged' as const, mergedAt: '2026-12-01T03:16:39Z', mergedBy: 'fleet-bot' }]
+
+    it('a report that names a merged pull request says merged, and asks for no merge', () => {
+      const text = receiptText('#1261', 'worker', run, false, undefined, false, merged)
+      expect(text).toMatch(/\*\*Pull request:\*\* .*pull\/432 — merged at 03:16 UTC by fleet-bot/)
+      expect(text).toMatch(/\*\*Already merged:\*\*/)
+      expect(text, 'the ask the operator cannot act on is gone').not.toMatch(/merge click|waiting for your merge|stays open until the pull request is merged/i)
+      expect(text, 'the finding survives the strike').toContain('Published the audit as a browser-tested report.')
+    })
+
+    it('a pull request the read finds still open keeps every word of its ask', () => {
+      const open = [{ url: URL432, state: 'open' as const }]
+      const text = receiptText('#1261', 'worker', run, false, undefined, false, open)
+      expect(text).toContain('PR 432 sits open waiting for your merge click.')
+      expect(text).toContain('stays open until the pull request is merged or closed')
+      expect(text).not.toMatch(/Already merged/)
+    })
+
+    it('a read that failed is a memory, never a merge: the receipt is the one written before the read existed', () => {
+      const blind = [{ url: URL432, state: 'unknown' as const }]
+      expect(receiptText('#1261', 'worker', run, false, undefined, false, blind))
+        .toBe(receiptText('#1261', 'worker', run))
+    })
+
+    it('one merged pull request of several does not strike the ask about the one still open', () => {
+      const second = 'https://github.com/o/r/pull/478'
+      const runs = { ...run, pullRequests: [URL432, second] }
+      const text = receiptText('#1261', 'worker', runs, false, undefined, false,
+        [{ url: URL432, state: 'merged' as const, mergedAt: '2026-12-01T03:16:39Z' }, { url: second, state: 'open' as const }])
+      expect(text).toMatch(/1\. https:\/\/github\.com\/o\/r\/pull\/432 — merged at 03:16 UTC/)
+      expect(text).toMatch(/2\. https:\/\/github\.com\/o\/r\/pull\/478$/m)
+      expect(text).toContain('PR 432 sits open waiting for your merge click.')
+      expect(text).not.toMatch(/Already merged/)
+    })
+
+    it('the merge ask is read as an ask, not as the word merge', () => {
+      expect(mergeAsk('PR 432 sits open waiting for your merge click.')).toBe(true)
+      expect(mergeAsk('The merge is yours.')).toBe(true)
+      expect(mergeAsk('Ready for you to merge.')).toBe(true)
+      expect(mergeAsk('This ticket stays open until the pull request is merged or closed.')).toBe(false)
+      expect(mergeAsk('Merged and deployed; 922 tests passed.')).toBe(false)
+      expect(mergeAsk('A person with rights pushes the branch.')).toBe(false)
+    })
   })
 })
 
