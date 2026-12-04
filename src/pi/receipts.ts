@@ -41,11 +41,75 @@ const PASTE_WAIT = 'The paste is accepted at any hour: this report does not run 
 const IN_REVIEW = 'This ticket stays open until the pull request is merged or closed; comments and reviews on it go to the worker.'
 const IN_REVIEW_MANY = 'This ticket stays open until its pull requests are merged or closed; comments, reviews and each merge go to the worker.'
 
+/**
+ * A pull request the report names, as the router read it *while writing the receipt* (kmatzen/pi-superagent#180).
+ * Measured 2026-12-01: the tracker's PR 432 merged at 03:16:39Z, and the report posted at 03:24:14Z said "PR 432 sits open
+ * waiting for your merge click" — a state read before the merge, stated as if it were now.
+ */
+export interface PullReport {
+  url: string
+  /** `unknown` is a read that failed: the state stays a memory, never a fact this account saw. */
+  state: 'merged' | 'open' | 'closed' | 'unknown'
+  mergedAt?: string
+  mergedBy?: string
+}
+
+/**
+ * A report asking a person to merge. Narrow on purpose: it fires on an ask directed at the reader, not on the word
+ * "merge" — "stays open until the pull request is merged" and "merged and deployed" are states, not asks.
+ */
+export const MERGE_ASK = /\b(your merge (click|approval|word)|waiting for (your|the|a) merge|awaiting (your|the) merge|the merge is yours|merge is yours|please merge|ready for (you|a person|a human) to merge|needs? (a |your )?(merge|click)|needs? a (person|human)( with rights)? to merge|ask(ing)? (a person |you )?to merge|a (person|human)( with rights)? to merge)\b/i
+
+/** Whether this text asks a person to merge something. */
+export const mergeAsk = (text: string): boolean => MERGE_ASK.test(text)
+
+/**
+ * Drop the sentences that ask for a merge, keep the rest of the report. Sentence-level, like `MINUTE_WINDOW`: the
+ * finding stands, the moot ask goes. Used only when every pull request the report names is already merged, so a
+ * live pull request never loses its real ask.
+ */
+export function stripMergeAsks(text: string): string {
+  const kept: string[] = []
+  for (const line of text.split('\n')) {
+    const parts = line.split(/(?<=[.!?])\s+/)
+    const rest = parts.filter(s => !MERGE_ASK.test(s))
+    if (rest.length === parts.length) { kept.push(line); continue }
+    const joined = rest.join(' ').trim()
+    // A line that was nothing but the ask (a bullet, a trailer) goes; a line that keeps a finding keeps its bullet.
+    if (joined !== '') kept.push(joined)
+  }
+  return kept.join('\n').replace(/[ \t]+$/gm, '').trimEnd()
+}
+
+/** `03:16 UTC`, GitHub's stamp in the hour a person reads. */
+const hour = (iso?: string): string => (iso ?? '').slice(11, 16)
+
+/** The state a fresh read gives a pull request line, so the thread never reads an open link for a merged pull. */
+const stateOf = (url: string, reads: readonly PullReport[]): string => {
+  const read = reads.find(r => r.url === url)
+  if (!read || read.state === 'unknown') return ''
+  if (read.state === 'open') return ''
+  const who = read.mergedBy ? ` by ${read.mergedBy}` : ''
+  const at = hour(read.mergedAt)
+  return read.state === 'merged' ? ` — merged${at ? ` at ${at} UTC` : ''}${who}` : ' — closed without merging'
+}
+
 /** One pull request keeps its one line; several are numbered in the order the worker said to merge them. */
-function pullLines(urls: readonly string[], tracker?: string): string {
-  if (urls.length === 1) return `\n\n**Pull request:** ${urls[0]}`
-  return `\n\n**Pull requests, in merge order:**\n${urls.map((url, i) => `${i + 1}. ${url}`).join('\n')}`
+function pullLines(urls: readonly string[], tracker?: string, reads: readonly PullReport[] = []): string {
+  if (urls.length === 1) return `\n\n**Pull request:** ${urls[0]}${stateOf(urls[0]!, reads)}`
+  return `\n\n**Pull requests, in merge order:**\n${urls.map((url, i) => `${i + 1}. ${url}${stateOf(url, reads)}`).join('\n')}`
     + (tracker ? `\n\nEach one's state, kept current: ${tracker}` : '')
+}
+
+/**
+ * The end a report gets when the pull requests it names have all merged by the time it is posted: the merge is not
+ * the reader's to give, so the receipt says merged and asks for nothing (kmatzen/pi-superagent#180).
+ */
+const MERGED_ALREADY = (urls: readonly string[], reads: readonly PullReport[]): string => {
+  const at = hour(reads.find(r => r.url === urls[0])?.mergedAt)
+  const who = reads.find(r => r.url === urls[0])?.mergedBy
+  return `\n\n**Already merged:** ${urls.join(', ')}${at ? ` at ${at} UTC` : ''}${who ? ` by ${who}` : ''}. `
+    + 'The merge is done, so this report asks you for nothing; the ticket ends with it.'
 }
 
 /**
@@ -78,11 +142,19 @@ const FINISHED_PATCH = 'This ticket ends with the report: no pull request is ope
 
 // checksPending (inbox#667): a followed pull's checks are still running, so an event, not the timer, is the next check.
 export function receiptText(thread: string, origin: ReportOrigin, run: ReportedRun, relaunched = false, tracker?: string,
-  checksPending = false): string {
+  checksPending = false, pullReads: readonly PullReport[] = []): string {
   const head = `${thread} ${run.state}: ${run.summary}`
+  // pi-superagent#180: the state a report states is the state of the read it was written from, so the router reads
+  // the pull requests it names as it posts. When every one of them merged, the merge ask in the worker's own words
+  // is moot, and a moot ask is what trained the operator to skim.
+  const named = (run.pullRequests ?? []).filter(u => pullReads.some(r => r.url === u))
+  const allMerged = named.length > 0 && named.every(u => pullReads.find(r => r.url === u)?.state === 'merged')
+  const said = allMerged ? stripMergeAsks(run.summary) : run.summary
+  // The head a person reads: the worker's words, minus an ask the fresh read made moot.
+  const freshHead = allMerged && said !== run.summary ? `${thread} ${run.state}: ${said}` : head
   // A paste-dependent `waiting` end reads with its minute-window demand removed (agent-inbox#1321); the double
   // space the strip leaves is the only trace, and the sentence that carried it keeps its subject.
-  const pasteHead = `${thread} ${run.state}: ${run.summary.replace(MINUTE_WINDOW, '')}`.replace(/\s{2,}/g, ' ')
+  const pasteHead = `${thread} ${run.state}: ${said.replace(MINUTE_WINDOW, '')}`.replace(/\s{2,}/g, ' ')
   switch (origin) {
     case 'crash':
       return relaunched
@@ -93,22 +165,26 @@ export function receiptText(thread: string, origin: ReportOrigin, run: ReportedR
     case 'silent':
       return `${thread}: the worker stopped without reporting a result.\n\n${STILL_OPEN}`
     case 'worker': {
-      const pulls = run.pullRequests?.length ? pullLines(run.pullRequests, tracker) : ''
+      const pulls = run.pullRequests?.length ? pullLines(run.pullRequests, tracker, pullReads) : ''
+      const mergedTail = allMerged ? MERGED_ALREADY(named, pullReads) : ''
       const patch = run.branch ? patchLines(run.branch, run.workspace, run.patch) : ''
       const next = !run.wakeAt ? '' : checksPending
         ? `\n\nNext check: a fresh worker the moment its pull-request checks finish; a timed backstop looks at it at ${run.wakeAt.slice(11, 16)} UTC if nothing fires.`
         : `\n\nNext check: a fresh worker looks at it at ${run.wakeAt.slice(11, 16)} UTC.`
       if (run.state === 'blocked') {
-        return `${head}${pulls}${patch}\n\n${run.question ? `**Question:** ${run.question}\n\n` : ''}Reply here; the worker reads every comment.${next}`
+        return `${freshHead}${pulls}${patch}${mergedTail}\n\n${run.question ? `**Question:** ${run.question}\n\n` : ''}Reply here; the worker reads every comment.${next}`
       }
       // A person's paste gets the indefinite wording, not a clock: the wake is a re-check of the thread, and the
       // reply is what resumes the ticket (PR 28 `release-on-report`, PR 49 `wt/resume-on-person-reply`).
       if (run.state === 'waiting') return waitsOnPaste(run.summary)
-        ? `${pasteHead}${pulls}${patch}\n\n${PASTE_WAIT}`
-        : `${head}${pulls}${patch}${next}`
-      if (run.state === 'failed') return `${head}${pulls}${patch}\n\n${STILL_OPEN}`
+        ? `${pasteHead}${pulls}${patch}${mergedTail}\n\n${PASTE_WAIT}`
+        : `${freshHead}${pulls}${patch}${mergedTail}${next}`
+      if (run.state === 'failed') return `${freshHead}${pulls}${patch}${mergedTail}\n\n${STILL_OPEN}`
       if (run.state === 'ready' && !pulls) return `${head}${patch}\n\n${run.branch ? FINISHED_PATCH : FINISHED}`
-      return run.state === 'ready' && pulls ? `${head}${pulls}\n\n${(run.pullRequests?.length ?? 0) > 1 ? IN_REVIEW_MANY : IN_REVIEW}` : `${head}${pulls}`
+      // A merged pull request is not in review: the ticket ends when the follower sees it closed, and the receipt
+      // says merged rather than asking for the merge that already happened.
+      if (run.state === 'ready' && pulls) return `${freshHead}${pulls}${mergedTail || `\n\n${(run.pullRequests?.length ?? 0) > 1 ? IN_REVIEW_MANY : IN_REVIEW}`}`
+      return `${freshHead}${pulls}${mergedTail}`
     }
   }
 }

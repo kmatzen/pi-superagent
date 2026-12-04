@@ -60,6 +60,23 @@ describe('how work reaches a repository', () => {
     expect(pullBrief('o/r#7')).toMatch(/several pull requests,\s+in one repository or across several, list every one in pullRequests in the order a person should merge them/)
   })
 
+  it('says who can merge, from a read, and never asks for a click the fleet arms (kmatzen/pi-superagent#180)', () => {
+    // Measured 2026-12-01: a worker's own pull request merged at 03:16:39Z, and its 03:24:14Z report asked the
+    // operator for the merge click. The brief is where that sentence is written, so it is where it is forbidden.
+    const brief = pullBrief('o/r#7')
+    expect(brief).toMatch(/Say who can merge from what you checked, not from what you assume/)
+    expect(brief).toMatch(/gh pr view <url> --json state,mergedAt,autoMergeRequest/)
+    expect(brief).toMatch(/auto-merge is enabled the fleet merges green\s+pull requests: arm it with `gh pr merge <n> --auto`/)
+    expect(brief).toMatch(/prove the arming by\s+reading `autoMergeRequest` back non-null/)
+    expect(brief).toMatch(/Never ask a person for a merge\s+click you are allowed to arm/)
+    expect(brief).toMatch(/Ask a person to merge only where auto-merge is off and your account cannot merge/)
+    expect(brief, 'a report states the state of the read it was written from')
+      .toMatch(/state as read while you write it, not as read when you last looked/)
+    expect(brief).toMatch(/merged while you worked is reported merged and asks no\s+one for anything/)
+    expect(pullBrief(undefined, false), 'a worker with no GitHub is told nothing about merges')
+      .not.toMatch(/auto-merge is enabled the fleet merges/)
+  })
+
   it('says so at the start when the credential reads the repository but cannot push to it', () => {
     // Measured 2026-12-01: five tickets on a personal repository ran their whole run and then stalled here.
     const patch = pullBrief('o/r#7', 'patch-and-receipt')
