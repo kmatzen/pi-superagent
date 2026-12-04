@@ -1544,6 +1544,11 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
             ...((channel?.address as { issue?: string } | undefined)?.issue && channel?.source === 'github'
               ? { PI_SUPERAGENT_ISSUE: (channel.address as { issue: string }).issue } : {}),
             ...(cfg.claimsFile ? { PI_SUPERAGENT_CLAIMS_FILE: cfg.claimsFile } : {}),
+            // The merge surface (agent-inbox#1430): this ticket's work lands by merging a pull request, so a
+            // `ready` report has to cite the merge as GitHub reads it — the test line, green checks at the head,
+            // and the arming. The mode is the preflight's own answer (push allowed means it lands as a pull
+            // request); a ticket that lands as a patch and a receipt has no merge to cite and gets no gate.
+            ...(modes.get(ticket.id) === 'pull-request' ? { PI_SUPERAGENT_MERGE_SURFACE: 'true' } : {}),
             // The chain lock's keeper is this router's own store, and the worker opens it directly (agent-inbox#1315):
             // named by directory, never by a copy of the data — the file is the lock.
             PI_SUPERAGENT_STATE: cfg.dataDir,
