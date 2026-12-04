@@ -1,7 +1,7 @@
 /** Panel and management API over the engine's own store: the panel can show no count the API denies. */
 import { readFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { readyFront, type Engine, type Ticket } from '../core/index.ts'
+import { readyFront, reasonText, type Engine, type Ticket } from '../core/index.ts'
 import type { SqliteRepositories } from './store.ts'
 import type { SessionAssessor } from './assessor.ts'
 import type { RouterConfig } from './router.ts'
@@ -106,7 +106,14 @@ export function readModel(src: PanelSource) {
     },
     evaluating: threads.filter(t => t.evaluating).map(t => ({ key: t.key, evalId: t.evaluating!.id, since: t.evaluating!.startedAt })),
     waitingAssessment: src.assessor.waiting(),
-    recentDecisions: decisions.slice(-25).reverse().map(d => ({ id: d.id, at: d.at, kind: d.kind, reason: d.reason.map(r => r.code).join(','), rules: (d.audit?.rules as string[] | undefined) ?? [], ticket: d.ticketId ?? '' })),
+    // The judge's own words, not its code names. `unavailable` is how it reports a gap it cannot close — "the ask
+    // is text behind a link I cannot open" (assessor prompt, kmatzen/pi-superagent#208) — and a row reading
+    // `unavailable · said` showed a person that a code existed and never the gap, so the clause could not reach
+    // anyone (agent-inbox#1448). `reasonText` renders `said` and every template in REASONS, and falls
+    // back to the literal code for a policy gate's own code. The codes stay on the row for scripted readers.
+    recentDecisions: decisions.slice(-25).reverse().map(d => ({ id: d.id, at: d.at, kind: d.kind,
+      reason: reasonText(d.reason).slice(0, 240), codes: d.reason.map(r => r.code).join(','),
+      rules: (d.audit?.rules as string[] | undefined) ?? [], ticket: d.ticketId ?? '' })),
     policy: { version: src.config.policyVersion ?? 'v1', paused: src.isPaused() },
     source: { repo: src.config.githubRepo ?? '' },
   }

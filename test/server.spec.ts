@@ -541,3 +541,49 @@ describe('the disk on the panel (agent-inbox#1083)', () => {
     await quiet.close()
   })
 })
+
+describe("the judge's gap report on the panel (agent-inbox#1448)", () => {
+  // kmatzen/pi-superagent#208 tells the judge: a thread that is only a link it cannot read is answered
+  // `unavailable` naming "the ask is text behind a link I cannot open" — so a person sees the gap. The row printed
+  // the reason *codes*, so it read `unavailable · said`: the gap was named in the answer and reached nobody.
+  const hdr = { host: '127.0.0.1', 'x-superagent-request': '1' }
+  const decision = (id: string, reason: Array<{ code: string; values?: Record<string, string> }>, kind = 'unavailable') => ({
+    id, evalId: 'e1', threadKey: 'github:o/r#1390', triggerIds: ['t1'], policyVersion: 'v1',
+    at: new Date().toISOString(), kind, reason, strength: 'weak',
+  })
+  const byId = (rows: Array<Record<string, unknown>>, id: string) => rows.find(r => r.id === id)!
+  const judged = (...decisions: never[]) => source({
+    repos: {
+      tickets: { list: () => [], get: () => undefined },
+      threads: { list: () => [{ key: 'github:o/r#1390', ref: 'github:o/r#1390' }] },
+      decisions: { byThread: () => decisions },
+      triggersOfThread: () => [], triggers: { disposition: () => undefined },
+      edges: { list: () => [] }, kv: { get: () => undefined, set: () => {} },
+    },
+  })
+  const rows = async (s: { port: number }) =>
+    await (await fetch(`http://127.0.0.1:${s.port}/api/decisions`, { headers: hdr })).json() as Array<Record<string, unknown>>
+
+  it('prints the sentence the judge named the gap in, not the code that carries it', async () => {
+    const s = await serve(judged(decision('d1', [{ code: 'said', values: { text: 'the ask is text behind a link I cannot open' } }]) as never))
+    const row = byId(await rows(s), 'd1')
+    expect(row.reason, 'a person reads the gap, not `said`').toBe('the ask is text behind a link I cannot open')
+    expect(row.codes, 'the code stays for a scripted reader of the API').toBe('said')
+    const page = await (await fetch(`http://127.0.0.1:${s.port}/`, { headers: { host: '127.0.0.1' } })).text()
+    expect(page, 'the eval table shows the sentence, so the row is actionable on its own').toContain('the ask is text behind a link I cannot open')
+    expect(page, 'kind still separates the answers').toContain('unavailable')
+    await s.close()
+  })
+
+  it('renders a gate\'s own reason code in English, and keeps one a policy invented verbatim', async () => {
+    const s = await serve(judged(
+      decision('gate', [{ code: 'noPassBar' }], 'unavailable') as never,
+      decision('literal', [{ code: 'swept-no-ask' }], 'ignore') as never,
+    ))
+    const all = await rows(s)
+    expect(byId(all, 'gate').reason, 'a template in REASONS renders as its English').toContain('No pass bar')
+    expect(byId(all, 'literal').reason, 'a code no template defines is itself the whole text').toBe('swept-no-ask')
+    expect(byId(all, 'literal').codes).toBe('swept-no-ask')
+    await s.close()
+  })
+})
