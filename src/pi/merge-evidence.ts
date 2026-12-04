@@ -4,7 +4,7 @@
  * The standing orders a fleet worker is handed end with `arm auto-merge and PROVE the arming: reporting an
  * armed merge that is not armed is the failure I care about most`. That rule lives in a prompt, and a prompt
  * is a wish: a report that says "auto-merge armed, CI green" is accepted by every reader on the board and
- * none of them has looked at GitHub. Measured 2026-12-05 on `matzen_adobe/agent-inbox`: a board issue was
+ * none of them has looked at GitHub. Measured 2026-12-04 on the board (agent-inbox): a board issue was
  * closed as merged while its pull request was still open, unarm, and its head red.
  *
  * So the claim gets a source. This reads the three facts off GitHub — the test line the fleet's own order
@@ -68,7 +68,7 @@ const CHECKS_QUERY = 'query($owner:String!,$name:String!,$ref:String!){ reposito
 
 /**
  * The checks at a head, read the way the router reads them: the commit's statusCheckRollup, not a list of
- * runs. Measured 2026-12-05 on `matzen_adobe/agent-inbox#1427`: `commits/<sha>/status` answers `{}` for a
+ * runs. Measured 2026-12-04 on agent-inbox#1427: `commits/<sha>/status` answers `{}` for a
  * commit whose Jenkins check is required and pending, so a gate built on it reads "no statuses" as green.
  */
 export async function checksState(repo: string, sha: string,

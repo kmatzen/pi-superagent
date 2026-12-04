@@ -11,9 +11,9 @@ const read = (e: PullEvidence | undefined) => async () => e
 
 describe('the merge surface a ready report has to cite', () => {
   it('takes the fleet evidence line out of the pull request body, command and last line apart', () => {
-    expect(testLine('Test: pluto-run -- uv run pytest -q tests/ -> 36 passed in 41s'))
-      .toEqual({ line: 'Test: pluto-run -- uv run pytest -q tests/ -> 36 passed in 41s',
-        command: 'pluto-run -- uv run pytest -q tests/', result: '36 passed in 41s' })
+    expect(testLine('Test: remote-build -- uv run pytest -q tests/ -> 36 passed in 41s'))
+      .toEqual({ line: 'Test: remote-build -- uv run pytest -q tests/ -> 36 passed in 41s',
+        command: 'remote-build -- uv run pytest -q tests/', result: '36 passed in 41s' })
     expect(testLine('Body\n\n> test: pnpm test -> 12 passed\n'))
       .toMatchObject({ command: 'pnpm test', result: '12 passed' })
     expect(testLine('I tested it locally and it works.')).toBeUndefined()
