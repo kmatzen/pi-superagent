@@ -52,6 +52,11 @@ export interface ExecutorOptions {
   /** The deployment owns git; the engine does not know a worktree exists. */
   worktreeFor(ticket: Ticket): string
   briefFor(ticket: Ticket, assignment: Assignment): string
+  /**
+   * Checked after the slot is won and before the worker starts. A returned string refuses the launch and is
+   * posted as the reason; it is the cheap start-of-run check that replaces a run ending in a credential wall.
+   */
+  preflight?(ticket: Ticket, assignment: Assignment): Promise<string | undefined> | string | undefined
   /** A router with no cap forks until the box dies. */
   maxConcurrent?: number
   /** True while a new worker must not start (the disk is nearly full): queued launches wait, running ones are untouched. */
@@ -61,7 +66,7 @@ export interface ExecutorOptions {
   renderInput(input: TicketInput): string | undefined
   slotPollMs?: number
   /** Every report the engine accepted, with who ended the run: the deployment tells the person. */
-  reported?(ticket: Ticket, assignmentId: string, origin: ReportOrigin, report: Filed & { pullRequests?: readonly string[] }): void
+  reported?(ticket: Ticket, assignmentId: string, origin: ReportOrigin, report: Filed & { pullRequests?: readonly string[]; branch?: string }): void
   /**
    * Every report that reached the executor and could not be filed, said once each: the worker's tool call
    * answers `reported` in the pane, the ticket records nothing, and a run that spoke to nobody is indistinguishable
@@ -179,6 +184,13 @@ export class PiExecutor {
       try {
         const current = this.options.stillWanted ? this.options.stillWanted(ticket, assignment) : ticket
         if (!current) return
+        // Checked before the worker exists: the one case where a run has nothing to discover is a credential that
+        // cannot read the repository at all, and it is knowable in one API call (agent-inbox#1304).
+        const refuse = await this.options.preflight?.(current, assignment)
+        if (refuse) {
+          this.file(current, assignment.id, 'launch', report('failed', refuse))
+          return
+        }
         const brief = this.options.briefFor(current, assignment)
         let sessionRef: WorkerSession | undefined
         const session = await this.launcher.launch({ ticket: current, assignment, brief, report: this.reporter(current, () => sessionRef) })
@@ -220,7 +232,7 @@ export class PiExecutor {
   // Bound to the session that owns the ticket: a report from a worker the domain has already replaced or
   // stopped is not a ticket write.
   private reporter(ticket: Ticket, own: () => WorkerSession | undefined): Reporter {
-    return (state, summary, question, origin = 'worker', pullRequests, wakeInMinutes, notes): ReportOutcome => {
+    return (state, summary, question, origin = 'worker', pullRequests, wakeInMinutes, notes, branch): ReportOutcome => {
       const live = this.live.get(ticket.id)
       if (!live || live.session.sessionId !== own()?.sessionId) {
         const reason = live ? 'its worker was replaced' : 'the ticket has no live worker'
@@ -232,13 +244,13 @@ export class PiExecutor {
         })
         return 'dropped'
       }
-      this.file(ticket, live.assignmentId, origin, report(state, summary, question), pullRequests, wakeInMinutes, notes)
+      this.file(ticket, live.assignmentId, origin, report(state, summary, question), pullRequests, wakeInMinutes, notes, branch)
       return 'recorded'
     }
   }
 
   private file(ticket: Ticket, assignmentId: string, origin: ReportOrigin, filed: Filed, pullRequests?: readonly string[],
-               wakeInMinutes?: number, notes?: string): void {
+               wakeInMinutes?: number, notes?: string, branch?: string): void {
     const followed = pullRequests?.length ? this.options.follow?.(ticket, pullRequests) ?? [] : []
     try {
       this.engine.report(ticket.id, filed)
@@ -258,7 +270,8 @@ export class PiExecutor {
     }
     const wakeAt = wakeInMinutes ? new Date(Date.now() + wakeInMinutes * 60_000).toISOString() : undefined
     this.options.reported?.(ticket, assignmentId, origin,
-      { ...filed, ...(followed.length ? { pullRequests: followed } : {}), ...(wakeAt ? { wakeAt } : {}), ...(notes ? { notes } : {}) })
+      { ...filed, ...(followed.length ? { pullRequests: followed } : {}), ...(wakeAt ? { wakeAt } : {}), ...(notes ? { notes } : {}),
+        ...(branch ? { branch } : {}) })
   }
 
   /** The one place `live` grows, so the cap checked here bounds every path that starts a worker. */

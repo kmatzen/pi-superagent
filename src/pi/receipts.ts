@@ -11,6 +11,10 @@ export interface ReportedRun {
   wakeAt?: string
   /** For the next worker on the ticket only: never part of a receipt. */
   notes?: string
+  /** The local branch holding committed work this worker's credential could not push. */
+  branch?: string
+  /** The ticket workspace that holds `branch`, so the receipt's push command is copy-paste. */
+  workspace?: string
 }
 
 const STILL_OPEN = 'The worker is still open: reply here to steer it, or close the issue to drop the ticket.'
@@ -40,6 +44,17 @@ function pullLines(urls: readonly string[], tracker?: string): string {
   return `\n\n**Pull requests, in merge order:**\n${urls.map((url, i) => `${i + 1}. ${url}`).join('\n')}`
     + (tracker ? `\n\nEach one's state, kept current: ${tracker}` : '')
 }
+
+/**
+ * The patch a person pushes. Measured 2026-12-01: five tickets ended "done, and someone with rights must push
+ * it" with no branch named on the issue, so the reader had to go hunting for the work (agent-inbox#1304).
+ */
+function patchLines(branch: string, workspace?: string): string {
+  const safe = branch.replace(/[`\s]/g, '').slice(0, 200)
+  if (!workspace) return `\n\n**Patch, ready for a person to push:** branch \`${safe}\` in this ticket's workspace.`
+  return `\n\n**Patch, ready for a person to push:** branch \`${safe}\` in \`${workspace}\`. One command: `
+    + `\`git -C ${workspace} push origin ${safe}\``
+}
 /**
  * The terminal end, said out loud. A `ready` report with no pull request ends the ticket in the engine and
  * left nothing to read on the issue: no merge to wait for, no door closed, so the board kept asking (measured
@@ -67,19 +82,20 @@ export function receiptText(thread: string, origin: ReportOrigin, run: ReportedR
       return `${thread}: the worker stopped without reporting a result.\n\n${STILL_OPEN}`
     case 'worker': {
       const pulls = run.pullRequests?.length ? pullLines(run.pullRequests, tracker) : ''
+      const patch = run.branch ? patchLines(run.branch, run.workspace) : ''
       const next = !run.wakeAt ? '' : checksPending
         ? `\n\nNext check: a fresh worker the moment its pull-request checks finish; a timed backstop looks at it at ${run.wakeAt.slice(11, 16)} UTC if nothing fires.`
         : `\n\nNext check: a fresh worker looks at it at ${run.wakeAt.slice(11, 16)} UTC.`
       if (run.state === 'blocked') {
-        return `${head}${pulls}\n\n${run.question ? `**Question:** ${run.question}\n\n` : ''}Reply here; the worker reads every comment.${next}`
+        return `${head}${pulls}${patch}\n\n${run.question ? `**Question:** ${run.question}\n\n` : ''}Reply here; the worker reads every comment.${next}`
       }
       // A person's paste gets the indefinite wording, not a clock: the wake is a re-check of the thread, and the
       // reply is what resumes the ticket (PR 28 `release-on-report`, PR 49 `wt/resume-on-person-reply`).
       if (run.state === 'waiting') return waitsOnPaste(run.summary)
-        ? `${pasteHead}${pulls}\n\n${PASTE_WAIT}`
-        : `${head}${pulls}${next}`
-      if (run.state === 'failed') return `${head}${pulls}\n\n${STILL_OPEN}`
-      if (run.state === 'ready' && !pulls) return `${head}\n\n${FINISHED}`
+        ? `${pasteHead}${pulls}${patch}\n\n${PASTE_WAIT}`
+        : `${head}${pulls}${patch}${next}`
+      if (run.state === 'failed') return `${head}${pulls}${patch}\n\n${STILL_OPEN}`
+      if (run.state === 'ready' && !pulls) return `${head}${patch}\n\n${FINISHED}`
       return run.state === 'ready' && pulls ? `${head}${pulls}\n\n${(run.pullRequests?.length ?? 0) > 1 ? IN_REVIEW_MANY : IN_REVIEW}` : `${head}${pulls}`
     }
   }

@@ -1,6 +1,7 @@
 /** The router's shared surface: config, the SDK seam, the worker brief, and the admissibility policy. */
 import { isListed } from './authors.ts'
 import { POST_STRUCTURE } from './firstpost.ts'
+import type { PullMode } from './push-access.ts'
 import type { Policy, SourceScope, Ticket } from '../core/index.ts'
 import type { GhOptions } from './gh-api.ts'
 
@@ -39,6 +40,14 @@ export interface RouterConfig {
    * that token instead of as the operator. Unset, the brief tells the worker it cannot push.
    */
   workerTokenFile?: string
+  /**
+   * `owner/repo=/path/token` entries (also `owner/*`, `*`): a per-repository worker credential that overrides
+   * `workerTokenFile` for the repositories it names. Nothing is exposed to a worker whose ticket targets a
+   * repository this list does not name.
+   */
+  workerTokenMap?: string
+  /** How the target repository is reached, from the preflight. Unset means the credential's own pull-request route. */
+  pullMode?: PullMode
   /** A JSON ledger of GPU job claims (`{ entries: [{ ref, session, expiresAt }] }`), handed to workers: a worker that
    *  still holds a claim must schedule a wake-up before it hands over. Unset, nothing is checked. */
   claimsFile?: string
@@ -233,24 +242,41 @@ export const briefFor = (ticket: Ticket, worktree: string): string => [
   'is not progress: when the mandate asks for code, write it; when it asks a question, report it.',
 ].join('\n')
 
-/** How work reaches a repository: a pull request the ticket then waits on. Work that changes no repository ends as before. */
-export const pullBrief = (closes?: string, canPush = true): string => canPush ? [
-  'If the request changes code or files in a GitHub repository, work in a git checkout inside your workspace on a new branch,',
-  'push it, and open a pull request with `gh pr create`, ready for review rather than a draft. Its body says what changed and',
-  `why${closes ? `, and ends with \`Closes ${closes}\` when merging it completes the request` : ''}. Report ready with pullRequests`,
-  'set to its URL: the ticket then waits for the pull request, comments and reviews on it come to you, and the ticket ends when',
-  'it is merged or closed. Do not comment on the pull request yourself. A request that changes no repository, such as a',
-  'question, an investigation or an operation, reports ready without one. When the work needs several pull requests,',
-  'in one repository or across several, list every one in pullRequests in the order a person should merge them: the issue',
-  'shows that order with each one\'s state, and when one merges you hear about it to make the follow-on change the rest need.',
-  'A review reaches you with its comments on the code numbered: answer every number, by changing the code or by saying',
-  'why not, and in ticket_report list each number with what you did. A comment left unanswered is the review not done.',
-].join('\n') : [
-  'If the request changes code or files, work in the git checkout inside your workspace on a new branch and commit it',
-  'there. This worker has no GitHub access, so do not try to push or open a pull request: report ready with `branch` set',
-  'to the branch name, and say in the summary that the commits are in the ticket workspace. A request that changes no',
-  'repository, such as a question, an investigation or an operation, reports ready as it is.',
-].join('\n')
+/**
+ * How work reaches its repository. `pull-request` is the normal route; `patch-and-receipt` is what the preflight
+ * selects when the credential reads the repository but cannot push (agent-inbox#1304); `no-github` is no credential.
+ */
+export const pullBrief = (closes?: string, mode: PullMode | boolean = 'pull-request'): string => {
+  const kind: PullMode | 'no-github' = mode === true ? 'pull-request' : mode === false ? 'no-github' : mode
+  if (kind === 'patch-and-receipt') return [
+    'Preflight checked your GitHub credential against the target repository: it can read that repository and commit to a',
+    'checkout of it, but it cannot push, and it cannot open a pull request. Do not spend the run discovering this at the end.',
+    'So scope the work as a patch and a receipt, and finish it: work in the git checkout inside your workspace on a new',
+    'branch, commit the change there, and report ready with `branch` set to that branch name. A person with rights pushes it,',
+    'so the receipt must make that a single command: name the workspace path, the branch, and the exact',
+    '`git -C <workspace> push origin <branch>` to run. Put what changed and why in the commit message, since the patch',
+    'travels with no pull request to explain it. Say in the summary that a human pushes, so the ask is unmistakable.',
+    'A request that changes no repository, such as a question, an investigation or an operation, reports ready as it is.',
+  ].join('\n')
+  if (kind === 'no-github') return [
+    'If the request changes code or files, work in the git checkout inside your workspace on a new branch and commit it',
+    'there. This worker has no GitHub access, so do not try to push or open a pull request: report ready with `branch` set',
+    'to the branch name, and say in the summary that the commits are in the ticket workspace. A request that changes no',
+    'repository, such as a question, an investigation or an operation, reports ready as it is.',
+  ].join('\n')
+  return [
+    'If the request changes code or files in a GitHub repository, work in a git checkout inside your workspace on a new branch,',
+    'push it, and open a pull request with `gh pr create`, ready for review rather than a draft. Its body says what changed and',
+    `why${closes ? `, and ends with \`Closes ${closes}\` when merging it completes the request` : ''}. Report ready with pullRequests`,
+    'set to its URL: the ticket then waits for the pull request, comments and reviews on it come to you, and the ticket ends when',
+    'it is merged or closed. Do not comment on the pull request yourself. A request that changes no repository, such as a',
+    'question, an investigation or an operation, reports ready without one. When the work needs several pull requests,',
+    'in one repository or across several, list every one in pullRequests in the order a person should merge them: the issue',
+    'shows that order with each one\'s state, and when one merges you hear about it to make the follow-on change the rest need.',
+    'A review reaches you with its comments on the code numbered: answer every number, by changing the code or by saying',
+    'why not, and in ticket_report list each number with what you did. A comment left unanswered is the review not done.',
+  ].join('\n')
+}
 
 export function policyOf(config: RouterConfig): Policy {
   return {
