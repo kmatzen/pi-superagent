@@ -610,7 +610,15 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     assessor,
     // The engine's record, not the judge tool's call: a memo-answered eval decides work and reaches no tool,
     // and a watchdog keyed on the tool alone alarms on a fleet that is deciding fine.
-    emit: event => { if (event.type === 'decision.recorded') noteDecision(event.data.kind) },
+    emit: event => {
+      if (event.type !== 'decision.recorded') return
+      noteDecision(event.data.kind)
+      // Every ignore in the domain ends here, so this one line is where gate, memo and judge skips all become explainable.
+      if (event.data.kind === 'ignore') {
+        log.line('info', 'thread.ignored', { thread: event.data.threadKey, decision: event.data.decisionId,
+          reason: event.data.reason.map(r => r.code).join(','), why: event.data.why })
+      }
+    },
     executor: {
       start: (ticket, assignment) => afterCommit('start', async () => {
         // A poll can launch the assignment before this callback, and a crash can already have replaced it.
@@ -1350,7 +1358,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       if (owner) {
         log.line('warn', 'eval.accept_overruled', { eval: a.evalId, thread, ticket: owner.id })
         a.kind = 'ignore' as AssessmentOutcome['kind']
-        a.reason = `${thread} already has open ticket ${owner.id}; its worker gets this thread's messages`
+        a.reason = { code: 'threadHasTicket', values: { thread, ticket: owner.id } } as unknown as string
       }
       // The one post with no writing rule: 99 of the newest 239 router posts stored zero newlines, all of them
       // acknowledgements (#1005). Past the gate's refusals the first post is composed from the accept's own fields.
@@ -1370,7 +1378,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       }
       assessor.decide(a.evalId, a as unknown as AssessmentOutcome)
       ackRefusals.delete(a.evalId)
-      log.line('info', 'eval.decided', { eval: a.evalId, kind: a.kind, reason: (a.reason ?? '').slice(0, 300) })
+      log.line('info', 'eval.decided', { eval: a.evalId, kind: a.kind, reason: reasonText(a.reason as unknown as Reason).slice(0, 300) })
       return text(`decided ${a.kind}`)
     },
   }

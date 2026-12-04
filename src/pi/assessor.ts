@@ -1,6 +1,6 @@
 /** The Assessor port: renders each Candidate and sends it to the judge, one at a time; the judge's
  *  `ticket_decide` call brings the answer back. */
-import { UserError, type Assessor, type AssessmentOutcome, type Candidate, type Engine } from '../core/index.ts'
+import { UserError, reasonText, type Assessor, type AssessmentOutcome, type Candidate, type Engine, type Reason } from '../core/index.ts'
 import { ACK_FORMAT } from './firstpost.ts'
 import { threadUrl } from './pulls.ts'
 
@@ -25,6 +25,9 @@ export interface AssessorOptions {
 
 /** What a judge sees is the trigger set and the strength; that is what an answer belongs to. */
 export const memoKey = (c: Candidate): string => `${[...c.triggers].map(t => t.id).sort().join('|')}|${c.strength}`
+
+/** A memo skip names both that no assessment ran and the words the assessment that ran gave, so the skip is explainable. */
+export const memoReason = (seen: string): Reason => ({ code: 'ignoredFromMemo', values: { reason: seen } })
 
 export const renderCandidate = (c: Candidate): string => [
   `Assess eval ${c.evalId} (policy ${c.policyVersion}, ${c.strength}).`,
@@ -83,7 +86,7 @@ export class SessionAssessor implements Assessor {
       // set in a loop, and a loop must cost no model turn.
       this.engine().candidateDelivered(candidate.evalId)
       const trigger = candidate.triggers[0]
-      if (trigger) queueMicrotask(() => { try { this.engine().decide(trigger.id, { kind: 'ignore', reason: seen, evalId: candidate.evalId }) } catch { /* the engine moved on; its next ask stands */ } })
+      if (trigger) queueMicrotask(() => { try { this.engine().decide(trigger.id, { kind: 'ignore', reason: memoReason(seen), evalId: candidate.evalId }) } catch { /* the engine moved on; its next ask stands */ } })
       return
     }
     this.pending.set(candidate.evalId, candidate)
@@ -128,7 +131,7 @@ export class SessionAssessor implements Assessor {
     if (!candidate) throw new UserError('evalFinished', { eval: evalId })
     const trigger = candidate.triggers[0]
     if (!trigger) throw new UserError('notAdmissible', { reason: 'this eval carries no trigger' })
-    if (this.options.memo && outcome.kind === 'ignore') this.options.memo.set(memoKey(candidate), typeof outcome.reason === 'string' ? outcome.reason : 'the same triggers were ignored before')
+    if (this.options.memo && outcome.kind === 'ignore') this.options.memo.set(memoKey(candidate), reasonText(outcome.reason))
     // The answer is spent whether the engine takes it or refuses it; rethrow the refusal, free the slot on the way out.
     try {
       this.engine().decide(trigger.id, { ...outcome, evalId })

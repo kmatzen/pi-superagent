@@ -22,6 +22,10 @@ export const REASONS = {
   directionUnsettled: 'Implementation intent or target direction is not established, or a product/design decision is still required',
   noRuleMatched: 'No enabled admission rule matched',
   ignoredFromCard: 'Ignored from its card, without a rule assessment',
+  /** The assessor answered from its own record of these triggers, so no model turn ran; `{reason}` is why it said so first. */
+  ignoredFromMemo: 'Ignored on the answer already given for these triggers, with no new assessment: {reason}',
+  /** A judge's accept became an ignore because the Thread's open ticket owns its messages. */
+  threadHasTicket: '{thread} already has open ticket {ticket}: its worker gets this thread\'s messages',
   observed: 'Observe mode: would accept ({text})',
 } as const
 export type ReasonCode = keyof typeof REASONS

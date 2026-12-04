@@ -88,7 +88,8 @@ export interface DomainEvents {
   /** The ready sweep asked the judge about an idle open ask: `passed` is each issue it ranked over, with the rule. */
   'trigger.swept': { triggerId: string; threadKey: string; passed: { thread: string; reason: string }[] }
   'eval.started': { evalId: string; threadKey: string; triggerIds: string[]; strength: Strength }
-  'decision.recorded': { decisionId: string; kind: DecisionKind; threadKey: string }
+  /** `reason` is why the Eval ended as it did, by code; `why` is the same reasons in words, so a skipped Thread is explainable from the log line alone. */
+  'decision.recorded': { decisionId: string; kind: DecisionKind; threadKey: string; reason: Reason[]; why: string }
   'ticket.created': { ticketId: string; decisionId: string; strength: Strength }
   'ticket.resumed': { ticketId: string; triggerId: string }
   /** The router's own wake-up came due and called a fresh worker onto the ticket it parked (agent-inbox#1127). */

@@ -4,7 +4,7 @@ import { UserError } from './errors.ts'
 import { liveTicket, threadKey } from './model.ts'
 import type { Decision, DecisionKind, Evaluation, Mandate, MandateBasis, Strength, Thread, Trigger } from './model.ts'
 import type { AssessmentOutcome, Candidate, Policy } from './ports.ts'
-import { said, type Reason } from './reasons.ts'
+import { said, reasonText, type Reason } from './reasons.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Tickets } from './tickets.ts'
 
@@ -343,7 +343,8 @@ export class Evals extends EnginePart {
       const disposition = this.repo.triggers.disposition(id) ?? { fanout: [], at }
       this.repo.triggers.saveDisposition(id, { ...disposition, evalId: evaluation.id, decisionId: decision.id })
     }
-    this.emit('decision.recorded', { decisionId: decision.id, kind: decision.kind, threadKey: thread.key })
+    this.emit('decision.recorded', { decisionId: decision.id, kind: decision.kind, threadKey: thread.key,
+      reason: decision.reason, why: reasonText(decision.reason) })
     return decision
   }
 }
