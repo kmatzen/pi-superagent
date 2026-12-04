@@ -120,6 +120,25 @@ describe('PiExecutor', () => {
       expect(f.sessions[0]!.disposed).toBe(0)
     })
 
+    it('lets a woken run take its slot back past the cap, which is the cost the lease accepts', async () => {
+      const f = fixture({ maxConcurrent: 1, slotPollMs: 5 })
+      f.executor.start(ticket({ id: 'T1' }), assignment('A1'))
+      await f.executor.idle()
+      vi.useFakeTimers()
+      vi.setSystemTime(Date.parse(f.executor.workers()[0]!.lastEventAt) + 20 * 60_000)
+      expect(f.executor.lease(20).map(w => w.ticketId)).toEqual(['T1'])
+      // #192: this is the outage the lease was filed for, so pin the queue passing a silent run in the same test.
+      f.executor.start(ticket({ id: 'T2' }), assignment('A2'))
+      await vi.advanceTimersByTimeAsync(10)
+      expect(f.executor.running, 'the freed slot launched the next ask').toBe(1)
+      // The gate bounds launches, not a run resuming its own work, so a wake is allowed past the cap.
+      f.sessions[0]!.emit({ type: 'turnStarted' })
+      expect(f.executor.running, 'the accepted cost: a run resuming its own work is not a launch').toBe(2)
+      expect(f.executor.running, 'and it is above the cap, on purpose').toBeGreaterThan(f.executor.capacity)
+      expect(f.sessions[1]!.disposed, 'the worker that holds the slot is untouched by the wake').toBe(0)
+      expect(f.sessions[0]!.disposed, 'and so is the woken one').toBe(0)
+    })
+
     it('does nothing when the lease is switched off', async () => {
       const f = await silentFor(60)
       expect(f.executor.lease(0)).toEqual([])

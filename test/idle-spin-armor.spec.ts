@@ -33,7 +33,8 @@ function fakePi(): FakePi {
 interface Spy { prompts: string[]; report: ((args: Record<string, unknown>) => unknown) | undefined; disposed: boolean;
   events: Array<(event: { type: string; effects?: boolean; reasoning?: string }) => void> }
 
-function fixture(options: { maxConcurrent?: number; workerIdleParkMinutes?: number; workerSpinTurns?: number } = {}) {
+function fixture(options: { maxConcurrent?: number; workerIdleParkMinutes?: number; workerSpinTurns?: number;
+                          workerLeaseMinutes?: number } = {}) {
   const dir = tmp()
   const feed: { issues: IssueState[]; comments: IssueComment[]; posts: Array<{ issue: number; body: string }> } =
     { issues: [], comments: [], posts: [] }
@@ -59,6 +60,7 @@ function fixture(options: { maxConcurrent?: number; workerIdleParkMinutes?: numb
     ...(options.maxConcurrent === undefined ? {} : { maxConcurrent: options.maxConcurrent }),
     ...(options.workerIdleParkMinutes === undefined ? {} : { workerIdleParkMinutes: options.workerIdleParkMinutes }),
     ...(options.workerSpinTurns === undefined ? {} : { workerSpinTurns: options.workerSpinTurns }),
+    ...(options.workerLeaseMinutes === undefined ? {} : { workerLeaseMinutes: options.workerLeaseMinutes }),
   }
   const workers: Spy[] = []
   const judge: Spy = { prompts: [], report: undefined, disposed: false, events: [] }
@@ -120,6 +122,28 @@ describe('idle slot reclamation (agent-inbox#1085)', () => {
     expect(f.receipts('101'), 'the parked ticket is told its worker ran dry').toContain('ran dry')
     expect(f.trail()).toMatch(/worker\.idle_parked/)
     expect(f.trail(), 'parking ends the assignment `released`: the state a thread comment wakes').toMatch(/worker\.released/)
+  }, 20000)
+})
+
+// pi-superagent#192: four silent `busy: true` runs held `running=4 cap=4`, the shape the parked-worker rule cannot see.
+describe('the slot lease (pi-superagent#192)', () => {
+  it('takes a silent run\'s slot for the queued ask, keeps the worker, and reads the report it files late', async () => {
+    const f = fixture({ maxConcurrent: 1, workerLeaseMinutes: 0.02 })
+    f.addComment('111', 'octocat', 'first ask')
+    f.addComment('112', 'octocat', 'second ask', '2026-11-28T09:01:00Z')
+    await f.running.tick(); await settle(); expect(f.accept()).toBe(true)
+    await f.running.tick(); await settle(); expect(f.accept()).toBe(true)
+    await until(() => f.workers.length === 1)
+    expect(f.running.load().running, 'the cap is one, so the first worker fills it').toBe(1)
+    // No `agent_settled` here: the run is silent mid-turn, the shape that shut the lane.
+    await new Promise(resolve => setTimeout(resolve, 1600))
+    await until(() => f.workers.length === 2)
+    expect(f.workers[1]!.prompts[0], 'the leased slot goes to the queued ask').toContain('#112')
+    expect(f.workers[0]!.disposed, 'the leased worker keeps its session, tab, and subscription').toBe(false)
+    expect(f.trail()).toMatch(/worker\.leased/)
+    expect(f.trail(), 'and nothing releases it: a released worker\'s late report is the 2026-11-11 loss').not.toMatch(/worker\.released/)
+    f.workers[0]!.report!({ state: 'ready', summary: 'shipped it while my slot was leased' })
+    await until(() => f.receipts('111').includes('shipped it while my slot was leased'))
   }, 20000)
 })
 
