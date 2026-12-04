@@ -491,3 +491,24 @@ describe('the worker role', () => {
     f.emit('session_shutdown')
   })
 })
+
+describe('the report judge in the worker role', () => {
+  it('holds a report while the page is read, and delivers it at settle when the worker stops trying', async () => {
+    const dir = tmp()
+    const f = fakePi()
+    workerRole(f.pi, {
+      PI_SUPERAGENT_ROLE: 'worker', PI_SUPERAGENT_WORKER_DIR: dir, PI_SUPERAGENT_HOME_REPO: 'o/r',
+      PI_SUPERAGENT_ISSUE: '7',
+    }, 50, 1000, { judge: () => Promise.resolve({ enough: false, missing: ['what you changed'] }) })
+    const draft = { state: 'ready', summary: 'The build is faster now.' }
+    const first = (f.emit('tool_call', { toolName: 'ticket_report', input: draft }).find(r => r) ?? {}) as { block?: boolean; reason?: string }
+    expect(first.block, 'the first call is held while the judge reads').toBe(true)
+    expect(first.reason).toContain('reading the issue page')
+    await until(() => lines(join(dir, 'judge.jsonl')).length > 0)
+    f.emit('agent_settled')
+    const reports = lines(join(dir, 'reports.jsonl'))
+    expect(reports.length, 'a worker that ends its turn mid-hold does not lose the report').toBe(1)
+    expect(String(reports[0]?.summary)).toContain('The build is faster now.')
+    expect(lines(join(dir, 'judge.jsonl')).at(-1)?.verdict).toBe('delivered_at_settle')
+  })
+})
