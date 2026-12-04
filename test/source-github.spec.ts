@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { GithubSource, REPLY_MARKER, commentTriggerId, type GithubApi, type IngestSurface, type IssueComment, type IssueState, type PrReview } from '../src/pi/source-github.ts'
+import { askSignature } from '../src/core/index.ts'
 
 // Dates live one hour back from the run: a cold start reads a day, and pinned fixture dates expire.
 const HOUR = 3_600_000
@@ -337,6 +338,25 @@ describe('GithubSource', () => {
     const second = await source.poll()
     expect([...first, ...second].map(tr => tr.id)).toEqual([
       expect.stringMatching(/^github:#214:grant:\w+:assignment-1$/), expect.stringMatching(/^github:#214:grant:\w+:assignment-2$/)])
+    // The source's own rule fires both; they ask for one thing, which is why Intake, not the source, drops the copy.
+    expect(askSignature(second[0]!)).toBe(askSignature(first[0]!))
+  })
+
+  it('a grant of an issue its own receipt comment moved is a new id carrying the same ask', async () => {
+    // The request id hashes `updated_at`, and the router's receipt on the issue moves it: measured 2026-12-04, that
+    // is how one board ask reached the judge four times in 56 minutes.
+    const issues = [issue({ issue: 214, title: 'Keep the panel green' })]
+    const f = fixture([], issues)
+    f.store.set('source:github:o/r:issues', ['#214'])
+    const names = ['grant-1', 'grant-2']
+    const source = new GithubSource(f.api, { repo: 'o/r', self: 'superagent[bot]', regrant: () => names.shift() ?? false }, f.store)
+    source.bootstrap()
+    const first = (await source.poll())[0]!
+    issues[0] = { ...issues[0]!, updatedAt: new Date(Date.now() + HOUR).toISOString() }
+    const second = (await source.poll())[0]!
+    expect(second.id, 'the id moved with the issue').not.toBe(first.id)
+    expect(second.text, 'and nothing else moved').toBe(first.text)
+    expect(askSignature(second)).toBe(askSignature(first))
   })
 
   it('every open issue is standing work, whatever its title or author; a bot\'s issue is not', async () => {
