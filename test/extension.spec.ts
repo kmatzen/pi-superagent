@@ -2484,6 +2484,19 @@ describe('the state a router start leaves behind', () => {
     expect(configFrom({ ...base, PI_SUPERAGENT_MIN_FREE_GB: '30' })?.minFreeGb).toBe(30)
     expect(configFrom(base)?.minFreeGb, 'unset keeps the measured floor').toBeUndefined()
   })
+
+  it('takes the lease\'s declared disable: PI_SUPERAGENT_WORKER_LEASE_MINUTES=0 turns the rule off, it does not refuse the start (pi-superagent#192)', () => {
+    const base = { PI_SUPERAGENT_ROLE: 'router', PI_SUPERAGENT_GITHUB_REPO: 'o/r', PI_SUPERAGENT_STATE: '/s', PI_SUPERAGENT_WORKTREES: '/w' }
+    // `config.example.env` and `RouterConfig` both sell `0 disables` as the rollback for a rule whose accepted
+    // cost is `running` over `cap`. Read as a positive number that 0 threw, so the one lever for a shipped lease
+    // was a router that refused to boot — and the watchdog restarts into the same config.env every time.
+    expect(configFrom({ ...base, PI_SUPERAGENT_WORKER_LEASE_MINUTES: '0' })?.workerLeaseMinutes).toBe(0)
+    expect(configFrom({ ...base, PI_SUPERAGENT_WORKER_LEASE_MINUTES: '45' })?.workerLeaseMinutes).toBe(45)
+    expect(configFrom(base)?.workerLeaseMinutes, 'unset leaves the tick\'s own 20-minute default').toBeUndefined()
+    // A broken clock is still refused: the fleet reads the number it booted with, and 0 is a choice.
+    expect(() => configFrom({ ...base, PI_SUPERAGENT_WORKER_LEASE_MINUTES: 'twenty' })).toThrow(/PI_SUPERAGENT_WORKER_LEASE_MINUTES/)
+    expect(() => configFrom({ ...base, PI_SUPERAGENT_WORKER_LEASE_MINUTES: '-5' })).toThrow(/PI_SUPERAGENT_WORKER_LEASE_MINUTES/)
+  })
 })
 
 describe('the sweep of settled checkouts', () => {

@@ -3302,6 +3302,19 @@ function positiveNumber(name: string, raw: string | undefined): number | undefin
   return value
 }
 
+/**
+ * The same refusal for a knob whose `0` is a setting and not a typo. `config.example.env` sells the lease's
+ * rollback as `PI_SUPERAGENT_WORKER_LEASE_MINUTES=0`, and read with `positiveNumber` that line refused the
+ * start: the lever an operator reaches for to turn a shipped rule off was the one lever that stopped the
+ * router booting at all. Garbage and negatives still fail — a broken clock is the reason for the refusal.
+ */
+function zeroableNumber(name: string, raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined
+  const value = Number(raw)
+  if (!Number.isFinite(value) || value < 0) throw new Error(`${name} must be a positive number, 0 to disable, got "${raw}"`)
+  return value
+}
+
 /** A session is the router only when the start script says so; for every other session this is null. */
 export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   if (env.PI_SUPERAGENT_ROLE !== 'router') return null
@@ -3330,7 +3343,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const claimsFile = env.PI_SUPERAGENT_CLAIMS_FILE?.trim()
   const workerStartMs = positiveNumber('PI_SUPERAGENT_WORKER_START_MS', env.PI_SUPERAGENT_WORKER_START_MS)
   const workerQuietMinutes = positiveNumber('PI_SUPERAGENT_WORKER_QUIET_MINUTES', env.PI_SUPERAGENT_WORKER_QUIET_MINUTES)
-  const workerLeaseMinutes = positiveNumber('PI_SUPERAGENT_WORKER_LEASE_MINUTES', env.PI_SUPERAGENT_WORKER_LEASE_MINUTES)
+  const workerLeaseMinutes = zeroableNumber('PI_SUPERAGENT_WORKER_LEASE_MINUTES', env.PI_SUPERAGENT_WORKER_LEASE_MINUTES)
   const deadlineHours = positiveNumber('PI_SUPERAGENT_WORKER_DEADLINE_HOURS', env.PI_SUPERAGENT_WORKER_DEADLINE_HOURS)
   const idleParkMinutes = positiveNumber('PI_SUPERAGENT_WORKER_IDLE_PARK_MINUTES', env.PI_SUPERAGENT_WORKER_IDLE_PARK_MINUTES)
   const wakeDefaultHours = positiveNumber('PI_SUPERAGENT_WAKE_DEFAULT_HOURS', env.PI_SUPERAGENT_WAKE_DEFAULT_HOURS)
