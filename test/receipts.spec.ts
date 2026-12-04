@@ -9,6 +9,30 @@ describe('what the thread reads when a run ends', () => {
       .toMatch(/\*\*Question:\*\* Stop it\?[\s\S]*Next check: a fresh worker looks at it at 20:15 UTC\./)
   })
 
+  it('a report that waits on a person\'s paste waits forever, and names the reply as what starts the work again', () => {
+    // agent-inbox#1321, from the operator's words on #448: "we can't keep doing this thing where you're only
+    // watching for a few minutes. You need to let me paste the token and then you can come back."
+    const run = {
+      state: 'waiting',
+      summary: 'Sign in with the link below and paste the address you land on here within two minutes; '
+        + 'a watcher catches it fast. The watcher polls this issue every 10 seconds; it runs until 06:40 UTC.',
+      wakeAt: '2026-11-12T20:15:00.000Z',
+    }
+    const text = receiptText('#448', 'worker', run)
+    expect(text, 'the clock a person cannot meet from another room is gone').not.toMatch(/within (a few|\d+|one|two|three|four|five|six|ten|fifteen|thirty|sixty)\s*(minutes?|mins?|seconds?|hours?)/i)
+    expect(text).not.toMatch(/Next check: a fresh worker looks at it at/)
+    expect(text, 'it says the wait has no end the person must beat').toMatch(/accepted at any hour[\s\S]*does not run out/)
+    expect(text, 'and names the reply, not the watcher, as the trigger').toMatch(/your reply is what starts the work again/)
+    expect(text, 'the watcher stays, as the fast path only').toMatch(/fast path/)
+    expect(text.startsWith('#448 waiting: Sign in with the link below'), text).toBe(true)
+  })
+
+  it('a waiting report that waits on a build keeps the appointment it asked for, clock and all', () => {
+    const text = receiptText('#145', 'worker', { state: 'waiting', summary: 'the build runs; results within 20 minutes', wakeAt: '2026-11-12T20:15:00.000Z' })
+    expect(text).toContain('results within 20 minutes')
+    expect(text).toContain('Next check: a fresh worker looks at it at 20:15 UTC.')
+  })
+
   it('a ticket whose CI the router can watch is woken by the checks, so the timer is only the backstop', () => {
     const waiting = { state: 'waiting', summary: 'pushed, waiting on CI', wakeAt: '2026-11-12T20:15:00.000Z' }
     const text = receiptText('#145', 'worker', waiting, false, undefined, true)

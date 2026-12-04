@@ -14,6 +14,8 @@ export interface RouterConfig {
   sdkPath?: string
   maxConcurrent?: number
   workerQuietMinutes?: number
+  /** Give a run's slot back to the lane after this much silence, keeping the worker alive. 0 disables. */
+  workerLeaseMinutes?: number
   /** Settled checkouts to keep at startup, newest first. Measured: each one is about 570 MB. */
   keepWorktrees?: number
   /** GB cap for the work root; settled checkouts over it are swept oldest-first. Default 200. */

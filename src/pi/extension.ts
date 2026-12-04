@@ -1252,6 +1252,10 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
             ...(cfg.allowDelegation ? { PI_SUPERAGENT_ALLOW_DELEGATION: '1' } : {}),
             // The board's repository, whose issues only the router closes: the worker role refuses a closing keyword for one.
             ...(cfg.githubRepo ? { PI_SUPERAGENT_HOME_REPO: cfg.githubRepo } : {}),
+            // The judge reads the ticket's own page, so it needs the number the router already knows. A
+            // number scraped from the mandate text can belong to another ticket the mandate quotes.
+            ...((channel?.address as { issue?: string } | undefined)?.issue && channel?.source === 'github'
+              ? { PI_SUPERAGENT_ISSUE: (channel.address as { issue: string }).issue } : {}),
             ...(cfg.claimsFile ? { PI_SUPERAGENT_CLAIMS_FILE: cfg.claimsFile } : {}),
             ...(limitBin ? { PATH: `${limitBin}:${process.env.PATH ?? ''}` } : {}),
             // Scratch on the big disk, swept with the ticket: /tmp here is a 512 MB tmpfs that workers filled (2026-11-18).
@@ -1697,6 +1701,13 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
           + 'What it was reasoning about last:\n\n'
           + (spin.reasoning ? spin.reasoning.split('\n').map(line => `> ${line}`).join('\n') : '> (it emitted no text to quote)')
           + '\n\nThe workspace and every change in it are kept. Comment here to redirect it.' })
+    }
+    // The lease takes the slot, not the worker: a run silent this long leaves the lane, keeps its session, and
+    // reclaims the slot on its next event, so the queue drains behind a worker a person has not answered.
+    for (const leased of executor.lease(cfg.workerLeaseMinutes ?? 20)) {
+      log.line('info', 'worker.leased', {
+        ticket: leased.ticketId, agent: leased.watch, quietMinutes: Math.round(leased.quietSeconds / 60),
+      })
     }
     outbox.flush()
     // The disk floor is checked every beat, and swept only when breached: the startup pass only runs at startup.
@@ -2909,6 +2920,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const claimsFile = env.PI_SUPERAGENT_CLAIMS_FILE?.trim()
   const workerStartMs = positiveNumber('PI_SUPERAGENT_WORKER_START_MS', env.PI_SUPERAGENT_WORKER_START_MS)
   const workerQuietMinutes = positiveNumber('PI_SUPERAGENT_WORKER_QUIET_MINUTES', env.PI_SUPERAGENT_WORKER_QUIET_MINUTES)
+  const workerLeaseMinutes = positiveNumber('PI_SUPERAGENT_WORKER_LEASE_MINUTES', env.PI_SUPERAGENT_WORKER_LEASE_MINUTES)
   const deadlineHours = positiveNumber('PI_SUPERAGENT_WORKER_DEADLINE_HOURS', env.PI_SUPERAGENT_WORKER_DEADLINE_HOURS)
   const idleParkMinutes = positiveNumber('PI_SUPERAGENT_WORKER_IDLE_PARK_MINUTES', env.PI_SUPERAGENT_WORKER_IDLE_PARK_MINUTES)
   const wakeDefaultHours = positiveNumber('PI_SUPERAGENT_WAKE_DEFAULT_HOURS', env.PI_SUPERAGENT_WAKE_DEFAULT_HOURS)
@@ -2952,6 +2964,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(judgeStallReportMs === undefined ? {} : { judgeStallReportMs }),
     ...(alertIssue === undefined ? {} : { alertIssue: Math.floor(alertIssue) }),
     ...(workerQuietMinutes === undefined ? {} : { workerQuietMinutes }),
+    ...(workerLeaseMinutes === undefined ? {} : { workerLeaseMinutes }),
     ...(deadlineHours === undefined ? {} : { workerDeadlineHours: deadlineHours }),
     ...(idleParkMinutes === undefined ? {} : { workerIdleParkMinutes: idleParkMinutes }),
     ...(wakeDefaultHours === undefined ? {} : { wakeDefaultHours }),
