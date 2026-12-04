@@ -1833,6 +1833,43 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     log.line('warn', 'disk.low', { ...d, workRoot: cfg.worktreeRoot })
     reportLowDisk(d)
   })
+  // `disk.low` names the box, never a job, and a sweep may not take a running job's files: measure each running folder so the size reaches the ticket that grew it. (agent-inbox#1414)
+  const folderWatchMs = cfg.folderWatchMs ?? FOLDER_WATCH_DEFAULT_MS
+  const sayFolderGrowth = folderGrowthWarner(cfg.folderWarnEveryMs ?? folderWatchMs, growth => {
+    log.line('warn', 'disk.folder_growth', {
+      ...growth, folderMb: Math.round(growth.bytes / 1024 ** 2), grewMb: Math.round(growth.grewBytes / 1024 ** 2),
+      workRoot: cfg.worktreeRoot,
+    })
+    const channel = repos.tickets.get(growth.job)?.channels[0]
+    if (!channel) return
+    const at = (deps.now ? deps.now() : new Date().toISOString()).slice(0, 16)
+    outbox.send({
+      id: `folder:${growth.job}:${at}`, channel, kind: 'notice', ticketId: growth.job,
+      text: `**This job's working folder is what took the box under its free-space floor.**\n\n` +
+        `- ${growth.detail.charAt(0).toUpperCase()}${growth.detail.slice(1)}.\n`
+        + '- The router sweeps settled checkouts, per-ticket scratch and the shared caches; it never deletes a '
+        + 'running job\'s files, so this growth stops when someone moves big output outside the workspace (a '
+        + 'remote build, a path outside the checkout) and deletes what the run no longer reads.\n'
+        + '- `engine.log` carries this as `disk.folder_growth`, and `superagent status` shows the free space.',
+    })
+  })
+  let watchingFolders = false
+  let lastFolderWatch = 0
+  const watchFolders = async (floorBytes: number, free: number): Promise<void> => {
+    if (watchingFolders) return
+    watchingFolders = true
+    try {
+      const sizeOf = deps.sizeOf ?? dirBytes
+      const samples = new Map<string, FolderSample>()
+      for (const job of liveTickets()) {
+        const dir = join(cfg.worktreeRoot, job)
+        if (existsSync(dir)) samples.set(job, { bytes: await sizeOf(dir), free })
+      }
+      sayFolderGrowth(samples, floorBytes)
+    } catch (error) {
+      log.line('warn', 'disk.folder_watch_failed', { error: String(error).slice(0, 200) })
+    } finally { watchingFolders = false }
+  }
   // One statfs per beat. Below half the floor no new worker starts: on 2026-11-18 the box reached 0 bytes with 8
   // workers running and 68 queued, and every launch is a clone plus an install. Launches resume once a sweep frees it.
   const checkDisk = async (): Promise<void> => {
@@ -1841,6 +1878,11 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     const free = await freeBytesOf(cfg.worktreeRoot)
     diskState = diskHealth(free, min, (deps.now ? deps.now() : new Date().toISOString()))
     if (diskState) sayDiskLow(diskState)
+    // Off the beat, and on its own window: one cold `du` took 30 s and held the whole pass (2026-11-13).
+    if (Date.now() - lastFolderWatch >= folderWatchMs) {
+      lastFolderWatch = Date.now()
+      void watchFolders(min, free)
+    }
     const critical = free < min / 2
     if (critical !== diskCritical) {
       diskCritical = critical
@@ -2311,6 +2353,9 @@ export function diskHealth(free: number, floorBytes: number, at = new Date().toI
  *  and a report file lands as 0 bytes, which wedged the fleet for 8 hours. */
 export const MIN_FREE_DEFAULT_GB = 20
 
+/** The window between folder readings, in ms: a `du` per running job, so not every beat. */
+export const FOLDER_WATCH_DEFAULT_MS = 5 * 60_000
+
 /** Free bytes this process can write: `bavail`, not `bfree` — the reserved blocks are not ours. An unreadable
  *  path answers Infinity, because deleting files on a number you could not read is the wrong way to fail. */
 export const freeBytesOf = async (path: string): Promise<number> => {
@@ -2331,6 +2376,89 @@ export function diskLowEmitter(everyMs: number, emit: (d: DiskHealth) => void, n
     last = now()
     emit(d)
     return true
+  }
+}
+
+/** Read in one pass: the rule below weighs the folder's growth against the free-space drop in this same reading. */
+export interface FolderSample {
+  bytes: number
+  free: number
+}
+
+export interface FolderGrowth {
+  /** The job identifier: the ticket, which is also the folder's name under the work root. */
+  job: string
+  /** Both sizes in bytes, where every disk knob in this file is in GB. */
+  bytes: number
+  grewBytes: number
+  freeGb: number
+  floorGb: number
+  /** Preworded, so `engine.log` and the ticket comment quote a person the same numbers. */
+  detail: string
+}
+
+const GiB = 1024 ** 3
+/** One decimal: `diskHealth` rounds to whole GB, and a 900 MB folder must not read as "0 GB" beside it. */
+const gbText = (bytes: number): string => `${Math.round(bytes / GiB * 10) / 10} GB`
+
+export function folderGrowthWarnings(
+  previous: ReadonlyMap<string, FolderSample>,
+  samples: ReadonlyMap<string, FolderSample>,
+  floorBytes: number,
+): FolderGrowth[] {
+  if (!(floorBytes > 0)) return []
+  const grew: { job: string; bytes: number; grewBytes: number; free: number; bar: number }[] = []
+  for (const [job, now] of samples) {
+    const was = previous.get(job)
+    // A job with no previous reading is a baseline, not a growth: a router restart re-baselines every job.
+    if (!was) continue
+    const grewBytes = now.bytes - was.bytes
+    // An unreadable filesystem reads `free: Infinity` (see `freeBytesOf`) and is under no floor.
+    if (!(grewBytes > 0) || !(now.free < floorBytes)) continue
+    const shortfall = floorBytes - now.free
+    const dropped = was.free - now.free
+    const bar = Number.isFinite(dropped) && dropped > 0 ? Math.min(shortfall, dropped) : shortfall
+    grew.push({ job, bytes: now.bytes, grewBytes, free: now.free, bar })
+  }
+  if (!grew.length) return []
+  // Summed across the running folders: two jobs that grew 6 GB each are why a box 10 GB under the floor is there.
+  const totalGrew = grew.reduce((sum, g) => sum + g.grewBytes, 0)
+  return grew
+    .filter(g => totalGrew >= g.bar)
+    .sort((a, b) => b.grewBytes - a.grewBytes)
+    .map(g => ({
+      job: g.job,
+      bytes: g.bytes,
+      grewBytes: g.grewBytes,
+      freeGb: Math.round(g.free / GiB),
+      floorGb: Math.round(floorBytes / GiB),
+      detail: `${g.job}'s working folder measured ${gbText(g.bytes)}, ${gbText(g.grewBytes)} of it since the last `
+        + `reading, and the box is at ${gbText(g.free)} free against its ${gbText(floorBytes)} floor`,
+    }))
+}
+
+/** One warning per job per period; space back above the floor clears the timers, per job, since each lands on its own ticket. */
+export function folderGrowthWarner(everyMs: number, emit: (g: FolderGrowth) => void,
+                                   now: () => number = Date.now):
+    (samples: ReadonlyMap<string, FolderSample>, floorBytes: number) => FolderGrowth[] {
+  let previous = new Map<string, FolderSample>()
+  const lastAt = new Map<string, number>()
+  return (samples: ReadonlyMap<string, FolderSample>, floorBytes: number): FolderGrowth[] => {
+    const alerts = folderGrowthWarnings(previous, samples, floorBytes)
+    previous = new Map(samples)
+    const underFloor = [...samples.values()].some(s => s.free < floorBytes)
+    if (!underFloor) { lastAt.clear(); return [] }
+    const at = now()
+    const said: FolderGrowth[] = []
+    for (const g of alerts) {
+      const last = lastAt.get(g.job)
+      if (last !== undefined && at - last < everyMs) continue
+      lastAt.set(g.job, at)
+      emit(g)
+      said.push(g)
+    }
+    for (const job of [...lastAt.keys()]) if (!samples.has(job)) lastAt.delete(job)
+    return said
   }
 }
 
@@ -2875,6 +3003,8 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const minFreeGb = positiveNumber('PI_SUPERAGENT_MIN_FREE_GB', env.PI_SUPERAGENT_MIN_FREE_GB)
   const scratchCapGb = positiveNumber('PI_SUPERAGENT_SCRATCH_CAP_GB', env.PI_SUPERAGENT_SCRATCH_CAP_GB)
   const diskLowEveryMs = positiveNumber('PI_SUPERAGENT_DISK_LOW_EVERY_MS', env.PI_SUPERAGENT_DISK_LOW_EVERY_MS)
+  const folderWatchMs = positiveNumber('PI_SUPERAGENT_FOLDER_WATCH_MS', env.PI_SUPERAGENT_FOLDER_WATCH_MS)
+  const folderWarnEveryMs = positiveNumber('PI_SUPERAGENT_FOLDER_WARN_EVERY_MS', env.PI_SUPERAGENT_FOLDER_WARN_EVERY_MS)
   const workerTokenFile = env.PI_SUPERAGENT_WORKER_TOKEN_FILE?.trim()
   const claimsFile = env.PI_SUPERAGENT_CLAIMS_FILE?.trim()
   const workerStartMs = positiveNumber('PI_SUPERAGENT_WORKER_START_MS', env.PI_SUPERAGENT_WORKER_START_MS)
@@ -2914,6 +3044,8 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(minFreeGb === undefined ? {} : { minFreeGb: Math.floor(minFreeGb) }),
     ...(scratchCapGb === undefined ? {} : { scratchCapGb }),
     ...(diskLowEveryMs === undefined ? {} : { diskLowEveryMs }),
+    ...(folderWatchMs === undefined ? {} : { folderWatchMs }),
+    ...(folderWarnEveryMs === undefined ? {} : { folderWarnEveryMs }),
     ...(workerTokenFile ? { workerTokenFile } : {}),
     ...(claimsFile ? { claimsFile } : {}),
     ...(workerStartMs ? { workerStartMs } : {}),

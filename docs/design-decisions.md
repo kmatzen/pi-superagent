@@ -392,6 +392,23 @@ the panel beside the worker load, and the router emits `disk.low` at most once p
 Under half the floor — the point where launches pause — the block reads `error`, which is the level a health check
 reports without restarting a router that is beating fine.
 
+**Name the job whose folder growth crossed the floor (2026-12-04, agent-inbox#1414).** `disk.low` names the box and
+can name nobody, and the sweep's hands are tied: a running job's files are the one thing it never takes, because
+deleting a workspace mid-run destroys work. So the growth that fills a box is the growth nothing speaks about. One
+worker's build tree reached 13 GB inside its own workspace on a box shared by 12, free space crossed the launch
+floor, and launches stopped with idle slots and a queue behind them while the only line in the log named the box.
+Every running job's folder (`<work-root>/<ticket>`) is now measured every `PI_SUPERAGENT_FOLDER_WATCH_MS` (5 min — a
+`du` per job, off the beat, because one cold `du` held a whole pass for 30 s on 2026-11-13), and a job is named — in
+`engine.log` as `disk.folder_growth`, and as a comment on its own ticket, with the size it measured — when free space
+is under the floor and the running folders grew by at least the smaller of the shortfall and the free space that
+vanished beside the growth. The smaller, because each bar carries a case the other misses: the shortfall alone goes
+silent about a steady filler at the moment it does the most damage, and the drop alone leaves a box that was already
+under the floor unexplained. Growth is summed across jobs, because two folders that grew 6 GB each are why a box 10
+GB under the floor is there. A box filled from outside the work root grows no running folder, and stays `disk.low`'s
+to say: this line names a job on a ticket, so it fires on attribution or not at all. One warning per job per
+`PI_SUPERAGENT_FOLDER_WARN_EVERY_MS`, and space back above the floor clears the timers, so the next crossing speaks
+at once. It warns and deletes nothing: a running job's files stay the owner's call.
+
 **Skip, never sweep, a non-directory in the work root (2026-11-11).** A stray log file there made the sweep
 `readdirSync` a file; the sweep runs after every intake, its rejection was unhandled, and every tick died for
 25 minutes. Files in the root are counted as strays, logged once, and left alone.
