@@ -6,6 +6,7 @@ export { Engine, type EngineForExecutor, type EngineForMainSession, type EngineF
   type SweepCandidate, type SweepPass, type SweepResult } from './engine.ts'
 export { UserError, USER_ERRORS, type UserErrorCode } from './errors.ts'
 export { REASONS, reasonText, said, type Reason, type ReasonCode } from './reasons.ts'
+export { passBar, statedBar } from './bar.ts'
 export { MemoryRepositories } from './memory.ts'
 export { canRetry, ticketStage, type TicketStage } from './stage.ts'
 export { readyFront, type ReadyFrontEntry } from './front.ts'

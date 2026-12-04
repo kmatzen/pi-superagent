@@ -37,8 +37,10 @@ export const renderCandidate = (c: Candidate): string => [
       + 'when its work is done, or when it is chatter. Name the rules you matched, e.g. rules: ["swept-ready-ask"].']
     : []),
   c.tickets.length ? `Tickets already on this thread:\n${c.tickets.map(t => `- ${t.id} ${t.title}${t.ended ? ' (ended)' : ' (open)'}`).join('\n')}` : 'No tickets on this thread yet.',
-  'Answer with ticket_decide: accept (title, scope, reason, acknowledgement for the asker, rules you matched, '
+  'Answer with ticket_decide: accept (title, scope, bar, reason, acknowledgement for the asker, rules you matched, '
   + 'name, note for the worker), ignore (reason), stop (ticketId, reason), or unavailable (reason). '
+  + 'The bar is the acceptance its worker is judged against: quote the one the ask states, and name one in a line '
+  + 'when the ask states none — an accept that yields no bar is refused and no worker starts. '
   + 'Ignore is the answer for chatter, and for a request someone else already owns.\n'
   + `The acknowledgement is the first post on the asker's issue, and an accept is refused without it rendering in blocks: ${ACK_FORMAT}`,
 ].join('\n')
@@ -116,6 +118,9 @@ export class SessionAssessor implements Assessor {
   get inFlightEval(): string | null { return this.inFlight }
 
   threadOf(evalId: string): string | undefined { return this.pending.get(evalId)?.thread.key }
+
+  /** The Candidate still outstanding for an eval: its accept is derived from the text of its triggers. */
+  candidateOf(evalId: string): Candidate | undefined { return this.pending.get(evalId) }
 
   release(evalId: string): void {
     this.pending.delete(evalId)

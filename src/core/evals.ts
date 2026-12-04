@@ -1,5 +1,6 @@
 /** Evals: the Thread-level assessments of queued Triggers, and the Decisions they end with. */
 import { key } from './ids.ts'
+import { passBar } from './bar.ts'
 import { UserError } from './errors.ts'
 import { askSignature, liveTicket, threadKey } from './model.ts'
 import type { Decision, DecisionKind, Evaluation, Mandate, MandateBasis, Strength, Thread, Trigger } from './model.ts'
@@ -316,7 +317,15 @@ export class Evals extends EnginePart {
     const at = this.now()
     const basis = { ...evaluation.basis, ...(outcome.rules ? { rules: outcome.rules } : {}) }
     const { strength, policyVersion, actor } = evaluation
-    const mandate: Mandate = { strength, policyVersion, basis, actor, scope: outcome.scope }
+    // The bar the accept carries wins; a plain ask gets one from its own text, by this same pass. An accept that
+    // yields none is refused here rather than launched: no mandate, no ticket, no worker (agent-inbox#1313).
+    const bar = outcome.bar?.trim() || passBar(evaluation.triggerIds
+      .map(id => this.repo.triggers.get(id)?.text ?? '').join('\n\n'))
+    if (!bar) {
+      return this.finish(thread, evaluation, { kind: 'unavailable', reason: [{ code: 'noPassBar' }],
+        ...(outcome.audit ? { audit: outcome.audit } : {}) })
+    }
+    const mandate: Mandate = { strength, policyVersion, basis, actor, scope: outcome.scope, bar }
     const ticketId = key('ticket', evaluation.id)
     const audit = outcome.audit ? { audit: outcome.audit } : {}
     const decision = this.finish(thread, evaluation, { kind: 'accept', reason: reasonOf(outcome.reason), ...audit, mandate, ticketId })
