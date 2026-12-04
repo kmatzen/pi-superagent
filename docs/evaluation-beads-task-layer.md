@@ -1,9 +1,8 @@
 # beads as a task layer: the evaluation
 
-*Written 2026-12-04 for [kmatzen/pi-superagent#194](https://github.com/kmatzen/pi-superagent/issues/194)
-(board [matzen_adobe/agent-inbox#1391](https://github.com/matzen_adobe/agent-inbox/issues/1391)).
-This is an evaluation, not a plan: nothing here is adopted, and no code changed to write it.
-It is here so the reasoning outlives the ticket.*
+*Written 2026-12-04 for [kmatzen/pi-superagent#194](https://github.com/kmatzen/pi-superagent/issues/194),
+board ticket inbox#1391. This is an evaluation, not a plan: nothing here is adopted, and no code changed to write it.
+It is here so the reasoning outlives the ticket.
 
 Measured against beads `main` at `c9d5848` (2026-12-01), read from a blobless clone of
 `github.com/steveyegge/beads`, and against this repository at `255c797` (2026-12-04).
