@@ -112,6 +112,8 @@ export interface RouterConfig {
   /** Most followed pull requests one tick reads, and the wall clock it spends starting them (#303). */
   pullReadsPerTick?: number
   pullReadBudgetMs?: number
+  /** How long the merge floor one link of a stack gets before the next link may take it. */
+  mergeFloorMs?: number
   policyVersion?: string
   /** Serve the panel and the management API on 127.0.0.1:port; unset means no panel. */
   panelPort?: number

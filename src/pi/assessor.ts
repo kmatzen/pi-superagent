@@ -35,7 +35,12 @@ export const renderCandidate = (c: Candidate): string => [
     ? ['The ready sweep sent this, not a person: a worker slot is free and no ticket is on this thread. '
       + 'accept is the answer when the issue is work an agent can take now; ignore when it needs a person first, '
       + 'when its work is done, or when it is chatter. Name the rules you matched, e.g. rules: ["swept-ready-ask"].']
-    : []),
+    // The merge floor's wake carries the login of whoever merged the link before, so the judge must know the router wrote it.
+    : c.triggers.some(t => t.meta?.via === 'merge-floor')
+      ? ['The merge floor sent this, from the router, not the person its author line names: a link in this stack '
+        + 'landed, and the floor is a lease the router holds. accept is the answer for the work the wake names; '
+        + 'nobody spoke here, and no person changed their mind in this text.']
+      : []),
   c.tickets.length ? `Tickets already on this thread:\n${c.tickets.map(t => `- ${t.id} ${t.title}${t.ended ? ' (ended)' : ' (open)'}`).join('\n')}` : 'No tickets on this thread yet.',
   'Answer with ticket_decide: accept (title, scope, bar, reason, acknowledgement for the asker, rules you matched, '
   + 'name, note for the worker), ignore (reason), stop (ticketId, reason), or unavailable (reason). '

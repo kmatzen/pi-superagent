@@ -57,6 +57,16 @@ blocks the rest, and how deep behind the front each one sits. It is computed, ne
 a retry needs no bookkeeping — an ended blocker is simply out of the way. The router reads it at
 `GET /api/ready-front` and in the `tickets_ready_front` tool, and writes the graph with `ticket_link`.
 
+### The merge floor
+
+A stack of pull requests lands one link at a time: the second lands on what the first moved under it. So the
+router gives the floor to one link and wakes its worker, in `merge-stack.ts`, on the merge it watched land. The
+floor is a lease in the store (`lock.ts`), named by the stack and held by one ticket, so a second router on the
+same directory sees the same turn, and a worker that dies holding it costs the stack its lease (`PI_SUPERAGENT_MERGE_FLOOR_MIN`,
+45 minutes) and no more. A merge that frees two links wakes one of them; the other finds the floor taken and waits
+for the next merge. Nothing merges by itself — the wake tells the link at the front that it is its turn, and the
+lease is what keeps the link behind it quiet while it lands.
+
 ### Router and intake
 
 `src/pi/extension.ts` creates the store, GitHub source, judge, executor, outbox, issue closer and panel. By default
