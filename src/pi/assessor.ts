@@ -67,6 +67,10 @@ export const renderCandidateFor = (repo?: string) => (c: Candidate): string => {
     + 'A link whose text never came with it — a Slack permalink, a doc link — is the pointer, not the ask: you '
     + 'cannot read what it holds. Answer unavailable naming "the ask is text behind a link I cannot open" so a '
     + 'person sees the gap; never title a ticket after a subject you guessed. '
+    // #208 review: a login-gated alert link is named by both rules above, so the tie-break has to be in the prompt.
+    + 'Which rule applies is reachability, not the link\'s host: when the ask is readable in the text you were '
+    + 'given — alert text, a log, an issue body — the artifact rule stands and you accept; answer unavailable '
+    + 'only when the URL is all you have and you cannot open its page. '
     + 'ignore is the answer for '
     + 'chatter, for messages addressed to a person, and for a request whose ticket is already open.'
 }

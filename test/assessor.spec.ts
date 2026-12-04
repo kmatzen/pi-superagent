@@ -194,6 +194,9 @@ describe('SessionAssessor', () => {
       .toMatch(/link whose text never came with it[\s\S]*unavailable[\s\S]*never title a ticket after a subject you guessed/)
     expect(text, 'a sentry link is still a real ask, so the artifact rule has to survive this one')
       .toMatch(/An artifact on its own[\s\S]*IS the request/)
+    // Both clauses above name a bare login-gated alert link, so the prompt has to say which one wins.
+    expect(text, 'reachability, not the link host, decides which of the two rules applies')
+      .toMatch(/Which rule applies is reachability[\s\S]*the artifact rule stands[\s\S]*cannot open its page/)
   })
 })
 
