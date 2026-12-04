@@ -148,8 +148,12 @@ export class Intake extends EnginePart {
    */
   sweep(pass: SweepPass): SweepResult {
     if (pass.slots <= 0) return { skipped: 'no-slots' }
-    // An Eval queued or running is a person's ask in the judge's hands: the sweep does not queue behind it.
-    if (this.repo.threads.active().length) return { skipped: 'eval-busy' }
+    // The bound agent-inbox#1022 exists for, and its default 1 keeps every pin that test sets. What the default
+    // also does is let one standing eval stop every pass: measured 2026-12-04, 51 of 60 passes ended
+    // `skipped=eval-busy` with 0 dispatches, 3 free slots, and 8 ready tickets queued. The knob trades judge
+    // pressure for dispatch; 2 lets the sweep use a slot the judge is not sitting on.
+    const bound = this.options.sweepEvalBound ?? 1
+    if (this.repo.threads.active().length >= bound) return { skipped: 'eval-busy' }
     const passed: { thread: string; reason: string }[] = []
     // The thread swept was a parked one past its wake, not an ask nobody has ever been put on.
     let parked = false
@@ -164,6 +168,11 @@ export class Intake extends EnginePart {
       const stored = this.repo.threads.get(thread)
       // Newer than the sweep cursor is live conversation: the comment and review paths already heard it.
       if (stored?.lastAt && stored.lastAt > pass.cursor) { passed.push({ thread, reason: 'liveActivity' }); continue }
+      // A raised bound is global, so the per-thread exclusion comes with it: the sweep never puts a second ask on
+      // a thread the judge is already deciding. At the default bound the global check above already covers it.
+      if (bound > 1 && stored && ((stored.pending?.length ?? 0) > 0 || stored.evaluating)) {
+        passed.push({ thread, reason: 'evalInFlight' }); continue
+      }
       const onThread = stored ? this.ticketsOnThread(stored) : []
       // A person's stop withdrew the Mandate, so the thread is decided: no slot is free for it, however quiet it is.
       if (onThread.some(ticket => mandateWithdrawn(ticket))) { passed.push({ thread, reason: 'ticketStopped' }); continue }
