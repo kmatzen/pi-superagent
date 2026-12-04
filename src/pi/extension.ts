@@ -79,8 +79,8 @@ export const standingAskEntitled = (
  * oldestStarvedH=65.6`, and no knob — the lane was widened by editing this file, and the next install lost it.
  */
 export const REGRANT_CAP = 2
-/** Evaluations in flight that stand the ready sweep down. `PI_SUPERAGENT_SWEEP_EVAL_BOUND`, default 2. */
-export const SWEEP_EVAL_BOUND = 2
+/** Evaluations in flight that stand the ready sweep down. `PI_SUPERAGENT_SWEEP_EVAL_BOUND`, default 1: any eval. */
+export const SWEEP_EVAL_BOUND = 1
 
 /** A labelled ask is an explicit operator request, so 6 a day (3x) where the queue gets 2: measured 2026-11-19, those 2 left 43 starved tickets and zero launches, and one launch per poll bounds the loop. */
 export const PRIORITY_REGRANT_CAP = 6
