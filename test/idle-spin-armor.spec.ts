@@ -145,6 +145,25 @@ describe('the slot lease (pi-superagent#192)', () => {
     f.workers[0]!.report!({ state: 'ready', summary: 'shipped it while my slot was leased' })
     await until(() => f.receipts('111').includes('shipped it while my slot was leased'))
   }, 20000)
+
+  // The rollback the operator reads in config.example.env is `PI_SUPERAGENT_WORKER_LEASE_MINUTES=0`, and `0` is
+  // also what `RouterConfig` documents. Read as a positive number that value threw in configFrom, so the lever
+  // for a shipped rule was a router that refused to boot — and the watchdog restarts into the same config.env.
+  it('leaves the silent run on its slot when the lease is disabled, which is what `0` promises', async () => {
+    const f = fixture({ maxConcurrent: 1, workerLeaseMinutes: 0 })
+    f.addComment('111', 'octocat', 'first ask')
+    f.addComment('112', 'octocat', 'second ask', '2026-11-28T09:01:00Z')
+    await f.running.tick(); await settle(); expect(f.accept()).toBe(true)
+    await f.running.tick(); await settle(); expect(f.accept()).toBe(true)
+    await until(() => f.workers.length === 1)
+    expect(f.running.load().running, 'the cap is one, so the first worker fills it').toBe(1)
+    // Longer than the window the test above leases inside, so only the disabled knob keeps the lane shut here.
+    await new Promise(resolve => setTimeout(resolve, 1600))
+    await f.running.tick(); await settle()
+    expect(f.workers.length, 'a disabled lease moves no slot, so the queued ask is still queued').toBe(1)
+    expect(f.running.load().running, 'the silent run keeps holding it').toBe(1)
+    expect(f.trail()).not.toMatch(/worker\.leased/)
+  }, 20000)
 })
 
 describe('the swamp guard (agent-inbox#1085)', () => {

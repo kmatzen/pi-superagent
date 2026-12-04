@@ -361,6 +361,11 @@ parked worker, `busy: false`.
 - **A silent run gives its slot back.** `executor.lease(minutes)`, `PI_SUPERAGENT_WORKER_LEASE_MINUTES`, default 20,
   clears `busy` on a run that has emitted nothing for that long, so the launch gate opens. The worker keeps its
   session, tab, subscription, and checkout.
+- **`0` disables it, and that is the rollback.** The example config and `RouterConfig` both sell `=0` as turning the
+  rule off, and `configFrom` read it with the knob parser that refuses a non-positive number — the documented lever
+  for a shipped rule threw at startup, so the router refused to boot and the watchdog restarted into the same
+  `config.env`. `configFrom` now takes 0 for this knob and refuses garbage and negatives still; the tick passes 0 to
+  `lease(0)`, which moves nothing.
 - **The lease moves the slot, never the worker.** This is what separates it from `release`, and the reason it exists:
   2026-11-11 measured 6 of 10 late reports lost by a released worker, 4 of them `ready`. A report filed after the
   lease is still read, which the tests pin.
