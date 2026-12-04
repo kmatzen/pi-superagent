@@ -3365,7 +3365,7 @@ describe('the ready sweep: a free slot asks about a quiet issue', () => {
     const f = fixture(true, undefined, undefined, undefined, { clock: () => now, issues: [] })
     await f.running.tick()
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8'))
-      .toMatch(/sweep\.passed day=2026-11-05 skipped=no-eligible-issue passed=0 reasons=\{\}/)
+      .toMatch(/sweep\.passed day=2026-11-05 skipped=no-eligible-issue passed=0 reasons=\{\} rearmed=0 rearmExhausted=0/)
   })
 
   it('counts the passed-over issues per reason, in the order the pass met them', () => {
