@@ -105,4 +105,20 @@ describe('the patch a person pushes', () => {
     expect(receiptText('#1', 'worker', { state: 'failed', summary: 'red', branch: 'b', workspace: '/w' })).toMatch(/branch `b`/)
     expect(receiptText('#1', 'worker', { state: 'blocked', summary: 'x', question: 'Q?', branch: 'b', workspace: '/w' })).toMatch(/branch `b`/)
   })
+
+  it('names the copy the disk sweep cannot take, and says the work lands on a human push (#1304)', () => {
+    // The workspace is on the disk the fleet keeps under a free-space floor; on 2026-12-05 it took one of these
+    // patches with the ticket closed on top of it. The receipt has to name a path that outlives the sweep.
+    const text = receiptText('#1304', 'worker', {
+      state: 'ready', summary: 'the fix is committed, a human pushes it', branch: 'fix/x', workspace: '/work/T1',
+      patch: { file: '/state/patches/T1/a1b2c3d4e5f6.bundle', sha: 'a1b2c3d4e5f6a1b2' },
+    })
+    expect(text).toContain('`git -C /work/T1 push origin fix/x`')
+    expect(text).toMatch(/Safe copy .*`\/state\/patches\/T1\/a1b2c3d4e5f6\.bundle`/)
+    expect(text).toContain('git clone --branch fix/x /state/patches/T1/a1b2c3d4e5f6.bundle')
+    expect(text, 'a closed ticket must not read as shipped code').toMatch(/lands when a person pushes/)
+    expect(text).not.toMatch(/This ticket ends with the report: no pull request is open on it, so nothing runs it now/)
+    // A report with no patch keeps the ending it had before this existed.
+    expect(receiptText('#1', 'worker', { state: 'ready', summary: 'x' })).toMatch(/nothing runs it now/)
+  })
 })

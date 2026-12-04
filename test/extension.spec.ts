@@ -89,7 +89,8 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
                    freshnessMemoMs?: number; pullEveryMs?: number; openPulls?: number[];
                    maxConcurrent?: number; launchDrainMs?: number; tickStallMs?: number; tickStallReportMs?: number; tickAbandonMs?: number;
                    workerStartMs?: number; closeRecheckMs?: number; scopesWork?: boolean; groupCap?: boolean; clock?: () => number; sizeOf?: (dir: string) => Promise<number>;
-                   judgeReadyMs?: number; judgeStallMs?: number; judgeStallReportMs?: number; alertIssue?: number } = {}) {
+                   judgeReadyMs?: number; judgeStallMs?: number; judgeStallReportMs?: number; alertIssue?: number;
+                   patchArchive?: (req: { ticketId: string; branch: string; workspace: string }) => Promise<{ file: string; sha: string } | { error: string }> } = {}) {
   const dir = reuse ?? tmp()
   const feed: Feed = { issues: options.issues ?? [], comments: [], posts: [], closedIssues: [] }
   const closes: number[] = []
@@ -186,6 +187,7 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
     // repository is never in that list, and every pull test here is written against reading it again on the next
     // pass. A test that pins the cadence names one: `pullEveryMs: 1000` is the #311 gate, `0` is "every pass".
     ...(options.pullApi ? { pullTiming: { everyMs: options.pullEveryMs ?? 0 } } : {}),
+    ...(options.patchArchive ? { patchArchive: options.patchArchive } : {}),
     scopesWork: () => options.scopesWork ?? false, capWorkerGroup: () => options.groupCap ?? true, ...(options.sizeOf ? { sizeOf: options.sizeOf } : {}) })
   live.push(running)
   // A deterministic stand-in for the model: the tests bind the wiring, not the judgement.
@@ -1406,6 +1408,41 @@ describe('a pull request per ticket', () => {
     const repos = new SqliteRepositories(`${f.dir}/tickets.db`)
     return () => repos.tickets.list().find(t => t.channels[0]?.thread === `#${issue}`)!
   }
+
+  it('a ready report naming an unpushed branch: the copy the sweep cannot take is named on the issue (#1304)', async () => {
+    // `patch-and-receipt` is the mode on a repository the worker's credential cannot push (kmatzen/pi-superagent).
+    // The report ends the ticket, and the only copy of the work is a directory on a disk the fleet sweeps, so the
+    // step after the report has to move it and tell the person where it went.
+    const asked: Array<{ ticketId: string; branch: string; workspace: string }> = []
+    const f = fixture(true, undefined, undefined, undefined, {
+      patchArchive: async req => { asked.push(req); return { file: `/state/patches/${req.ticketId}/a1b2c3d4e5f6.bundle`, sha: 'a1b2c3d4e5f6a1b2' } },
+    })
+    await working(f, '511')
+    f.workers[0]!.report!({ state: 'ready', summary: 'The fix is committed; a person with rights pushes it.', branch: 'fix/patch-kept' })
+    await settle()
+    await f.running.tick()
+    expect(asked[0], 'the archive is asked for the ticket\'s own workspace and branch')
+      .toMatchObject({ branch: 'fix/patch-kept', workspace: join(f.dir, 'work', asked[0]!.ticketId) })
+    expect(asked[0]!.ticketId.length, 'named for the ticket, so the copy is findable').toBeGreaterThan(0)
+    const text = f.receipts('511')
+    expect(text).toContain('branch `fix/patch-kept`')
+    expect(text).toContain('a1b2c3d4e5f6.bundle')
+    expect(text, 'the ticket says the work lands on a human push, not on its own').toMatch(/lands when a person pushes/)
+  })
+
+  it('a patch copy that fails costs the receipt nothing and is said in the log (#1304)', async () => {
+    const f = fixture(true, undefined, undefined, undefined, {
+      patchArchive: async () => { throw new Error('git bundle create failed') },
+    })
+    await working(f, '512')
+    f.workers[0]!.report!({ state: 'ready', summary: 'The fix is committed; a person with rights pushes it.', branch: 'fix/copy-failed' })
+    await settle()
+    await f.running.tick()
+    const text = f.receipts('512')
+    expect(text, 'the receipt still names the branch and the workspace, as it did before this check existed').toContain('branch `fix/copy-failed`')
+    expect(text).not.toContain('Safe copy')
+    expect(readFileSync(`${f.dir}/engine.log`, 'utf8'), 'the failure is in the log, not silently absent').toMatch(/patch\.archive_failed/)
+  })
 
   it('a ready report with a pull request waits for its merge, and then the issue hears the ticket is done', async () => {
     const pulls = pullsFake()
