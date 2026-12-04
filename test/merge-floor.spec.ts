@@ -214,7 +214,9 @@ describe('the router on a merge it watched', () => {
       expect((await link.execute('t', { kind: 'blocks', from: first!.id, to: second!.id })).content[0]!.text).toContain(second!.id)
       store.tickets.save({ ...first!, follows: [{ thread: 'github:#41', own: true }] })
       store.tickets.save({ ...second!, follows: [{ thread: 'github:#42', own: true }] })
-      states.set('#41', { open: false, merged: true, createdAt: '2026-12-04T00:00:00Z', closedAt: '2026-12-04T09:30:00Z', mergedBy: 'octocat' })
+      // A close read off the real clock, after the launch: a fixed closedAt is a clock bomb, and a close that pre-dates the assignment ends nothing (see `Tickets.unfinished`).
+      states.set('#41', { open: false, merged: true, createdAt: '2026-12-04T00:00:00Z',
+        closedAt: new Date(Date.now() + 3_600_000).toISOString(), mergedBy: 'octocat' })
       issues.splice(issues.findIndex(i => i.issue === 41), 1)
       await running.tick()
       const trigger = store.triggers.get(`merge-floor:${second!.id}:${first!.id}`)
