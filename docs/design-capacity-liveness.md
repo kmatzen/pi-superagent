@@ -158,6 +158,14 @@ Two numbers, because one number answered two questions silently and disagreed wi
 
 - **`unanswered`** — open asks with no worker on them now. A live session, a queued launch, `ready` awaiting
   review, and `blocked` awaiting a person all clear it. Answers *what does the board still owe an answer to?*
+- **`declined`** (2026-12-04, agent-inbox#1428) — open issues whose ask the judge has answered by refusing it: the
+  last Decision on their thread is `ignore`, and nothing newer is with the judge. They are counted apart from
+  `starved`, on the tick line and the panel, because the count is published and the operator reads it as work.
+  Measured 2026-12-04: of fourteen asks one reading called starved, six were refusals the judge had already given,
+  so 468 readings in six hours all read above zero and the oldest never moved. `unavailable` is the judge failing
+  to answer, not an answer, so that ask stays starved; a new trigger on the thread puts the question back to the
+  judge, and the ask is starved again from that moment. `unanswered` keeps counting a refusal: the issue is open
+  and nobody is on it, which is what that number asks.
 - The gap `unanswered - starved` is work that ran and ended on a ticket nobody reviewed. Capacity does not close
   it; only review does. Measured at deploy: `starved=2`, `unanswered=4`, oldest 46.9h.
 - No label is counted: labels were deleted on 2026-11-11 (see `docs/design-decisions.md`, "Delete the labels").

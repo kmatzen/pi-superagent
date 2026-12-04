@@ -13,7 +13,7 @@ export interface PanelSource {
   engine: Engine
   assessor: SessionAssessor
   config: RouterConfig
-  load(): { running: number; parked: number; queued: number; maxWorkers: number; starved?: number; oldestStarvedH?: number; unanswered?: number; swept?: number, freeGb?: number }
+  load(): { running: number; parked: number; queued: number; maxWorkers: number; starved?: number; oldestStarvedH?: number; unanswered?: number; declined?: number; swept?: number, freeGb?: number }
   /** The router's live workers: which ticket, where, and when each last spoke. */
   workers(): Array<{ ticketId: string; sessionId: string; workspace: string; lastEventAt: string; events: number; quietSeconds: number; watch?: string; busy?: boolean }>
   /** The judge session, the age of the last decision in seconds, and the watchdog's verdict. */
@@ -146,7 +146,7 @@ export function renderPanel(m: Model): string {
   return page('superagent', `
 <section id="overview"><h2>Needs a person <span class="count">(${m.needsPerson.length})</span></h2>${asks}
 ${m.judge.stalled === true ? `<div class="ask"><strong>The judge has decided nothing for ${Math.round(Number(m.judge.lastDecisionAgeSec ?? 0) / 60)} minutes</strong> while ${esc(m.judge.unanswered ?? m.judge.deliveriesSinceDecision)} eval(s) await its answer.<div class="muted">oldest unanswered ${esc(m.judge.unansweredAgeSec ?? 0)}s · session ${esc(m.judge.session)} · ready=${esc(m.judge.ready)} · wedged=${esc(m.judge.wedged)} · prompts ${esc(m.judge.prompts)} · runs ${esc(m.judge.runs)} · settled ${esc(m.judge.settled)} · queued ${esc(m.judge.queued)} · last decision ${esc(m.judge.lastDecisionAt)}</div></div>` : ''}
-<ul class="count">${quiet(m.load.running, 'workers on a run')}${quiet(m.load.parked, 'workers parked between runs')}${quiet(m.load.starved ?? 0, `labelled asks waiting for a slot${m.load.oldestStarvedH ? `, oldest ${m.load.oldestStarvedH}h` : ''}`)}${quiet(m.load.unanswered ?? 0, 'labelled asks with nobody on them')}${quiet(m.load.swept ?? 0, 'ready issues the sweep asked the judge about today')}${quiet(m.counts.evaluating, 'evals in progress')}${quiet(m.counts.filtered24h, 'triggers filtered in 24 h')}${disk(m)}${m.paused ? '<li><strong>processing is paused</strong></li>' : ''}</ul></section>
+<ul class="count">${quiet(m.load.running, 'workers on a run')}${quiet(m.load.parked, 'workers parked between runs')}${quiet(m.load.starved ?? 0, `labelled asks waiting for a slot${m.load.oldestStarvedH ? `, oldest ${m.load.oldestStarvedH}h` : ''}`)}${quiet(m.load.unanswered ?? 0, 'labelled asks with nobody on them')}${quiet(m.load.declined ?? 0, 'asks the judge has refused, counted apart from the queue (agent-inbox#1428)')}${quiet(m.load.swept ?? 0, 'ready issues the sweep asked the judge about today')}${quiet(m.counts.evaluating, 'evals in progress')}${quiet(m.counts.filtered24h, 'triggers filtered in 24 h')}${disk(m)}${m.paused ? '<li><strong>processing is paused</strong></li>' : ''}</ul></section>
 <section id="source"><h2>Source <span class="count">(${m.source.repo ? `GitHub issues: ${esc(m.source.repo)}` : 'no source configured'})</span></h2>
 <p class="count">${m.counts.triggers24h} triggers in the last 24 h, ${m.counts.filtered24h} filtered, ${m.counts.threads} threads known.</p>
 </section>
