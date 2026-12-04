@@ -12,7 +12,7 @@ import type { ChecksState, PullApi, PullState } from '../src/pi/pulls.ts'
 import { unreadablePullError } from '../src/pi/gh-api.ts'
 import { paneKeysScrubbed, scrubPaneEnv, suiteGhCalls } from './setup.ts'
 
-import { PRIORITY_REGRANT_CAP, REGRANT_CAP, WAKE_DEFAULT_HOURS, regrantable, regrantPlan, standingAskEntitled, sweepReasonCounts, wakeAtOf } from '../src/pi/extension.ts'
+import { PRIORITY_REGRANT_CAP, REGRANT_CAP, REGRANT_JUDGE_BACKLOG, WAKE_DEFAULT_HOURS, regrantable, regrantPlan, standingAskEntitled, sweepReasonCounts, wakeAtOf } from '../src/pi/extension.ts'
 
 const dirs: string[] = []
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'pi-ext-')); dirs.push(d); return d }
@@ -1646,6 +1646,43 @@ describe('a pull request per ticket', () => {
     }
     const lines = readFileSync(join(f.dir, 'engine.log'), 'utf8').match(/regrant\.capped thread=#499/g) ?? []
     expect(lines, 'the refusal is said once, then the log stays quiet').toHaveLength(1)
+  })
+
+  it('a standing ask defers its re-grant while the judge has a backlog, spends no grant, and launches on the drain', async () => {
+    // agent-inbox#1410, measured 2026-12-04: 89 grants in six hours over a judge session reaped 3 times — the lane fed a queue it never read.
+    const f = fixture()
+    f.addComment('611', 'kmatzen', 'reconcile the ledger nightly')
+    f.feed.issues.find(i => i.issue === 611)!.author = 'kmatzen'
+    await f.running.tick()
+    await settle()
+    f.decide('ignore')
+    const store = () => new SqliteRepositories(`${f.dir}/tickets.db`)
+    // An Eval in flight per thread, deadline a thousand years out, so the engine's own expiry leaves it standing.
+    const park = (n: number) => {
+      for (let i = 0; i < n; i++) store().threads.save({
+        key: `github:#9${i}0`, ref: { source: 'github', id: `#9${i}0` }, createdAt: '2026-12-04T09:00:00Z',
+        subscriptions: [], correlated: [], pending: [], meta: {},
+        evaluating: { id: `e${i}`, threadKey: `github:#9${i}0`, triggerIds: [], strength: 'explicit',
+          actor: { source: 'github', id: 'kmatzen' }, basis: { via: 'listed' }, policyVersion: 'v1',
+          startedAt: '2026-12-04T09:00:00Z', delivered: '2026-12-04T09:00:00Z', deadline: '2999-01-01T00:00:00.000Z' },
+      } as never)
+    }
+    const drain = () => { for (const t of store().threads.active()) store().threads.save({ ...t, evaluating: undefined } as never) }
+    const trail = () => readFileSync(join(f.dir, 'engine.log'), 'utf8')
+    const spent = () => (store().kv.get<{ perIssue: Record<string, number> }>('router:regrant')?.perIssue ?? {})['#611'] ?? 0
+
+    park(REGRANT_JUDGE_BACKLOG)
+    for (const _ of Array(3)) { await f.running.tick(); await settle() }
+    expect(trail(), 'the queue it feeds is checked before the launch').toMatch(/regrant\.deferred thread=#611 .*queued=4 limit=4/)
+    expect(trail(), 'and no worker starts behind a judge that is behind').not.toMatch(/regrant\.granted thread=#611/)
+    expect(spent(), 'a deferral spends none of the day\'s grants').toBe(0)
+    expect(trail().match(/regrant\.deferred thread=#611/g) ?? [], 'said once, not once a poll').toHaveLength(1)
+
+    drain()
+    await f.running.tick()
+    await settle()
+    expect(trail(), 'the ask takes the launch on the pass the judge drains, on the same day\'s budget').toMatch(/regrant\.granted thread=#611/)
+    expect(spent()).toBe(1)
   })
 
   it('several pull requests get one status comment in the worker\'s merge order, edited in place as they land', async () => {

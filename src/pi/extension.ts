@@ -85,6 +85,21 @@ export const SWEEP_EVAL_BOUND = 1
 /** A labelled ask is an explicit operator request, so 6 a day (3x) where the queue gets 2: measured 2026-11-19, those 2 left 43 starved tickets and zero launches, and one launch per poll bounds the loop. */
 export const PRIORITY_REGRANT_CAP = 6
 
+/**
+ * Unanswered judge work the standing queue will grant into (`PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG`): a grant is a
+ * Trigger and a Trigger buys a judge turn. Measured 2026-12-04, six hours of a healthy router — 89 grants issued
+ * while the judge was reaped 3 times, a re-open cost 323 s and an answered turn 27-56 s, so one 45 s beat drains
+ * one turn, and 4 is three beats of judge time.
+ */
+export const REGRANT_JUDGE_BACKLOG = 4
+
+/** Queued Triggers, each thread's in-flight Eval, plus `prompts` the router could not feed the session (the wedge). */
+export const judgeBacklog = (threads: readonly { pending?: string[], evaluating?: unknown }[], prompts = 0): number =>
+  threads.reduce((n, t) => n + (t.pending?.length ?? 0) + (t.evaluating ? 1 : 0), prompts)
+
+/** At the limit the lane stands down; a deferral spends no grant, so the ask launches on the pass the queue drains. */
+export const regrantDefers = (queued: number, limit = REGRANT_JUDGE_BACKLOG): boolean => queued >= limit
+
 /** May a thread be re-granted? An open ticket: by its work's state. No ticket ever: yes, it is starved work, unless
  *  its request is with the judge now. Only ended tickets: no, the work is decided (finished, awaiting its pull
  *  requests, or stopped) and would be duplicated. */
@@ -121,7 +136,9 @@ export const sweepReasonCounts = (passed: SweepResult['passed']): Record<string,
   for (const p of passed ?? []) counts[p.reason] = (counts[p.reason] ?? 0) + 1
   return counts
 }
-export interface RegrantCounters { day: string, perIssue: Record<string, number>, cappedOn?: Record<string, string> }
+export interface RegrantCounters { day: string, perIssue: Record<string, number>, cappedOn?: Record<string, string>,
+  /** Threads whose deferral the day already said, so a board-wide backlog is not thousands of identical lines. */
+  deferredOn?: Record<string, string> }
 /** Grants this issue already spent today. Counters from another day read as zero, which is what the day rollover means. */
 export const regrantUsed = (counters: RegrantCounters | undefined, key: string, day: string): number =>
   counters?.day === day ? counters.perIssue[key] ?? 0 : 0
@@ -312,6 +329,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     githubAs: cfg.githubTokenFile ? 'token file' : 'gh login',
     maxWorkers: cfg.maxConcurrent ?? 4, tickMs: cfg.tickMs ?? 30_000,
     regrantCap: cfg.regrantCap ?? REGRANT_CAP, priorityRegrantCap: cfg.priorityRegrantCap ?? PRIORITY_REGRANT_CAP,
+    regrantJudgeBacklog: cfg.regrantJudgeBacklog ?? REGRANT_JUDGE_BACKLOG,
   })
   const issueOf = (m: OutboundMessage): string | undefined =>
     m.channel.source === 'github' ? (m.channel.address as { issue?: string } | undefined)?.issue : undefined
@@ -367,6 +385,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         judging: !!t?.evaluating || (t?.pending.length ?? 0) > 0,
       } },
     })
+  /** The judge's unanswered work this pass: read once per poll, because the lane asks per open issue. */
+  let judgeQueued = 0
   const github = githubApi
     ? new GithubSource(githubApi, {
         repo: cfg.githubRepo ?? '', self: cfg.githubSelf ?? cfg.self, bots: cfg.bots,
@@ -393,6 +413,16 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
               log.line('info', 'regrant.capped', { thread: key, issue, day, used: regrantUsed(counters, key, day), cap })
               repos.kv.set(REGRANT_KEY, { day, perIssue: counters?.perIssue ?? {},
                 cappedOn: { ...(counters?.cappedOn ?? {}), [key]: day } })
+            }
+            return false
+          }
+          // A grant buys a judge turn: a backed-up judge defers it, and the deferral spends no grant (agent-inbox#1410).
+          const backlogLimit = cfg.regrantJudgeBacklog ?? REGRANT_JUDGE_BACKLOG
+          if (regrantDefers(judgeQueued, backlogLimit)) {
+            if (counters?.deferredOn?.[key] !== day) {
+              log.line('info', 'regrant.deferred', { thread: key, issue, day, queued: judgeQueued, limit: backlogLimit })
+              repos.kv.set(REGRANT_KEY, { day, perIssue: counters?.perIssue ?? {}, cappedOn: counters?.cappedOn ?? {},
+                deferredOn: { ...(counters?.deferredOn ?? {}), [key]: day } })
             }
             return false
           }
@@ -1542,6 +1572,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     await closer.flush()
     let triggers: Trigger[] = []
     if (github) {
+      // Read here, once, for the grants this pass's poll is about to ask for: the re-grant lane asks per open issue.
+      judgeQueued = judgeBacklog(repos.threads.active(), judgeQueue.length)
       const pollAt = Date.now()
       enter('poll')
       // A failing poll is not a quiet tick: a router that cannot hear GitHub looks healthy forever, so three
@@ -1779,6 +1811,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     noteJudge(finished)
     log.line('info', 'tick', {
       n: sweeps, inflight: repos.threads.active().filter(t => t.evaluating).length,
+      judgeQueued,
       running: executor.running, parked: executor.parked, cap: executor.capacity,
       open: repos.tickets.open().length, ms: finished - started,
       ...starvation(),
@@ -3101,6 +3134,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const regrantCap = positiveNumber('PI_SUPERAGENT_REGRANT_CAP', env.PI_SUPERAGENT_REGRANT_CAP)
   const sweepEvalBound = positiveNumber('PI_SUPERAGENT_SWEEP_EVAL_BOUND', env.PI_SUPERAGENT_SWEEP_EVAL_BOUND)
   const priorityRegrantCap = positiveNumber('PI_SUPERAGENT_PRIORITY_REGRANT_CAP', env.PI_SUPERAGENT_PRIORITY_REGRANT_CAP)
+  const regrantJudgeBacklog = positiveNumber('PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG', env.PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG)
   const workerMemoryGb = positiveNumber('PI_SUPERAGENT_WORKER_MEMORY_GB', env.PI_SUPERAGENT_WORKER_MEMORY_GB)
   const judgeReadyMs = positiveNumber('PI_SUPERAGENT_JUDGE_READY_MS', env.PI_SUPERAGENT_JUDGE_READY_MS)
   const judgeStallMs = positiveNumber('PI_SUPERAGENT_JUDGE_STALL_MS', env.PI_SUPERAGENT_JUDGE_STALL_MS)
@@ -3146,6 +3180,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(regrantCap === undefined ? {} : { regrantCap: Math.floor(regrantCap) }),
     ...(sweepEvalBound === undefined ? {} : { sweepEvalBound: Math.floor(sweepEvalBound) }),
     ...(priorityRegrantCap === undefined ? {} : { priorityRegrantCap: Math.floor(priorityRegrantCap) }),
+    ...(regrantJudgeBacklog === undefined ? {} : { regrantJudgeBacklog: Math.floor(regrantJudgeBacklog) }),
     workerLimits: {
       ...(env.PI_SUPERAGENT_WORKER_LIMITS === 'off' ? { off: true } : {}),
       ...(workerMemoryGb === undefined ? {} : { memoryGb: workerMemoryGb }),
