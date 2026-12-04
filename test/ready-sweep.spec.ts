@@ -3,7 +3,12 @@
 // agent-ready issues idled 62 to 84 hours against five free slots. These are the rules that keep that ask a
 // last resort — and the pin that it never speaks as a person.
 import { describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Engine, MemoryRepositories, UserError, runningAssignment } from '../src/core/index.ts'
+import { openLog } from '../src/pi/log.ts'
+import { sweepPassFields } from '../src/pi/extension.ts'
 import type { Assessor, Candidate, EngineOptions, Executor, Outcome, OutboundMessage, Policy, SweepCandidate, SweepPass, Ticket, Trigger } from '../src/core/index.ts'
 
 const OWNER = { source: 'github', id: 'octocat' }
@@ -482,5 +487,28 @@ describe('an issue whose ticket ended is re-armed, bounded, and a thread somebod
     answer(h, 1)
     expect(h.sweep([issue('10', 42)], { ...over, cursor: at(60) }).swept,
       'the re-arm did not eat issue 10’s one ask of the day').toBe('github:#10')
+  })
+
+  // PR #218 promised the pass line shows what the sweep re-armed and printed none, so a re-armed issue read as a never-ticketed one (agent-inbox#1459).
+  it('carries the day’s re-arm counts on the pass line as key=value tokens', () => {
+    const h = harness()
+    const ticket = h.openTicket('9')
+    h.finish(ticket.id)
+    const r = rearms()
+    expect(h.sweep([issue('9', 40)], r.over).swept).toBe('github:#9')
+    let seen = answer(h, 1)
+    expect(h.sweep([issue('9', 45)], { ...r.over, cursor: at(55) }).swept).toBe('github:#9')
+    seen = answer(h, seen)
+    const out = h.sweep([issue('9', 50)], { ...r.over, cursor: at(60) })
+    expect(out.passed, 'the third pass meets the issue past its bound').toEqual([{ thread: 'github:#9', reason: 'rearmExhausted' }])
+    const dir = mkdtempSync(join(tmpdir(), 'pi-sweep-line-'))
+    try {
+      const rearmsRow = { day: DAY, perIssue: { 'github:#9': r.spent('github:#9') } }
+      openLog(dir).line('info', 'sweep.passed', sweepPassFields(out, DAY, rearmsRow))
+      expect(readFileSync(join(dir, 'engine.log'), 'utf8'))
+        .toMatch(/sweep\.passed day=2026-11-24 skipped=no-eligible-issue passed=1 reasons=\{"rearmExhausted":1\} rearmed=2 rearmExhausted=1/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

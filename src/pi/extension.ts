@@ -143,14 +143,19 @@ export const wakeAtOf = (state: string, wakeAt: string | undefined, at: string, 
 export const sweepCount = (counters: RegrantCounters | undefined, day: string): number =>
   counters?.day === day ? Object.values(counters.perIssue).reduce((used, n) => used + n, 0) : 0
 /** `SweepResult.passed` counted per reason, first-seen order: the histogram the `sweep.passed` line carries. */
-export const sweepReasonCounts = (passed: SweepResult['passed'], rearmed = 0): Record<string, number> => {
+export const sweepReasonCounts = (passed: SweepResult['passed']): Record<string, number> => {
   const counts: Record<string, number> = {}
   for (const p of passed ?? []) counts[p.reason] = (counts[p.reason] ?? 0) + 1
-  // The re-arm count rides in the same histogram, so one grep of the pass line shows what the sweep restarted, and
-  // `rearmExhausted` shows what it stopped restarting. The line's shape is unchanged: `reasons={"k":n,...}`.
-  if (rearmed) counts.rearmed = rearmed
   return counts
 }
+/** Issues past the day's re-arm bound — the threads the lane stopped re-arming, in the `rearmExhausted=` token. */
+export const rearmExhaustedCount = (counters: RegrantCounters | undefined, day: string, bound = SWEEP_REARM_BOUND): number =>
+  counters?.day === day ? Object.values(counters.perIssue).filter(used => used >= bound).length : 0
+/** The `sweep.passed` fields: a re-arm returns `swept` (src/core/intake.ts:256-256) and emits `sweep.emitted`, so its counts come from the day's counters, never `out.rearmed`. */
+export const sweepPassFields = (out: SweepResult, day: string, rearms: RegrantCounters | undefined) => ({
+  day, skipped: out.skipped, passed: out.passed?.length ?? 0, reasons: sweepReasonCounts(out.passed),
+  rearmed: sweepCount(rearms, day), rearmExhausted: rearmExhaustedCount(rearms, day),
+})
 export interface RegrantCounters { day: string, perIssue: Record<string, number>, cappedOn?: Record<string, string>,
   /** Threads whose deferral the day already said, so a board-wide backlog is not thousands of identical lines. */
   deferredOn?: Record<string, string> }
@@ -502,8 +507,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     const thread = out.swept ?? out.reasked
     if (!thread) {
       // The sibling of `sweep.emitted`, so a pass that starts nobody explains itself in the same file (agent-inbox#1084).
-      log.line('info', 'sweep.passed', { day, skipped: out.skipped,
-        passed: out.passed?.length ?? 0, reasons: sweepReasonCounts(out.passed, out.rearmed ? 1 : 0) })
+      log.line('info', 'sweep.passed', sweepPassFields(out, day, rearmCounters))
       return
     }
     // Named on the panel's ticket row and in the log, because the question a sweep raises is "why is this running?".
