@@ -122,6 +122,13 @@ export const SWEEP_CURSOR_KEY = 'router:sweep:cursor'
 /** One sweep per issue per day. The sweep is a liveness lane, not a launcher: the judge's answer is not a promise. */
 export const SWEEP_CAP = 1
 /**
+ * Re-arms per issue per day, for an issue whose tickets have all ENDED (agent-inbox board rule, 2026-12-04: "if
+ * someone is working on an issue, then fine. But if no one is, then the superagent needs to get it moving"). Kept
+ * apart from `SWEEP_KEY` so an ended ticket's re-arm does not eat the day's one ordinary sweep.
+ */
+export const SWEEP_REARM_KEY = 'router:sweep:rearm'
+export const SWEEP_REARM_BOUND = 2
+/**
  * The appointment a `waiting` report gets when it names none, in hours (`PI_SUPERAGENT_WAKE_DEFAULT_HOURS`): long
  * enough for a build or a training run to finish, short enough that a park is found the same day (agent-inbox#1127).
  */
@@ -136,9 +143,12 @@ export const wakeAtOf = (state: string, wakeAt: string | undefined, at: string, 
 export const sweepCount = (counters: RegrantCounters | undefined, day: string): number =>
   counters?.day === day ? Object.values(counters.perIssue).reduce((used, n) => used + n, 0) : 0
 /** `SweepResult.passed` counted per reason, first-seen order: the histogram the `sweep.passed` line carries. */
-export const sweepReasonCounts = (passed: SweepResult['passed']): Record<string, number> => {
+export const sweepReasonCounts = (passed: SweepResult['passed'], rearmed = 0): Record<string, number> => {
   const counts: Record<string, number> = {}
   for (const p of passed ?? []) counts[p.reason] = (counts[p.reason] ?? 0) + 1
+  // The re-arm count rides in the same histogram, so one grep of the pass line shows what the sweep restarted, and
+  // `rearmExhausted` shows what it stopped restarting. The line's shape is unchanged: `reasons={"k":n,...}`.
+  if (rearmed) counts.rearmed = rearmed
   return counts
 }
 export interface RegrantCounters { day: string, perIssue: Record<string, number>, cappedOn?: Record<string, string>,
@@ -457,6 +467,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     const at = deps.now ? deps.now() : new Date().toISOString()
     const day = at.slice(0, 10)
     const counters = repos.kv.get<RegrantCounters>(SWEEP_KEY)
+    const rearmCounters = repos.kv.get<RegrantCounters>(SWEEP_REARM_KEY)
     const out = engine.sweepReady({
       slots: executor.capacity - executor.running,
       cursor: repos.kv.get<string>(SWEEP_CURSOR_KEY) ?? at,
@@ -477,6 +488,14 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         const next = regrantPlan(counters, thread, day, SWEEP_CAP)
         if (next) repos.kv.set(SWEEP_KEY, next)
       },
+      // An issue whose tickets have all ended gets its work put back in the lane, bounded so a hard issue cannot
+      // loop: past the day's re-arm bound the pass line says `rearmExhausted` and the thread is left alone.
+      rearmBound: SWEEP_REARM_BOUND,
+      rearmUsed: (thread, day) => regrantUsed(rearmCounters, thread, day),
+      spendRearm: (thread, day) => {
+        const next = regrantPlan(rearmCounters, thread, day, SWEEP_REARM_BOUND)
+        if (next) repos.kv.set(SWEEP_REARM_KEY, next)
+      },
     })
     // The position advances only over ground a pass read.
     if (!out.skipped) repos.kv.set(SWEEP_CURSOR_KEY, at)
@@ -484,13 +503,14 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     if (!thread) {
       // The sibling of `sweep.emitted`, so a pass that starts nobody explains itself in the same file (agent-inbox#1084).
       log.line('info', 'sweep.passed', { day, skipped: out.skipped,
-        passed: out.passed?.length ?? 0, reasons: sweepReasonCounts(out.passed) })
+        passed: out.passed?.length ?? 0, reasons: sweepReasonCounts(out.passed, out.rearmed ? 1 : 0) })
       return
     }
     // Named on the panel's ticket row and in the log, because the question a sweep raises is "why is this running?".
     repos.kv.set(WON_SLOT_KEY, { ...(repos.kv.get<Record<string, string>>(WON_SLOT_KEY) ?? {}), [thread]: 'swept' })
     log.line('info', out.swept ? 'sweep.emitted' : 'sweep.reasked', { thread, day, passed: out.passed?.length ?? 0,
-      ...(out.ticketId ? { ticket: out.ticketId } : {}), ...(out.parked ? { parked: true } : {}) })
+      ...(out.ticketId ? { ticket: out.ticketId } : {}), ...(out.parked ? { parked: true } : {}),
+      ...(out.rearmed ? { rearmed: true } : {}) })
   }
 
   // Judgement prompts go to a headless session. Sending them into this session is what made the operator's

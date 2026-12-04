@@ -182,11 +182,17 @@ describe('the sweep leaves alone every thread that is not idle work', () => {
     expect(out.passed).toEqual([{ thread: 'github:#9', reason: 'ticketStopped' }])
   })
 
-  it('skips a ticket that finished, because its person has been answered', () => {
+  // Superseded 2026-12-04 by the operator's rule ("if someone is working on an issue, then fine. But if no one is,
+  // then the superagent needs to get it moving"): a finished ticket no longer ends the issue for the sweep. What
+  // stays terminal is a person's stop, pinned above, and the re-arm is bounded, pinned below.
+  it('re-arms a ticket that finished, because nobody is on the issue any more', () => {
     const h = harness()
     const ticket = h.openTicket('9')
     h.finish(ticket.id)
-    expect(h.sweep([issue('9', 40)], { cursor: at(50) }).passed).toEqual([{ thread: 'github:#9', reason: 'ticketEnded' }])
+    const out = h.sweep([issue('9', 40)], { cursor: at(50) })
+    expect(out.swept).toBe('github:#9')
+    expect(out.rearmed, 'the pass line gets to say this restarted finished work, not that it found a new ask').toBe(true)
+    expect(out.passed).toEqual([])
   })
 
   it('leaves a thread with activity past its cursor to the comment path', () => {
@@ -364,5 +370,117 @@ describe('a thread parked waiting is idle work once its wake has passed', () => 
     h.park(ticket.id)
     expect(h.sweep([issue('9', 40)], over).passed).toEqual([{ thread: 'github:#9', reason: 'sweptToday' }])
     expect(h.sweep([issue('9', 40)], { ...over, day: '2026-11-25' }).reasked).toBe('github:#9')
+  })
+})
+
+// The box at 20:20Z 2026-12-04: `sweep.passed skipped=no-eligible-issue reasons={"liveTicket":10,"liveActivity":12,
+// "ticketEnded":7,...}` while the lane ran 1 of 14 slots. The 7 were open, agent-ready issues whose ticket had ENDED —
+// finished, stalled, or died — which the pass walked past forever, so the issue sat with nobody on it and no path back
+// into the lane. The operator's rule for that: "if someone is working on an issue, then fine. But if no one is, then
+// the superagent needs to get it moving." Getting it moving is bounded, so a hard issue cannot loop a worker in.
+describe('an issue whose ticket ended is re-armed, bounded, and a thread somebody is on is not', () => {
+  /** Answer every ask raised since `from`; a same-day repeat buys no candidate, so answer only what is new. */
+  const answer = (h: ReturnType<typeof harness>, from: number) => {
+    for (const c of h.requests.slice(from)) h.decide(c, { kind: 'ignore', reason: 'chatter' })
+    return h.requests.length
+  }
+  /** The re-arm lane's day counter, in the shape the router keeps in its KV store. */
+  const rearms = () => {
+    const used = new Map<string, number>()
+    const cell = (t: string, day: string) => `${day}|${t}`
+    return { over: { cursor: at(50),
+        rearmUsed: (t: string, day: string) => used.get(cell(t, day)) ?? 0,
+        spendRearm: (t: string, day: string) => void used.set(cell(t, day), (used.get(cell(t, day)) ?? 0) + 1) },
+      used, spent: (t: string, day = DAY) => used.get(cell(t, day)) ?? 0 }
+  }
+
+  it('re-arms an issue whose worker ended, spends one re-arm, and asks the judge on its own account', () => {
+    const h = harness()
+    const ticket = h.openTicket('9')
+    h.finish(ticket.id)
+    const r = rearms()
+    const out = h.sweep([issue('9', 40)], r.over)
+    expect(out.swept).toBe('github:#9')
+    expect(out.rearmed).toBe(true)
+    expect(r.spent('github:#9')).toBe(1)
+    let seen = answer(h, 1)
+    const second = h.sweep([issue('9', 60)], { ...r.over, cursor: at(70) })
+    seen = answer(h, seen)
+    expect(second.swept, 'the second attempt is a new ask, not the engine deduping the first trigger away').toBe('github:#9')
+    expect(r.spent('github:#9'), 'and it is the second of the day').toBe(2)
+    expect(h.requests.slice(1).map(r2 => r2.triggers[0]!.id), 'the judge answers the first re-arm')
+      .toEqual(['sweep:github:#9:2026-11-24:rearm:0'])
+    expect(h.repo.triggers.get('sweep:github:#9:2026-11-24:rearm:1'),
+      'the second attempt is its own trigger id, so the engine cannot dedup it away; the repeat guard is what answers it')
+      .toBeDefined()
+    expect(h.requests.slice(1).every(r2 => r2.triggers[0]!.human === false), 'the router asks, never a person speaking').toBe(true)
+    expect(seen, 'an ask the judge answered the same day is a repeat, so the re-arm buys no second judge turn').toBe(2)
+  })
+
+  it('stops re-arming at the bound, and says so in the pass line', () => {
+    const h = harness()
+    const ticket = h.openTicket('9')
+    h.finish(ticket.id)
+    const r = rearms()
+    let seen = 1
+    expect(h.sweep([issue('9', 40)], r.over).swept).toBe('github:#9')
+    seen = answer(h, seen)
+    expect(h.sweep([issue('9', 45)], { ...r.over, cursor: at(55) }).swept).toBe('github:#9')
+    seen = answer(h, seen)
+    expect(r.spent('github:#9'), 'both passes spent one of the day\'s two re-arms').toBe(2)
+    const out = h.sweep([issue('9', 50)], { ...r.over, cursor: at(60) })
+    expect(out.swept, 'two per issue per day, then the sweep stops').toBeUndefined()
+    expect(out.passed).toEqual([{ thread: 'github:#9', reason: 'rearmExhausted' }])
+    expect(h.sweep([issue('9', 55)], { ...r.over, day: '2026-11-25', cursor: at(65) }).swept,
+      'the bound is per day, so tomorrow the issue moves again').toBe('github:#9')
+  })
+
+  it('does not touch a thread with a worker running on it: somebody is working on that issue', () => {
+    const h = harness()
+    h.openTicket('9')
+    const r = rearms()
+    const out = h.sweep([issue('9', 40)], r.over)
+    expect(out.swept).toBeUndefined()
+    expect(out.passed).toEqual([{ thread: 'github:#9', reason: 'liveTicket' }])
+    expect(r.spent('github:#9'), 'a running worker spends no re-arm').toBe(0)
+    expect(h.launches, 'and no second worker goes onto it').toHaveLength(1)
+  })
+
+  it('does not touch an ended ticket whose wake is still ahead of it: the wake lane owns it', () => {
+    const h = harness()
+    const ticket = h.openTicket('9')
+    h.finish(ticket.id)
+    const r = rearms()
+    const out = h.sweep([issue('9', 40)], { ...r.over, wakePassed: () => false })
+    expect(out.swept).toBeUndefined()
+    expect(out.passed).toEqual([{ thread: 'github:#9', reason: 'wakePending' }])
+    expect(r.spent('github:#9'), 'a scheduled wake spends no re-arm').toBe(0)
+  })
+
+  it('leaves a parked worker with a wake ahead of it exactly as it was, and a person’s stop is still terminal', () => {
+    const h = harness()
+    const parked = h.openTicket('9')
+    h.park(parked.id)
+    expect(h.sweep([issue('9', 40)], { cursor: at(50), wakePassed: () => false }).passed)
+      .toEqual([{ thread: 'github:#9', reason: 'wakePending' }])
+    const stopped = h.openTicket('12')
+    h.engine.stopTicket(stopped.id, 'the operator said stop', 'operator')
+    const r = rearms()
+    const out = h.sweep([issue('12', 45)], { ...r.over, cursor: at(50) })
+    expect(out.passed).toEqual([{ thread: 'github:#12', reason: 'ticketStopped' }])
+    expect(r.spent('github:#12'), 'a withdrawn Mandate is a decision, not idle work').toBe(0)
+  })
+
+  it('spends the re-arm counter, not the day’s one ordinary sweep, so a quiet issue keeps its ask', () => {
+    const h = harness()
+    const ticket = h.openTicket('9')
+    h.finish(ticket.id)
+    const days = new Map<string, string>()
+    const over = { cursor: at(50), cooled: (t: string, day: string) => days.get(t) === day,
+      spend: (t: string, day: string) => void days.set(t, day), rearmUsed: () => 0 }
+    expect(h.sweep([issue('9', 40), issue('10', 41)], over).swept).toBe('github:#9')
+    answer(h, 1)
+    expect(h.sweep([issue('10', 42)], { ...over, cursor: at(60) }).swept,
+      'the re-arm did not eat issue 10’s one ask of the day').toBe('github:#10')
   })
 })

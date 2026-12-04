@@ -308,10 +308,29 @@ Two rules carry the weight, and each is pinned twice in code and once in a model
   says the sweep sent it, and the gate admits it only as `inferred`, which cannot stop a ticket, resume one, or
   speak as an operator's order.
 - **A stopped ticket is terminal, not merely absent.** `mandateWithdrawn` (a `stopped` outcome that did not come
-  from the conversation closing) ends the thread's claim on a slot, and so does any ended ticket on it — the lane
-  does not re-open work a worker reported finished, which is the churn `standingAskEntitled` exists to prevent.
+  from the conversation closing) ends the thread's claim on a slot: the lane does not re-open work a person stopped.
   One ticket shape is not finished work: a thread whose every ticket its worker left `waiting` is a park, and the
   next section is about it.
+
+### A thread whose tickets all ended is work nobody is on (2026-12-04)
+
+The bullet above overreached: it made *any* ended ticket terminal, so an open, agent-ready issue whose worker had
+finished, stalled, or died was walked past forever. Measured on the box at 20:20Z 2026-12-04,
+`sweep.passed skipped=no-eligible-issue reasons={"liveTicket":10,"liveActivity":12,"ticketEnded":7,…}` with the lane
+running **1 of 14 slots** — 7 issues with nobody on them and no path back into the lane. The operator's rule for
+that: "if someone is working on an issue, then fine. But if no one is, then the superagent needs to get it moving."
+
+- **An ended thread is eligible again**, through the same gate as a never-ticketed issue: past the cursor, in scope,
+  not `waiting-on-human`, no live ticket, no mandate withdrawn, and no wake still ahead of it (`wakePending` keeps
+  that skip, and `schedulesWake` is what keeps the appointment alive across the end).
+- **Bounded at two re-arms per issue per day** (`SWEEP_REARM_BOUND`, key `router:sweep:rearm`), so a hard issue
+  cannot loop a worker into a slot every pass. Past the bound the pass reports `rearmExhausted`, which shows up in
+  the `sweep.passed` histogram beside the other reasons. The bound is per day, so the issue moves again tomorrow.
+- **It spends its own counter, not the day's one ask** (`router:sweep`), so re-arming an ended thread does not eat
+  another issue's one ask of the day. Its trigger id carries the attempt (`sweep:<thread>:<day>:rearm:<n>`) because
+  the engine dedups trigger ids forever, and a re-arm of an ask the judge answered the same day is a `repeat`.
+- **What a person is on stays untouched**, under the same skip names the janitor greps: `liveTicket` (a worker
+  running, a `blocked` end, a standing question), `wakePending`, `waitingOnHuman`, `ticketStopped`, `liveActivity`.
 
 `formal/Sweep.tla` checks the lane's own rules — capacity at the ask, one per day, the stopped and decided thread
 skipped, quiet-past-cursor required, a quiet issue eventually asked about — and `formal/Intake.tla` checks the
@@ -341,8 +360,10 @@ report, and 0 of the 19 had a row in the wake table: nobody, machine or person, 
   accept on a thread that already has an open ticket is overruled, so asking the judge would spend the day and
   start nobody. A thread whose ticket **ended** `waiting` is unowned work, and gets the judge ask
   (`sweep.emitted … parked=true`). One per pass, one per thread per day, oldest first: the same shape as the ask.
-- **A `blocked` end, a `failed` end, and a standing question stay stopped.** They ask a person. The pass reports
-  them as `liveTicket`/`ticketEnded`, and `Tickets.recall` refuses them, so neither lane can answer for the person.
+- **A `blocked` end, a standing question, and a person's stop stay stopped.** They ask a person. The pass reports
+  them as `liveTicket` (open ticket) and `ticketStopped` (withdrawn mandate), and `Tickets.recall` refuses them, so
+  neither lane can answer for the person. A `failed` or `ready` end is not in that set: it leaves no person's
+  question standing, and the thread is re-armed under the section above.
 - **The timer speaks as the router, never as a person.** The wake path used to fire with `human: true`, which is
   intake's `resumes` door — the one that wakes a ticket its author stopped. It fires with `human: false` and calls
   `Tickets.recall`, which opens only the two parks a timer is entitled to keep: the open `waiting` park, and a
