@@ -1,7 +1,7 @@
 /** Panel and management API over the engine's own store: the panel can show no count the API denies. */
 import { readFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import type { Engine, Ticket } from '../core/index.ts'
+import { reasonText, type Engine, type Ticket } from '../core/index.ts'
 import type { SqliteRepositories } from './store.ts'
 import type { SessionAssessor } from './assessor.ts'
 import type { RouterConfig } from './router.ts'
@@ -104,7 +104,8 @@ export function readModel(src: PanelSource) {
     },
     evaluating: threads.filter(t => t.evaluating).map(t => ({ key: t.key, evalId: t.evaluating!.id, since: t.evaluating!.startedAt })),
     waitingAssessment: src.assessor.waiting(),
-    recentDecisions: decisions.slice(-25).reverse().map(d => ({ id: d.id, at: d.at, kind: d.kind, reason: d.reason.map(r => r.code).join(','), rules: (d.audit?.rules as string[] | undefined) ?? [], ticket: d.ticketId ?? '' })),
+    // The code alone is not an explanation: a judge's own words are stored under `said`, so the panel renders the text too.
+    recentDecisions: decisions.slice(-25).reverse().map(d => ({ id: d.id, at: d.at, kind: d.kind, reason: d.reason.map(r => r.code).join(','), why: reasonText(d.reason), rules: (d.audit?.rules as string[] | undefined) ?? [], ticket: d.ticketId ?? '' })),
     policy: { version: src.config.policyVersion ?? 'v1', paused: src.isPaused() },
     source: { repo: src.config.githubRepo ?? '' },
   }
@@ -152,7 +153,7 @@ ${m.judge.stalled === true ? `<div class="ask"><strong>The judge has decided not
 </section>
 <section id="trigger"><h2>Trigger</h2>${rows(m.evaluating, ['key', 'evalId', 'since'])}
 <p class="count">Waiting on a judgement: ${m.waitingAssessment.length}</p></section>
-<section id="eval"><h2>Eval <span class="count">(${m.counts.decisions24h} in 24 h)</span></h2>${rows(m.recentDecisions, ['at', 'kind', 'reason', 'rules', 'ticket'])}</section>
+<section id="eval"><h2>Eval <span class="count">(${m.counts.decisions24h} in 24 h)</span></h2>${rows(m.recentDecisions, ['at', 'kind', 'reason', 'why', 'rules', 'ticket'])}</section>
 <section id="workers"><h2>Workers <span class="count">(${m.workers.length} with a tab: ${m.load.running} on a run, ${m.load.parked} parked)</span></h2>
 ${rows(m.workers.map(w => ({ thread: w.ticketId.slice(0, 8), title: w.workspace.split('/').pop() ?? w.workspace, state: w.busy === false ? 'parked' : 'running', screen: `/worker?ticket=${encodeURIComponent(w.ticketId)}`, detail: `${w.watch || w.workspace} · ${w.events} events · quiet ${w.quietSeconds}s` })), ['thread', 'title', 'state', 'detail', 'screen'])}</section>
 <section id="execution"><h2>Execution <span class="count">(${m.open.length} open, ${m.load.running}/${m.load.maxWorkers} working, ${m.load.parked} parked, ${m.load.queued} queued)</span></h2>

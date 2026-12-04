@@ -1,6 +1,6 @@
 /** The Assessor port: renders each Candidate and sends it to the judge, one at a time; the judge's
  *  `ticket_decide` call brings the answer back. */
-import { UserError, reasonText, type Assessor, type AssessmentOutcome, type Candidate, type Engine, type Reason } from '../core/index.ts'
+import { UserError, reasonText, said, type Assessor, type AssessmentOutcome, type Candidate, type Engine, type Reason } from '../core/index.ts'
 import { ACK_FORMAT } from './firstpost.ts'
 import { threadUrl } from './pulls.ts'
 
@@ -131,7 +131,9 @@ export class SessionAssessor implements Assessor {
     if (!candidate) throw new UserError('evalFinished', { eval: evalId })
     const trigger = candidate.triggers[0]
     if (!trigger) throw new UserError('notAdmissible', { reason: 'this eval carries no trigger' })
-    if (this.options.memo && outcome.kind === 'ignore') this.options.memo.set(memoKey(candidate), reasonText(outcome.reason))
+    if (this.options.memo && outcome.kind === 'ignore') {
+      this.options.memo.set(memoKey(candidate), reasonText(typeof outcome.reason === 'string' ? said(outcome.reason) : outcome.reason))
+    }
     // The answer is spent whether the engine takes it or refuses it; rethrow the refusal, free the slot on the way out.
     try {
       this.engine().decide(trigger.id, { ...outcome, evalId })
