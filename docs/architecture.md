@@ -67,6 +67,10 @@ same directory sees the same turn, and a worker that dies holding it costs the s
 for the next merge. Nothing merges by itself — the wake tells the link at the front that it is its turn, and the
 lease is what keeps the link behind it quiet while it lands.
 
+The ready front and the merge floor are the two ideas this repository took from beads, an external tracker it
+evaluated and did not adopt; see [the evaluation](evaluation-beads-task-layer.md) for what was weighed and the
+condition that reopens it.
+
 ### Router and intake
 
 `src/pi/extension.ts` creates the store, GitHub source, judge, executor, outbox, issue closer and panel. By default
