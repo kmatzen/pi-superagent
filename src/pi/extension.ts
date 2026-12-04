@@ -1112,6 +1112,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
           if (probes >= CHANNEL_PROBES_PER_TICK) continue
           probes += 1
           try {
+            if (process.env.SA_READ_DEBUG) console.error('[READ] channel-probe')
             if (await pullApi.pull(ref.repo, ref.number)) { knownPulls.set(key, ref); pull = ref } else notPulls.add(key)
           } catch { continue }
         }

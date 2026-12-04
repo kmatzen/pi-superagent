@@ -406,6 +406,7 @@ export class PullFollower {
   private async read(id: string, pull: PullRef, local: boolean, now: number, reopen = false): Promise<void> {
     let state: PullState | undefined
     try {
+      if (process.env.SA_READ_DEBUG) console.error('[READ] follower id=' + id + ' reopen=' + String(reopen) + ' :: ' + new Error().stack!.split('\n').slice(1, 5).map(s => s.trim().replace(/^at /, '')).join(' <- '))
       state = await this.options.api.pull(pull.repo, pull.number)
     } catch (error) {
       // Unknown is not closed. Ending the wait on a read that failed posts "closed without merging, so this ticket

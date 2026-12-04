@@ -128,6 +128,7 @@ export class FreshnessGate {
     let fp: string
     let askAt = ''
     try {
+      if (process.env.SA_READ_DEBUG) console.error('[READ] freshness.stale ticket=' + ticket.id + ' :: ' + new Error().stack!.split('\n').slice(1, 5).map(s => s.trim().replace(/^at /, '')).join(' <- '))
       const pulls = await Promise.all(target.pulls.map(async pull => `${pull.repo}#${pull.number}:${pullSnapshot(await this.options.api.pull(pull.repo, pull.number))}`))
       const ask = await this.ask(target.ask)
       askAt = ask.at
@@ -181,6 +182,7 @@ export class FreshnessGate {
     const target = watched(ticket, this.options.home)
     if (!target) return
     try {
+      if (process.env.SA_READ_DEBUG) console.error('[READ] freshness.note ticket=' + ticket.id)
       const pulls = await Promise.all(target.pulls.map(async pull => `${pull.repo}#${pull.number}:${pullSnapshot(await this.options.api.pull(pull.repo, pull.number))}`))
       const ask = await this.ask(target.ask)
       this.options.positions.set(key(ticket.id), { fp: fingerprint(pulls, ask.stamp), at: iso(this.options.now?.() ?? Date.now()), askAt: ask.at })

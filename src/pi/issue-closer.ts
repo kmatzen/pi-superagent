@@ -109,6 +109,7 @@ export class IssueCloser {
       const pull = parseThread(follow.thread.slice('github:'.length), this.o.home)
       if (!pull) continue
       try {
+        if (process.env.SA_READ_DEBUG) console.error('[READ] closer.blocking :: ' + new Error().stack!.split('\n').slice(1, 6).map(s => s.trim().replace(/^at /, '')).join(' <- '))
         const state = await this.o.pullApi.pull(pull.repo, pull.number)
         if (!state || state.open) blocking.push(pullUrl(pull))
       } catch { blocking.push(pullUrl(pull)) }
