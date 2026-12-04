@@ -83,4 +83,15 @@ describe('the patch a person pushes', () => {
     // A branch name cannot forge receipt formatting.
     expect(receiptText('#1', 'worker', { state: 'ready', summary: 'x', branch: 'a`b c' })).toContain('branch `abc`')
   })
+
+  it('names the branch on every report that hands work over, including the paste wait (main #199 + #1304)', () => {
+    // Both changes landed on this one `waiting` line in receipts.ts, so both have to hold in it.
+    const paste = { state: 'waiting', summary: 'paste the token here and I continue', branch: 'feat/x', workspace: '/work/T1' }
+    const text = receiptText('#1304', 'worker', paste)
+    expect(text).toMatch(/accepted at any hour/)
+    expect(text).toMatch(/branch `feat\/x` in `/)
+    expect(text).toContain('`git -C /work/T1 push origin feat/x`')
+    expect(receiptText('#1', 'worker', { state: 'failed', summary: 'red', branch: 'b', workspace: '/w' })).toMatch(/branch `b`/)
+    expect(receiptText('#1', 'worker', { state: 'blocked', summary: 'x', question: 'Q?', branch: 'b', workspace: '/w' })).toMatch(/branch `b`/)
+  })
 })
