@@ -130,7 +130,7 @@ describe('what the thread reads when a run ends', () => {
   })
 
   describe('the state a report states is the state of the read it was written from (kmatzen/pi-superagent#180)', () => {
-    // Measured 2026-12-01 on board #1261: viewpath#432 merged at 03:16:39Z, and the receipt posted at 03:24:14Z said
+    // Measured 2026-12-01 on board #1261: the tracker's PR 432 merged at 03:16:39Z, and the receipt posted at 03:24:14Z said
     // "PR 432 sits open waiting for your merge click". The operator answered a question eight minutes moot.
     const URL432 = 'https://github.com/o/r/pull/432'
     const run = {

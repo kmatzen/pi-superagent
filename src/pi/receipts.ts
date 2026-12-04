@@ -43,7 +43,7 @@ const IN_REVIEW_MANY = 'This ticket stays open until its pull requests are merge
 
 /**
  * A pull request the report names, as the router read it *while writing the receipt* (kmatzen/pi-superagent#180).
- * Measured 2026-12-01: viewpath#432 merged at 03:16:39Z, and the report posted at 03:24:14Z said "PR 432 sits open
+ * Measured 2026-12-01: the tracker's PR 432 merged at 03:16:39Z, and the report posted at 03:24:14Z said "PR 432 sits open
  * waiting for your merge click" — a state read before the merge, stated as if it were now.
  */
 export interface PullReport {

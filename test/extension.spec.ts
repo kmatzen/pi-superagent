@@ -1464,7 +1464,7 @@ describe('a pull request per ticket', () => {
   })
 
   it('a pull request that merged between the worker\'s last look and its report is posted as merged, with no merge ask (#180)', async () => {
-    // kmatzen/pi-superagent#180, measured 2026-12-01 on board #1261: viewpath#432 merged at 03:16:39Z, and the
+    // kmatzen/pi-superagent#180, measured 2026-12-01 on board #1261: the tracker's PR 432 merged at 03:16:39Z, and the
     // receipt posted at 03:24:14Z asked the operator for the merge click that had already happened.
     const pulls = pullsFake()
     const f = fixture(true, undefined, undefined, undefined, { pullApi: pulls.api })

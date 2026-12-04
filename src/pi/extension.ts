@@ -799,7 +799,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   const PULL_READ_MS = 5_000
   /**
    * The state of the pull requests a report names, read as the report goes out (kmatzen/pi-superagent#180).
-   * Measured 2026-12-01: viewpath#432 merged at 03:16:39Z and the receipt posted at 03:24:14Z told the operator
+   * Measured 2026-12-01: the tracker's PR 432 merged at 03:16:39Z and the receipt posted at 03:24:14Z told the operator
    * "PR 432 sits open waiting for your merge click" — a report states the state of the read it was written from,
    * and the worker's read predated its own merge. The router already reads these pulls a moment later for the
    * freshness gate; this is that read, taken in front of the receipt and stated in it.
