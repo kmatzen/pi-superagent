@@ -613,7 +613,12 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     assessor,
     // The engine's record, not the judge tool's call: a memo-answered eval decides work and reaches no tool,
     // and a watchdog keyed on the tool alone alarms on a fleet that is deciding fine.
-    emit: event => { if (event.type === 'decision.recorded') noteDecision(event.data.kind) },
+    emit: event => {
+      if (event.type === 'decision.recorded') noteDecision(event.data.kind)
+      // One line per drop, so the count the operator wants is a grep: the judge's turns are the currency here.
+      else if (event.type === 'trigger.repeat') log.line('info', 'trigger.repeat', { trigger: event.data.triggerId,
+        thread: event.data.threadKey, decided: event.data.decisionId, kind: event.data.kind })
+    },
     executor: {
       start: (ticket, assignment) => afterCommit('start', async () => {
         // A poll can launch the assignment before this callback, and a crash can already have replaced it.

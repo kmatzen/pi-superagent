@@ -1634,6 +1634,18 @@ describe('ignores from the card', () => {
     expect(() => h.engine.decide('5', { kind: 'accept', title: 'Fix', scope: 'small', reason: 'chat' })).toThrow(new UserError('notExplicit'))
   })
 })
+describe('the repeat cover is durable', () => {
+  it('is there for the next process to read, so a restart does not re-ask an answered ask', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const decision = h.decide(h.requests.at(-1)!, { kind: 'ignore', reason: 'chatter' })
+    const reopened = new SqliteRepositories((h.repo as unknown as { file: string }).file)
+    expect(reopened.threads.get('chat:t1')?.decided).toMatchObject({ decisionId: decision.id, kind: 'ignore' })
+    expect(reopened.triggers.disposition('1')?.decisionId).toBe(decision.id)
+    reopened.close()
+  })
+})
+
 describe('release, stop and attach doors (audit 2026-11-11)', () => {
   it('releases a worker and hands back the message it was delivered but never read', () => {
     const h = harness()
