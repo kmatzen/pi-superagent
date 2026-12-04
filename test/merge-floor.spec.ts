@@ -5,6 +5,7 @@ import { afterAll, describe, expect, it } from 'vitest'
 import { Locks, type Ticket, type TicketEdge } from '../src/core/index.ts'
 import { SqliteRepositories } from '../src/pi/store.ts'
 import { mergeFloor, stackFront, stackOf, type MergedLink, type MergeFloorPorts } from '../src/pi/merge-stack.ts'
+import { renderCandidate } from '../src/pi/assessor.ts'
 import { createRouterExtension, type PiLike, type RegisteredTool } from '../src/pi/extension.ts'
 import type { RouterConfig, SdkSurface } from '../src/pi/router.ts'
 import type { PullState } from '../src/pi/pulls.ts'
@@ -130,6 +131,22 @@ describe('the merge wake', () => {
     expect(w.woke[0]!.text).toContain('https://github.com/o/r/pull/first merged')
     expect(w.woke[0]!.text).toContain('You hold the merge floor on this stack for 1 minutes')
     expect(w.events.map(e => e.event)).toContain('merge.floor_given')
+  })
+
+  it('says in the judge prompt that the router sent the wake, not the person its author line carries', () => {
+    const w = stacked()
+    expect(mergeFloor(w.ports, w.land('first'))).toEqual({ woke: 'second', reason: 'floor given' })
+    // The wake is a human trigger authored by whoever merged, so the render is the only place a judge learns the router wrote it.
+    const text = renderCandidate({
+      evalId: 'e1', key: 'github:#91', id: '#91', strength: 'explicit', policyVersion: 'v1',
+      thread: { key: 'github:#91' },
+      triggers: [{ id: 't1', actor: { source: 'github', id: 'octocat' }, human: true, at,
+        text: w.woke[0]!.text, meta: { via: 'merge-floor' } }],
+      tickets: [],
+    } as never)
+    expect(text, 'a wake that carries a person\'s login has to say the router wrote it')
+      .toContain('The merge floor sent this, from the router')
+    expect(text, 'the sweep line belongs to the sweep alone').not.toContain('The ready sweep sent this')
   })
 
   it('gives the floor to the link at the front, and tells the one behind it to prepare', () => {
