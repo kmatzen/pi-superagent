@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Engine, MemoryRepositories, UserError, runningAssignment } from '../src/core/index.ts'
 import { openLog } from '../src/pi/log.ts'
-import { sweepPassFields } from '../src/pi/extension.ts'
+import { sweepPassFields, sweepReadBoard } from '../src/pi/extension.ts'
 import type { Assessor, Candidate, EngineOptions, Executor, Outcome, OutboundMessage, Policy, SweepCandidate, SweepPass, Ticket, Trigger } from '../src/core/index.ts'
 
 const OWNER = { source: 'github', id: 'octocat' }
@@ -510,5 +510,18 @@ describe('an issue whose ticket ended is re-armed, bounded, and a thread somebod
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('the sweep read position moves over ground a pass read', () => {
+  // A frozen position skips a thread as `liveActivity` for ever, and its parked worker has no lane left (agent-inbox#1482).
+  it('advances past a pass that read the board and passed on every candidate', () => {
+    expect(sweepReadBoard('no-eligible-issue'), 'it read every candidate on the board').toBe(true)
+    expect(sweepReadBoard(undefined), 'a pass that swept read the board too').toBe(true)
+  })
+
+  it('keeps the position over a pass that never reached the board', () => {
+    expect(sweepReadBoard('no-slots'), 'the pass returned on the slot count').toBe(false)
+    expect(sweepReadBoard('eval-busy'), 'the pass returned on the standing eval').toBe(false)
   })
 })
