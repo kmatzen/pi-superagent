@@ -98,7 +98,9 @@ if [ -f "$STATE/config.env" ]; then
   done < "$STATE/config.env"
 fi
 # Every pi session lives in herdr, the router included: it is the agent named $SESSION in this workspace,
-# next to the workers it starts. No herdr, no router: the health check retries until herdr is back.
+# next to the workers it starts -- unless a pane that is not the router already wears that name, when the router
+# takes a numbered one and records it in $ROUTER_PLACE (see agent_name_free). No herdr, no router: the health
+# check retries until herdr is back.
 SESSION="${SESSION_FLAG:-${PI_SUPERAGENT_SESSION:-superagent}}"
 HERDR_BIN="${PI_SUPERAGENT_HERDR:-$(command -v herdr || echo herdr)}"
 WORKSPACE_LABEL="${PI_SUPERAGENT_HERDR_WORKSPACE:-superagent}"
@@ -197,7 +199,87 @@ workspace_id() {
   "$HERDR_BIN" workspace list 2>/dev/null | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const w=(JSON.parse(d).result?.workspaces??[]).find(w=>w.label===process.argv[1]);process.stdout.write(w?w.workspace_id:"")})' "$WORKSPACE_LABEL"
 }
 herdr_up() { "$HERDR_BIN" workspace list >/dev/null 2>&1; }
-running() { "$HERDR_BIN" agent get "$SESSION" >/dev/null 2>&1; }
+
+# ---- whose pane is this? -------------------------------------------------------------------------
+# `running` used to be `herdr agent get "$SESSION"`, and any answer counted as the router. Measured
+# 2026-12-04 18:18Z (agent-inbox#1451): an eval worker's pane was registered under the router's own name, so
+# `start` refused with "already running: herdr agent superagent", exit 1, for 20 minutes -- the lane launched
+# nothing while the board counted two agents, and the operator cleared it by hand with `herdr agent rename`.
+# A name is a string any launcher on the box may pick, so it is no longer the proof. Ownership is proved by
+# four things this router owns, and any one of them is enough: the pane and tab ids `start` recorded in
+# $ROUTER_PLACE; the session uuid in $STATE/session-id, which pi writes into the session path herdr reports;
+# and the pane's cwd, which is $STATE only for the tab `start` opens (a worker pane is a ticket checkout).
+agent_json() { "$HERDR_BIN" agent get "$1" 2>/dev/null; }
+
+# The agent JSON on stdin names this router? argv: recorded pane, recorded tab, recorded session id, state dir.
+# Every clause demands its proof be non-empty, so a router that recorded nothing proves nothing by it.
+agent_is_ours() {
+  node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const a=(()=>{try{return JSON.parse(d)?.result?.agent}catch{return null}})();const [pane,tab,sid,st]=process.argv.slice(1);const sess=String(a?.agent_session?.value??a?.agent_session??"");const cwd=String(a?.cwd??""),fg=String(a?.foreground_cwd??"");const ours=!!a&&((pane!==""&&a.pane_id===pane)||(tab!==""&&a.tab_id===tab)||(sid!==""&&sess.includes(sid))||(st!==""&&(cwd===st||fg===st)));process.exit(ours?0:1)})' "$@"
+}
+
+# The proofs, read from what `start` wrote. The session id falls back to the file, because `start` writes it
+# before herdr is touched and a router booted by an older build has it while having recorded no pane.
+router_proofs() {
+  local sid="$SESSION_ID"
+  [ -n "$sid" ] || sid="$(cat "$STATE/session-id" 2>/dev/null | tr -dc 'A-Za-z0-9-')"
+  printf '%s\n%s\n%s\n' "$(place pane)" "$(place tab)" "$sid"
+}
+
+# The name this router's agent answers to: the one `start` recorded, else the configured one. A router that
+# found its name worn by a stranger started under a numbered name and recorded it here (agent_name_free).
+own_agent_name() { local n; n="$(place name)"; printf '%s\n' "${n:-$SESSION}"; }
+
+# Is the router's agent live? Ask under the recorded name, then the configured one, and take only an answer
+# carrying one of the router's proofs. A pane wearing the bare name and no proof is somebody else's session,
+# and the honest answer about the router is "not running" -- which is code 1, whose remedy is a start.
+running() {
+  local pane tab sid name prev='' json
+  { read -r pane; read -r tab; read -r sid; } < <(router_proofs)
+  for name in "$(own_agent_name)" "$SESSION"; do
+    [ -n "$name" ] && [ "$name" != "$prev" ] || continue
+    prev="$name"
+    json="$(agent_json "$name")" || continue
+    printf '%s' "$json" | agent_is_ours "$pane" "$tab" "$sid" "$STATE" && return 0
+  done
+  return 1
+}
+
+# Ask the router's own agent to exit, and only that one: in pi a second ctrl+c exits the session, so keystrokes
+# aimed at a pane that merely wears the router's name would end somebody else's work (agent-inbox#1451).
+own_agent_send_keys() {
+  local pane tab sid name json
+  { read -r pane; read -r tab; read -r sid; } < <(router_proofs)
+  for name in "$(own_agent_name)" "$SESSION"; do
+    json="$(agent_json "$name")" || continue
+    if printf '%s' "$json" | agent_is_ours "$pane" "$tab" "$sid" "$STATE"; then
+      "$HERDR_BIN" agent send-keys "$name" "$@"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Pick the name to start the router's agent under. Free, or already ours: the configured name. Worn by a
+# stranger: the next numbered name herdr will accept, so a pane that is not the router costs the router a
+# name and never costs it a start. The stranger keeps its session -- renaming or closing another session's
+# pane is the operator's call, which is exactly the hand-clear that ended #1451.
+agent_name_free() {
+  local base="$1" pane tab sid json name i
+  { read -r pane; read -r tab; read -r sid; } < <(router_proofs)
+  json="$(agent_json "$base")" || { printf '%s\n' "$base"; return 0; }
+  printf '%s' "$json" | agent_is_ours "$pane" "$tab" "$sid" "$STATE" && { printf '%s\n' "$base"; return 0; }
+  printf 'superagent: herdr agent %s is a pane that is not this router (%s); starting the router as a numbered name\n' \
+    "$base" "$(printf '%s' "$json" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{let a=null;try{a=JSON.parse(d)?.result?.agent}catch{}process.stdout.write(`pane ${a?.pane_id??"?"}, cwd ${a?.cwd??"?"}`)})' 2>/dev/null)" >&2
+  # herdr names are `[a-z][a-z0-9_-]{0,31}`, so the base is cut to leave room for the suffix.
+  base="${base:0:29}"
+  for i in 2 3 4 5 6 7 8 9; do
+    name="${base}-r${i}"
+    agent_json "$name" >/dev/null 2>&1 || { printf '%s\n' "$name"; return 0; }
+  done
+  echo "superagent: herdr agent $base and $base-r2 through $base-r9 are all panes that are not this router; free one of the names, then start" >&2
+  return 1
+}
+
 place() { [ -f "$ROUTER_PLACE" ] && sed -n "s/^$1=//p" "$ROUTER_PLACE"; }
 
 # ---- the engine, as distinct from its herdr tab -----------------------------------
@@ -457,7 +539,7 @@ start() {
     return 1
   fi
   if running; then
-    echo "already running: herdr agent $SESSION" >&2
+    echo "already running: herdr agent $(own_agent_name)" >&2
     return 1
   fi
   # The tab is not the only way in, and herdr's answer is not the whole truth: with the engine alive and its
@@ -508,6 +590,8 @@ start() {
     return 1
   fi
   local ws; ws="$(workspace_id)"
+  # Chosen before the tab exists: a router whose every name is worn by a stranger must not leave a tab behind.
+  local agent_name; agent_name="$(agent_name_free "$SESSION")" || return 1
   if [ -z "$ws" ]; then
     local made; made="$("$HERDR_BIN" workspace create --label "$WORKSPACE_LABEL" --cwd "$STATE" --no-focus)" || return 1
     ws="$(printf '%s' "$made" | field result workspace workspace_id)"
@@ -533,10 +617,10 @@ start() {
   local pane_id tab_id
   pane_id="$(printf '%s' "$tab" | field result root_pane pane_id)"
   tab_id="$(printf '%s' "$tab" | field result tab tab_id)"
-  printf 'pane=%s\ntab=%s\nworkspace=%s\n' "$pane_id" "$tab_id" "$ws" > "$ROUTER_PLACE"
+  printf 'pane=%s\ntab=%s\nworkspace=%s\nname=%s\n' "$pane_id" "$tab_id" "$ws" "$agent_name" > "$ROUTER_PLACE"
   local out tries=0
   # A new tab's shell takes a moment to reach its prompt, and herdr starts an agent only at a prompt.
-  until out="$("$HERDR_BIN" agent start "$SESSION" --kind pi --pane "$pane_id" --timeout 120000 -- --session-id "$SESSION_ID" 2>&1)"; do
+  until out="$("$HERDR_BIN" agent start "$agent_name" --kind pi --pane "$pane_id" --timeout 120000 -- --session-id "$SESSION_ID" 2>&1)"; do
     if printf '%s' "$out" | grep -q agent_pane_busy && [ "$tries" -lt 30 ]; then tries=$((tries+1)); sleep 1; continue; fi
     # Waiting on a startup prompt is a router that exists: the operator answers it in its tab.
     if printf '%s' "$out" | grep -q agent_not_ready; then
@@ -567,8 +651,8 @@ stop() {
   if ! running && [ -z "$engines" ]; then echo "not running"; rm -f "$STOP_MARKER"; return 0; fi
   : > "$STOP_MARKER"
   # esc ends a running turn; in pi, ctrl+c clears the editor and a second ctrl+c exits.
-  "$HERDR_BIN" agent send-keys "$SESSION" esc >/dev/null 2>&1
-  "$HERDR_BIN" agent send-keys "$SESSION" ctrl+c ctrl+c >/dev/null 2>&1
+  own_agent_send_keys esc >/dev/null 2>&1
+  own_agent_send_keys ctrl+c ctrl+c >/dev/null 2>&1
   local waited=0
   while running && [ "$waited" -lt "$GRACE" ]; do sleep 1; waited=$((waited+1)); done
   local tab_id; tab_id="$(place tab)"
@@ -640,7 +724,7 @@ status() {
   # `kill`. Read from the guard's receipt, so the claim is the engine's record and not this script's hope.
   signals="$signals; $(guard_state)"
   if [ "$tab" -eq 1 ]; then
-    signals="$signals; tab: up (herdr agent $SESSION in workspace $WORKSPACE_LABEL)"
+    signals="$signals; tab: up (herdr agent $(own_agent_name) in workspace $WORKSPACE_LABEL)"
   else
     signals="$signals; tab: absent"
   fi
@@ -692,7 +776,7 @@ status() {
     return 4
   fi
   echo "$signals"
-  echo "running: herdr agent $SESSION in workspace $WORKSPACE_LABEL, state $STATE"
+  echo "running: herdr agent $(own_agent_name) in workspace $WORKSPACE_LABEL, state $STATE"
 }
 
 # A restart is mechanical, and `stop` writes the manual-stop marker as a matter of record. A start that then

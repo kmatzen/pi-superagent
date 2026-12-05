@@ -395,6 +395,15 @@ restart` takes it back: it kills the engine, proves the pid is gone and the pane
 one. If it names a pid it could not stop, that process is yours to end by hand — the restart stopped, and
 started, nothing.
 
+**`start` says a pane is not this router, and boots as `superagent-r2`.** A pane registered under the router's
+name that carries none of its proofs — the pane and tab `start` recorded, the session id in
+`~/.pi/superagent/session-id`, the pane's working directory — is somebody else's session, so the router takes
+the next numbered name, records it in `~/.pi/superagent/router.herdr`, and starts. Measured 2026-12-04: an
+eval worker's pane was registered as `superagent`, and `start` answered `already running: herdr agent
+superagent` for 20 minutes while the lane launched nothing. The router does not rename or close the pane it
+found there: that is your call, with `herdr agent list` to see whose it is and `herdr agent rename` to move it.
+A numbered name is what a stranger at the bare name costs the router, and `status` prints the name it owns.
+
 **Status exits 2 and `health.json` names a `tick`.** The loop is not beating: a pass has been running longer
 than `PI_SUPERAGENT_TICK_STALL_MS`, and `tick.stage` names where it is parked (`poll`, `reconcile`,
 `recovery`, `drain`). `engine.log` repeats it as `tick.stalled`, with the stage's own time, and a pass that
