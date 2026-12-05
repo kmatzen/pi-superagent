@@ -156,6 +156,15 @@ export const sweepPassFields = (out: SweepResult, day: string, rearms: RegrantCo
   day, skipped: out.skipped, passed: out.passed?.length ?? 0, reasons: sweepReasonCounts(out.passed),
   rearmed: sweepCount(rearms, day), rearmExhausted: rearmExhaustedCount(rearms, day),
 })
+/**
+ * Whether a sweep pass read the board, which is the only thing that moves the sweep's read position:
+ * `no-eligible-issue` walked every candidate; `no-slots` and `eval-busy` return before the board is read.
+ * A frozen position makes `liveActivity` permanent — activity is older than the cursor only if the cursor
+ * moves — and a worker parked `waiting` behind it is unreachable by the lane that recalls it (measured
+ * 2026-12-05, agent-inbox#1482: 427 passes, the position pinned at 03:02, 20 threads a pass skipped).
+ */
+export const sweepReadBoard = (skipped: SweepResult['skipped']): boolean =>
+  skipped === undefined || skipped === 'no-eligible-issue'
 export interface RegrantCounters { day: string, perIssue: Record<string, number>, cappedOn?: Record<string, string>,
   /** Threads whose deferral the day already said, so a board-wide backlog is not thousands of identical lines. */
   deferredOn?: Record<string, string> }
@@ -502,8 +511,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         if (next) repos.kv.set(SWEEP_REARM_KEY, next)
       },
     })
-    // The position advances only over ground a pass read.
-    if (!out.skipped) repos.kv.set(SWEEP_CURSOR_KEY, at)
+    if (sweepReadBoard(out.skipped)) repos.kv.set(SWEEP_CURSOR_KEY, at)
     const thread = out.swept ?? out.reasked
     if (!thread) {
       // The sibling of `sweep.emitted`, so a pass that starts nobody explains itself in the same file (agent-inbox#1084).
