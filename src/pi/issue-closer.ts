@@ -18,6 +18,8 @@ export interface IssueCloserOptions {
   now: () => string
   /** A check the ticket's last worker asked for, still to run: the issue stays open until it reports. */
   pendingCheck?: (ticketId: string) => boolean
+  /** The ticket's work reached no GitHub, only a file on this box: closing the issue buries it (agent-inbox#1504). */
+  undelivered?: (ticketId: string) => boolean
   /** How long a close that waits on an open pull request waits before GitHub is asked again. Default 10 min. */
   recheckMs?: number
 }
@@ -94,6 +96,7 @@ export class IssueCloser {
     const closedAt = this.closedHere()[ticket.id]
     if (closedAt && closedAt >= ticket.ended.at) return undefined
     if (this.o.pendingCheck?.(ticket.id)) return undefined
+    if (this.o.undelivered?.(ticketId)) return undefined
     // A newer ticket owns the issue now; closing it would stop that ticket's work.
     if (this.o.tickets.open().some(t => t.channels[0]?.thread === channel.thread)) return undefined
     return Number(address.issue) || undefined

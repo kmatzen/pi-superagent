@@ -166,6 +166,14 @@ export function longWait(command: string): string | undefined {
   return undefined
 }
 
+/** A bundle was how a worker handed over work no GitHub ever received, and the box deleted it (agent-inbox#1504). */
+export function bundleWrite(command: string): string | undefined {
+  if (!/\bgit\b[^\n;|&]*\bbundle\s+create\b/.test(command)) return undefined
+  return 'a git bundle is not how work leaves this box: push the branch, forking the repository if its upstream will '
+    + 'not take your push, and report the pull request. When nothing you can push to exists, report blocked naming the '
+    + 'grant you lack. The router publishes a branch you commit here, so a bundle buys nothing (agent-inbox#1504).'
+}
+
 export function decideToolCall(call: ToolCall, policy: ToolCallPolicy): { deny: string } | undefined {
   if (!policy.allowDelegation && DELEGATION_TOOLS.includes(call.toolName)) {
     return { deny: `${call.toolName} is closed to a ticket worker: work outside this session has no mandate, no workspace bound, and no report` }
@@ -178,7 +186,9 @@ export function decideToolCall(call: ToolCall, policy: ToolCallPolicy): { deny: 
       if (re.test(command)) return { deny: `${name} is blocked for ticket workers; the operator's identity is not yours to use` }
     }
     const wait = longWait(command)
-    return wait ? { deny: wait } : undefined
+    if (wait) return { deny: wait }
+    const bundle = bundleWrite(command)
+    return bundle ? { deny: bundle } : undefined
   }
   if (call.toolName === 'edit' || call.toolName === 'write') {
     const path = String(call.args.path ?? '')

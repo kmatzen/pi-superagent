@@ -1,6 +1,7 @@
 /** What a person reads on the thread when a worker's run ends: what happened, and what they can do next. */
 import type { ReportOrigin } from './report-tool.ts'
 import type { SavedPatch } from './patch-archive.ts'
+import { isPublished } from './patch-archive.ts'
 
 export interface ReportedRun {
   state: string
@@ -118,13 +119,20 @@ const MERGED_ALREADY = (urls: readonly string[], reads: readonly PullReport[]): 
  * The bundle is named too, because the workspace is on the disk the fleet keeps under a free-space floor: on
  * 2026-12-05 one of these patches was swept out of the very directory this line points at.
  */
+/** The patch a person pushes. A path on the box is named only when no GitHub copy exists: the sweep takes
+ *  paths, and a person cannot fetch from one (agent-inbox#1304, #1504). */
 function patchLines(branch: string, workspace?: string, patch?: SavedPatch): string {
   const safe = branch.replace(/[`\s]/g, '').slice(0, 200)
-  const saved = patch ? `\n\nSafe copy (the workspace is swept when the disk fills; this is not): \`${patch.file}\` `
-    + `\u2014 \`git clone --branch ${safe} ${patch.file}\` takes it with the history.` : ''
-  if (!workspace) return `\n\n**Patch, ready for a person to push:** branch \`${safe}\` in this ticket's workspace.${saved}`
-  return `\n\n**Patch, ready for a person to push:** branch \`${safe}\` in \`${workspace}\`. One command: `
-    + `\`git -C ${workspace} push origin ${safe}\`${saved}`
+  if (patch && isPublished(patch)) {
+    const fetch = `git fetch ${patch.cloneUrl} ${patch.ref} && git checkout -b ${safe} FETCH_HEAD`
+    return `\n\n**Patch, published:** [\`${patch.ref}\`](${patch.url}) on \`${patch.remote}\` (\`${patch.sha.slice(0, 12)}\`), `
+      + `\`${safe}\` off its target. One command: \`${fetch}\`.`
+  }
+  const where = workspace ? ` \`${workspace}\`` : " this ticket's workspace"
+  if (!patch) return `\n\n**Patch, not delivered:** branch \`${safe}\` in${where}, on this box only.`
+  return `\n\n**Patch, not delivered:** branch \`${safe}\` in${where}. No GitHub copy exists — the push failed, and the `
+    + `only copy is the bundle \`${patch.file}\`, which the fleet's disk sweep deletes with the archive. A person `
+    + `with rights pushes it, then this ticket can end.`
 }
 /**
  * The terminal end, said out loud. A `ready` report with no pull request ends the ticket in the engine and
@@ -139,6 +147,10 @@ const FINISHED = 'This ticket ends with the report: no pull request is open on i
 const FINISHED_PATCH = 'This ticket ends with the report: no pull request is open on it, and this work lands when a person pushes '
   + 'the branch above. Nothing runs it now, and this issue closes with it. A comment on the closed issue, or reopening it, '
   + 'starts the work again; nothing else does. Push it, or comment here to keep the ticket open for it.'
+
+/** Said when the patch reached no GitHub: the ticket stays open, because closing it buries work that exists only as a file. */
+const UNDELIVERED = 'This ticket does not end with the report: the patch above is on the fleet box and on no GitHub, so nothing '
+  + 'follows it and the disk sweep takes it. A person with rights pushes the branch, and a comment here calls a worker back.'
 
 // checksPending (inbox#667): a followed pull's checks are still running, so an event, not the timer, is the next check.
 export function receiptText(thread: string, origin: ReportOrigin, run: ReportedRun, relaunched = false, tracker?: string,
@@ -180,7 +192,11 @@ export function receiptText(thread: string, origin: ReportOrigin, run: ReportedR
         ? `${pasteHead}${pulls}${patch}${mergedTail}\n\n${PASTE_WAIT}`
         : `${freshHead}${pulls}${patch}${mergedTail}${next}`
       if (run.state === 'failed') return `${freshHead}${pulls}${patch}${mergedTail}\n\n${STILL_OPEN}`
-      if (run.state === 'ready' && !pulls) return `${head}${patch}\n\n${run.branch ? FINISHED_PATCH : FINISHED}`
+      if (run.state === 'ready' && !pulls) {
+        if (!run.branch) return `${head}${patch}\n\n${FINISHED}`
+        const landed = run.patch ? isPublished(run.patch) : true
+        return `${head}${patch}\n\n${landed ? FINISHED_PATCH : UNDELIVERED}`
+      }
       // A merged pull request is not in review: the ticket ends when the follower sees it closed, and the receipt
       // says merged rather than asking for the merge that already happened.
       if (run.state === 'ready' && pulls) return `${freshHead}${pulls}${mergedTail || `\n\n${(run.pullRequests?.length ?? 0) > 1 ? IN_REVIEW_MANY : IN_REVIEW}`}`

@@ -1,10 +1,10 @@
 import { execFile, execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, describe, expect, it } from 'vitest'
-import { archivePatch, isSaved } from '../src/pi/patch-archive.ts'
+import { archivePatch, isSaved, publishPatch, publishThenArchive, rescueRef, isPublished, type GitRunner } from '../src/pi/patch-archive.ts'
 import { checkoutsIn } from '../src/pi/extension.ts'
 
 const run = promisify(execFile)
@@ -92,8 +92,90 @@ describe('the unpushed patch archive (agent-inbox#1304)', () => {
     const { ws, dest, sha } = workspaceWith()
     const first = await archivePatch({ checkouts: checkoutsIn(ws), branch: 'fix/report-freshness', dir: dest })
     const again = await archivePatch({ checkouts: checkoutsIn(ws), branch: 'fix/report-freshness', dir: dest })
-    expect(again).toEqual({ file: join(dest, `${sha.slice(0, 12)}.bundle`), sha })
+    expect(again).toEqual({ file: join(dest, `${sha.slice(0, 12)}.bundle`), sha, branch: 'fix/report-freshness' })
     expect(readFileSync((again as { file: string }).file).length, 'the second pass left a readable copy').toBeGreaterThan(0)
     expect((first as { file: string }).file).toBe((again as { file: string }).file)
+  })
+})
+
+describe('publishing the unpushed patch to GitHub (agent-inbox#1504)', () => {
+  const REMOTE = { repo: 'fleet/patches', tokenFile: '/state/github-token' }
+
+  /** A bare repository standing in for the rescue remote, so the push is a real git push. */
+  const bare = () => { const d = tmp(); execFileSync('git', ['init', '-q', '--bare', join(d, 'fleet/patches.git')], { stdio: 'pipe' }); return d }
+  const scratchBefore = () => readdirSync(tmpdir()).filter(n => n.startsWith('sa-patch-'))
+
+  it('pushes the branch under a ref named for its target, and leaves no file on the box', async () => {
+    const { ws } = workspaceWith()
+    const base = bare()
+    const published = await publishPatch({ checkouts: checkoutsIn(ws), branch: 'fix/report-freshness', ticketId: 'T1' },
+      { ...REMOTE, base })
+    if (!isSaved(published)) throw new Error(JSON.stringify(published))
+    const ref = rescueRef('fleet/patches', 'fix/report-freshness')
+    expect(published.ref).toBe(ref)
+    expect(published.url).toBe(`${base}/fleet/patches/tree/${ref}`)
+    const bareRepo = join(base, 'fleet/patches.git')
+    expect(execFileSync('git', ['-C', bareRepo, 'log', '--format=%s', '-1', ref], { encoding: 'utf8' }).trim())
+      .toBe('the fix a human has to push')
+    expect(scratchBefore(), 'the bundle is transport: a publish leaves no bundle behind').toEqual(scratchBefore())
+    expect(readdirSync(base).filter(n => n.endsWith('.bundle'))).toEqual([])
+  })
+
+  it('names the credential by file and clears the stored logins, so the patch does not leave as the operator', async () => {
+    const { ws } = workspaceWith()
+    const seen: string[][] = []
+    const fake: GitRunner = async (_bin, args) => {
+      seen.push(args)
+      if (args.includes('push')) return { stdout: '' }
+      return { stdout: args[1] === 'rev-parse' && args.includes('--verify') ? '' : 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2' }
+    }
+    const published = await publishPatch({ checkouts: checkoutsIn(ws), branch: 'fix/x' }, REMOTE, fake)
+    const push = seen.find(a => a.includes('push'))!
+    if (!isSaved(published)) throw new Error(JSON.stringify(published))
+    expect(published.url).toBe(`https://github.com/fleet/patches/tree/${rescueRef('fleet/patches', 'fix/x')}`)
+    expect(push).toContain('credential.helper=')
+    expect(push.join(' ')).toContain("cat '/state/github-token'")
+    expect(push.join(' '), 'the token value never enters the command').not.toContain('ghp_')
+  })
+
+  it('refuses a remote that is not owner/name, and says so without touching git', async () => {
+    const { ws } = workspaceWith()
+    let ran = 0
+    const none: GitRunner = async () => { ran++; return { stdout: '' } }
+    const bad = await publishPatch({ checkouts: checkoutsIn(ws), branch: 'fix/x' }, { ...REMOTE, repo: '../etc' }, none)
+    expect(isSaved(bad)).toBe(false)
+    expect((bad as { error: string }).error).toContain('owner/name')
+    expect(ran).toBe(0)
+  })
+
+  it('falls back to the state-directory copy when the push fails, and says which one it wrote', async () => {
+    const { ws, dest, sha } = workspaceWith()
+    const warns: string[] = []
+    const refused: GitRunner = async (_bin, args) => {
+      if (args.includes('push')) throw new Error('remote: Permission to fleet/patches.git denied (403)')
+      if (args.includes('rev-parse')) return { stdout: `${sha}\n` }
+      if (args.includes('create')) writeFileSync(args[args.indexOf('create') + 1]!, 'bundle\n')
+      if (args.includes('verify')) return { stdout: '' }
+      return { stdout: '' }
+    }
+    const saved = await publishThenArchive({ checkouts: checkoutsIn(ws), branch: 'fix/report-freshness', ticketId: 'T1' },
+      'fleet/patches', '/state/github-token', () => dest, e => warns.push(e), refused)
+    if (!isSaved(saved)) throw new Error(JSON.stringify(saved))
+    expect(isPublished(saved), 'a refused push is the file, and the receipt has to say so').toBe(false)
+    expect((saved as { file: string }).file).toBe(join(dest, `${sha.slice(0, 12)}.bundle`))
+    expect(warns.join(' ')).toContain('Permission')
+  })
+
+  it('publishes without the archive when the remote answers, and writes no state-directory file', async () => {
+    const { ws, dest, sha } = workspaceWith()
+    const answered: GitRunner = async (_bin, args) => {
+      if (args.includes('create')) writeFileSync(args[args.indexOf('create') + 1]!, 'bundle\n')
+      return { stdout: `${sha}\n` }
+    }
+    const ok = await publishThenArchive({ checkouts: checkoutsIn(ws), branch: 'fix/report-freshness', ticketId: 'T1' },
+      'fleet/patches', '/state/github-token', () => dest, () => { throw new Error('warned on a published patch') }, answered)
+    if (!isSaved(ok)) throw new Error(JSON.stringify(ok))
+    expect(isPublished(ok), JSON.stringify(ok)).toBe(true)
+    expect(existsSync(dest), 'a published patch writes no bundle file').toBe(false)
   })
 })

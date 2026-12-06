@@ -81,14 +81,22 @@ describe('how work reaches a repository', () => {
     // Measured 2026-12-01: five tickets on a personal repository ran their whole run and then stalled here.
     const patch = pullBrief('o/r#7', 'patch-and-receipt')
     expect(patch).toMatch(/cannot push/)
-    expect(patch).toMatch(/a patch and a receipt/)
-    expect(patch).toMatch(/A person with rights pushes it/)
-    expect(patch).toContain('`branch`')
-    expect(patch).toContain('git -C <workspace> push origin <branch>')
-    expect(patch).not.toContain('gh pr create')
+    expect(patch, 'the first route is a fork, which reaches GitHub without the target\'s write rights').toContain('gh repo fork')
+    expect(patch, 'the second route leaves a branch the router publishes').toContain('`branch`')
+    expect(patch, 'with neither route, a person owes the grant, so the ticket says blocked').toMatch(/report blocked/)
+    expect(patch, 'a bundle is not a route out of a read-only upstream (agent-inbox#1504)')
+      .toMatch(/Never a third route[\s\S]*git bundle/)
     expect(patch).not.toContain('Closes o/r#7')
     // Backward compatibility: the old two-way call keeps its exact behaviour.
     expect(pullBrief('o/r#7', true)).toBe(pullBrief('o/r#7'))
+  })
+
+  it('refuses a local archive as delivery on every route, and names the fork when the upstream is read-only', () => {
+    expect(pullBrief('o/r#7')).toMatch(/will not take your push, fork it and open the pull request from the fork/)
+    expect(pullBrief('o/r#7')).toMatch(/Never a git bundle, a patch archive, or a path on this box/)
+    expect(pullBrief(undefined, false), 'a worker with no GitHub at all ends blocked, not ready')
+      .toMatch(/not delivered: report blocked/)
+    expect(pullBrief(undefined, false)).not.toMatch(/report ready with `branch`/)
   })
 
   it('tells a worker the disk is shared and what never belongs on it', () => {
@@ -100,41 +108,50 @@ describe('how work reaches a repository', () => {
 })
 
 describe('the patch a person pushes', () => {
-  it('names the branch and the one command, so the human push is not a hunt', () => {
+  const published = {
+    url: 'https://github.com/fleet/patches/tree/patches/o-r/fix-x', cloneUrl: 'https://github.com/fleet/patches.git',
+    remote: 'fleet/patches', ref: 'patches/o-r/fix-x', sha: 'a1b2c3d4e5f6a1b2', branch: 'fix/x',
+  }
+
+  it('names the branch, and says it is on the box only when nothing published it', () => {
     const text = receiptText('#1304', 'worker', {
       state: 'ready', summary: 'the fix is committed, a human pushes it', branch: 'fix/report-freshness', workspace: '/work/T1',
     })
-    expect(text).toMatch(/\*\*Patch, ready for a person to push:\*\* branch `fix\/report-freshness` in `\/work\/T1`/)
-    expect(text).toContain('`git -C /work/T1 push origin fix/report-freshness`')
-    expect(receiptText('#1', 'worker', { state: 'ready', summary: 'x', branch: 'b' })).toMatch(/branch `b` in this ticket's workspace\./)
-    expect(receiptText('#1', 'worker', { state: 'ready', summary: 'x' })).not.toMatch(/Patch, ready/)
+    expect(text).toMatch(/\*\*Patch, not delivered:\*\* branch `fix\/report-freshness` in `\/work\/T1`, on this box only\./)
+    expect(receiptText('#1', 'worker', { state: 'ready', summary: 'x', branch: 'b' })).toMatch(/branch `b` in this ticket's workspace/)
+    expect(receiptText('#1', 'worker', { state: 'ready', summary: 'x' })).not.toMatch(/Patch, /)
     // A branch name cannot forge receipt formatting.
     expect(receiptText('#1', 'worker', { state: 'ready', summary: 'x', branch: 'a`b c' })).toContain('branch `abc`')
   })
 
   it('names the branch on every report that hands work over, including the paste wait (main #199 + #1304)', () => {
-    // Both changes landed on this one `waiting` line in receipts.ts, so both have to hold in it.
     const paste = { state: 'waiting', summary: 'paste the token here and I continue', branch: 'feat/x', workspace: '/work/T1' }
     const text = receiptText('#1304', 'worker', paste)
     expect(text).toMatch(/accepted at any hour/)
     expect(text).toMatch(/branch `feat\/x` in `/)
-    expect(text).toContain('`git -C /work/T1 push origin feat/x`')
     expect(receiptText('#1', 'worker', { state: 'failed', summary: 'red', branch: 'b', workspace: '/w' })).toMatch(/branch `b`/)
     expect(receiptText('#1', 'worker', { state: 'blocked', summary: 'x', question: 'Q?', branch: 'b', workspace: '/w' })).toMatch(/branch `b`/)
   })
 
-  it('names the copy the disk sweep cannot take, and says the work lands on a human push (#1304)', () => {
-    // The workspace is on the disk the fleet keeps under a free-space floor; on 2026-12-05 it took one of these
-    // patches with the ticket closed on top of it. The receipt has to name a path that outlives the sweep.
-    const text = receiptText('#1304', 'worker', {
-      state: 'ready', summary: 'the fix is committed, a human pushes it', branch: 'fix/x', workspace: '/work/T1',
-      patch: { file: '/state/patches/T1/a1b2c3d4e5f6.bundle', sha: 'a1b2c3d4e5f6a1b2' },
+  it('names a published patch by its GitHub link, and ends the ticket on it (#1504)', () => {
+    const text = receiptText('#1504', 'worker', {
+      state: 'ready', summary: 'the fix is committed and published', branch: 'fix/x', workspace: '/work/T1', patch: published,
     })
-    expect(text).toContain('`git -C /work/T1 push origin fix/x`')
-    expect(text).toMatch(/Safe copy .*`\/state\/patches\/T1\/a1b2c3d4e5f6\.bundle`/)
-    expect(text).toContain('git clone --branch fix/x /state/patches/T1/a1b2c3d4e5f6.bundle')
-    expect(text, 'a closed ticket must not read as shipped code').toMatch(/lands when a person pushes/)
-    expect(text).not.toMatch(/This ticket ends with the report: no pull request is open on it, so nothing runs it now/)
+    expect(text).toMatch(/\*\*Patch, published:\*\* \[`patches\/o-r\/fix-x`\]\(https:\/\/github\.com\/fleet\/patches\/tree\/patches\/o-r\/fix-x\)/)
+    expect(text).toContain('`git fetch https://github.com/fleet/patches.git patches/o-r/fix-x && git checkout -b fix/x FETCH_HEAD`')
+    expect(text, 'a path on the box is not in a receipt that names GitHub').not.toContain('/work/T1')
+    expect(text).toMatch(/lands when a person pushes/)
+  })
+
+  it('says so when the patch reached no GitHub, and refuses to end the ticket on a file (#1504)', () => {
+    const text = receiptText('#1504', 'worker', {
+      state: 'ready', summary: 'the fix is committed', branch: 'fix/x', workspace: '/work/T1',
+      patch: { file: '/state/patches/T1/a1b2c3d4e5f6.bundle', sha: 'a1b2c3d4e5f6a1b2', branch: 'fix/x' },
+    })
+    expect(text).toMatch(/No GitHub copy exists/)
+    expect(text).toContain('`/state/patches/T1/a1b2c3d4e5f6.bundle`')
+    expect(text, 'a ticket whose work is a file on a swept disk is not finished').toMatch(/does not end with the report/)
+    expect(text).not.toMatch(/this issue closes with it/)
     // A report with no patch keeps the ending it had before this existed.
     expect(receiptText('#1', 'worker', { state: 'ready', summary: 'x' })).toMatch(/nothing runs it now/)
   })

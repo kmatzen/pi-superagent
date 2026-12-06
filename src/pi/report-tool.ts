@@ -46,6 +46,16 @@ const NOT_RECORDED = 'not recorded: this ticket has no running worker, so nothin
  *  host stays a rejection — by design, and now said out loud. */
 const PULL_URL_HELP = 'report the URL gh pr create printed, e.g. https://github.com/<owner>/<repo>/pull/<number>'
 
+/** A ready report that names a path on the box as its deliverable closes the ticket over work GitHub never got. */
+const BOX_PATH = /(?:~|\/(?:home|Users|var)\/)[^\s`,)\]]*/
+const ARCHIVE_NAMED = /\.bundle\b|git bundle create|format-patch/i
+const PUSH_BY_A_PERSON = /\b(?:must|needs?|ready for|for a person|someone with rights|please|you)\b[^.\n]{0,40}\bpush\b|\bpush(?: it)?\b[^.\n]{0,30}\b(?:branch|for me|origin)\b/i
+const LOCAL_DELIVERY_HELP = 'a ready report means GitHub holds the work. Push the branch and report the pull request URL; '
+  + 'fork the repository if its upstream will not take your push. When nothing you can push to exists, report blocked and '
+  + 'name the grant you lack: the router publishes a branch you commit in the workspace, so an archive buys nothing. '
+  + 'Measured on agent-inbox#1504: a bundle in the state directory, a closed ticket, no branch on GitHub. '
+  + 'Nothing was reported; call ticket_report again.'
+
 export function reportTool(report: Reporter): ReportTool {
   return {
     name: 'ticket_report', label: 'Report the ticket result',
@@ -88,6 +98,14 @@ export function reportTool(report: Reporter): ReportTool {
       }
       const wake = typeof a.wakeInMinutes === 'number' && Number.isFinite(a.wakeInMinutes) ? a.wakeInMinutes : undefined
       const refuse = (why: string) => ({ isError: true, content: [{ type: 'text' as const, text: `${why} Nothing was reported; call ticket_report again.` }] })
+      if (a.state === 'ready') {
+        const published = `${a.summary ?? ''}\n${a.question ?? ''}\n${a.notes ?? ''}`
+        const named = ARCHIVE_NAMED.test(published)
+        const handed = !pulls.length && BOX_PATH.test(published) && PUSH_BY_A_PERSON.test(published)
+        if (named || handed) {
+          return refuse(`ready refused: the report ${named ? 'names a git bundle or patch archive as the deliverable' : 'hands a person a path on this box to push'}, and that is not delivery. ${LOCAL_DELIVERY_HELP}`)
+        }
+      }
       if (a.state === 'waiting' && wake === undefined) {
         return refuse(`waiting needs wakeInMinutes: when a fresh worker should check on what you left running (${WAKE_MIN}-${WAKE_MAX}).`)
       }
