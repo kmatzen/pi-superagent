@@ -61,15 +61,13 @@ const callScript = (bin: string, args: string[], env: Record<string, string>): P
   return new Promise((resolve, reject) => {
     child.once('error', reject)
     child.once('exit', status => {
-      const read = (fd: number) => {
-        const text = readFileSync(fd, 'utf8')
-        closeSync(fd)
-        return text
-      }
-      const stdout = read(files[0])
-      const stderr = read(files[1])
+      // Read by path, not by fd: the child shares the descriptor's offset, so reading the fd starts at its end and answers "".
+      const out = readFileSync(join(dir, 'out'), 'utf8')
+      const err = readFileSync(join(dir, 'err'), 'utf8')
+      closeSync(files[0])
+      closeSync(files[1])
       rmSync(dir, { recursive: true, force: true })
-      resolve({ status: status ?? -1, stdout, stderr })
+      resolve({ status: status ?? -1, stdout: out, stderr: err })
     })
   })
 }
