@@ -1,5 +1,5 @@
 import { spawn, spawnSync, execFileSync } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createServer, type AddressInfo } from 'node:net'
@@ -50,16 +50,29 @@ const envFor = (extra: Record<string, string> = {}) => ({
 /** Awaits, never spawnSync: a worker parked in its own loop misses the fixed 60s reply window of vitest's
  * worker->main rpc, and the whole run dies on "Timeout calling onTaskUpdate" with every test passed
  * (47698867519). These calls are the suite's longest blocks - the file allows 90s for one of them - so they
- * cannot be sync. The result shape is spawnSync's, so every case below reads exactly as it did. */
+ * cannot be sync. Capture goes to files and the await ends at `exit`, not at `close`: a `start` leaves a pilot
+ * that inherited the script's stdout, so a pipe stays open past the script's death and `close` never comes
+ * (measured: the case at :152 went 1.5s -> 30s and died on the describe timeout). The shape is spawnSync's. */
 interface ScriptResult { status: number; stdout: string; stderr: string }
-const callScript = (bin: string, args: string[], env: Record<string, string>): Promise<ScriptResult> => new Promise((resolve, reject) => {
-  const child = spawn(bin, args, { env })
-  let stdout = '', stderr = ''
-  child.stdout.on('data', d => { stdout += d })
-  child.stderr.on('data', d => { stderr += d })
-  child.on('error', reject)
-  child.on('close', status => resolve({ status: status ?? -1, stdout, stderr }))
-})
+const callScript = (bin: string, args: string[], env: Record<string, string>): Promise<ScriptResult> => {
+  const dir = mkdtempSync(join(tmpdir(), 'sa-capture-'))
+  const files: [number, number] = [openSync(join(dir, 'out'), 'w'), openSync(join(dir, 'err'), 'w')]
+  const child = spawn(bin, args, { env, stdio: ['ignore', files[0], files[1]] })
+  return new Promise((resolve, reject) => {
+    child.once('error', reject)
+    child.once('exit', status => {
+      const read = (fd: number) => {
+        const text = readFileSync(fd, 'utf8')
+        closeSync(fd)
+        return text
+      }
+      const stdout = read(files[0])
+      const stderr = read(files[1])
+      rmSync(dir, { recursive: true, force: true })
+      resolve({ status: status ?? -1, stdout, stderr })
+    })
+  })
+}
 const run = (args: string[], extra: Record<string, string> = {}) => callScript(SCRIPT, args, envFor(extra))
 /** The same command from a binary of the test's choosing: the guard must hold when `superagent` is a symlink. */
 const runFrom = (bin: string, args: string[], extra: Record<string, string> = {}) => callScript(bin, args, envFor(extra))
