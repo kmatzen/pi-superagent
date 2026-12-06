@@ -1,4 +1,4 @@
-import { spawn, spawnSync, execFileSync } from 'node:child_process'
+import { spawn, spawnSync, execFileSync, type ChildProcess } from 'node:child_process'
 import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -88,6 +88,10 @@ const PY_SQLITE = [
   'sys.stdout.write("\\n".join(rows))',
 ].join('\n')
 const sqlite = (db: string, sql: string) => execFileSync('python3', ['-c', PY_SQLITE, db, sql], { encoding: 'utf8' })
+/** Awaits a squatter's death, including one already behind us: the router kills the pid it recorded during `start`, and `exit` fires once, so a listener added in the `finally` would wait for an event that has passed. */
+const reaped = (child: ChildProcess) => child.exitCode !== null || child.signalCode !== null
+  ? Promise.resolve()
+  : new Promise<void>(resolve => child.once('exit', () => resolve()))
 // Every case that needs a router: a start that failed says what it hit, port and pid included.
 const started = async (extra: Record<string, string> = {}) => {
   const r = await run(['start'], extra)
@@ -155,7 +159,7 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
       // Kill it and wait for the port: a case that starts while the squatter is still closing hits the same
       // refusal this file guards, and under a parallel load the close is not instantaneous.
       squatter.kill()
-      await new Promise<void>(resolve => squatter.once('exit', () => resolve()))
+      await reaped(squatter)
       await portFree()
     }
   })
@@ -187,7 +191,7 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
         { timeout: 10_000 })
     } finally {
       squatter.kill()
-      await new Promise<void>(resolve => squatter.once('exit', () => resolve()))
+      await reaped(squatter)
       await portFree()
     }
   })
