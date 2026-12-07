@@ -2,7 +2,8 @@
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { latestAssignment, liveTicket, ticketOutcome } from './model.ts'
-import type { ChannelRef, Ticket, Trigger } from './model.ts'
+import { declineMessage } from './declines.ts'
+import type { ChannelRef, Decision, Ticket, Trigger } from './model.ts'
 import type { ReplyStatus } from './ports.ts'
 import { EnginePart } from './part.ts'
 
@@ -19,9 +20,10 @@ export interface Reply { id: string; status: ReplyStatus; reused: boolean }
 
 /**
  * Replies writes the Engine's messages to Channels through the Outbox port: an acknowledgement, the answer to a person's
- * question, a ticket's result, and its question for a person, each only when its rule allows it, under a deterministic id
- * that keeps it from going out twice (idempotent). The Engine routes `reply` here; Tickets asks it for the acknowledgement
- * an accept carries, and Assignments asks it to withdraw a question a report replaced.
+ * question, a ticket's result, its question for a person, and the refusal of an ask, each only when its rule allows it, under
+ * a deterministic id that keeps it from going out twice (idempotent). The Engine routes `reply` here; Tickets asks it for the
+ * acknowledgement an accept carries, Assignments asks it to withdraw a question a report replaced, and Evals asks it to say
+ * a refusal on the ask's own page.
  */
 export class Replies extends EnginePart {
   /**
@@ -45,6 +47,11 @@ export class Replies extends EnginePart {
   }
   /** Withdraw a ticket's question for a person from the outbox, unless it went out already. */
   withdrawAttention(attentionId: string): void { this.options.outbox.withdraw(key('attention-reply', attentionId)) }
+  /** Say the refusal on the page the ask lives on: an `ignore` posted nothing, so a refused ask read as no answer at all (agent-inbox#1530). */
+  announceDecline(decision: Decision, trigger: Trigger | undefined): void {
+    const message = declineMessage(decision, trigger)
+    if (message) this.options.outbox.send({ ...message, kind: 'notice' })
+  }
   private acknowledge(request: Extract<ReplyRequest, { purpose: 'acknowledgement' }>): Reply {
     const ticket = this.require(request.ticketId)
     if (!liveTicket(ticket)) throw new UserError('ackEnded')

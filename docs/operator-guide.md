@@ -359,6 +359,13 @@ decisions with `grep eval.decided ~/.pi/superagent/engine.log | tail`. For `kind
 reason before posting a clearer request. If the log stays at `judge.prompt` without a decision,
 restart the router with `superagent restart`.
 
+**An issue that reads as unanswered.** A refusal is an answer, and it is now posted on the issue: "Routing
+decision: not agent work right now", with the judge's reason, the rule it matched, and what reopens the
+question. It is said once per ask, so copies of the same text re-filed by the board do not post again; a
+restated ask, or a comment, puts it back to the judge. The sweep's `routing.coverage` log line counts the
+issue `unsaid` when a decision exists in the store and no word reached its page — that is the shape
+agent-inbox#1530 reached on 2026-12-07, and it is the shape that must not read as covered.
+
 **Someone else's issue gets no acknowledgement.** Check their GitHub author association, or look for
 their login in `PI_SUPERAGENT_ALLOWED` if you configured a list. The panel's count of filtered triggers rises
 by one for each request it dropped this way.

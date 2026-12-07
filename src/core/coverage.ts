@@ -42,7 +42,7 @@ export function ruleMatched(decision: Decision): string {
     ?? (decision.reason.length ? 'said' : 'unspecified')
 }
 
-export type CoverageVerdict = 'decided' | 'suppressed' | 'gap'
+export type CoverageVerdict = 'decided' | 'unsaid' | 'suppressed' | 'gap'
 
 export interface CoverageRow {
   thread: string
@@ -58,14 +58,17 @@ export interface CoverageRow {
 export interface CoverageReport {
   generatedAt: string
   rows: CoverageRow[]
+  /** The rows the board is owed: no decision at all, or one its asker was never told about. */
   gaps: CoverageRow[]
-  totals: { open: number; decided: number; suppressed: number; gaps: number }
+  totals: { open: number; decided: number; suppressed: number; gaps: number; unsaid: number }
 }
 
 export function routingCoverage(input: {
   board: readonly { thread: ThreadRef; updatedAt: string }[]
   thread: (key: string) => Thread | undefined
   decision?: (id: string) => Decision | undefined
+  /** Whether a Decision reached the page the ask lives on; an answer nobody can read is not coverage. */
+  spoken?: (decision: Decision | undefined) => boolean
   now: string
   bound?: number
 }): CoverageReport {
@@ -77,8 +80,9 @@ export function routingCoverage(input: {
     const decided = thread?.decided
     if (decided) {
       const full = input.decision?.(decided.decisionId)
+      const told = input.spoken?.(full) ?? true
       return {
-        thread: threadKey(candidate.thread), verdict: 'decided' as const, kind: decided.kind,
+        thread: threadKey(candidate.thread), verdict: told ? 'decided' as const : 'unsaid' as const, kind: decided.kind,
         rule: full ? ruleMatched(full) : 'unknown', at: decided.at, ageHours, bound: spent,
       } satisfies CoverageRow
     }
@@ -88,16 +92,18 @@ export function routingCoverage(input: {
     }
     return { thread: threadKey(candidate.thread), verdict: 'gap' as const, ageHours, bound: spent } satisfies CoverageRow
   })
-  const rank = { gap: 0, suppressed: 1, decided: 2 }
+  const rank = { unsaid: 0, gap: 1, suppressed: 2, decided: 3 }
   const ordered = [...rows].sort((a, b) => rank[a.verdict] - rank[b.verdict] || b.ageHours - a.ageHours)
-  const gaps = ordered.filter(row => row.verdict === 'gap')
+  const gaps = ordered.filter(row => row.verdict === 'gap' || row.verdict === 'unsaid')
+  const count = (verdict: CoverageVerdict) => rows.filter(row => row.verdict === verdict).length
   return {
     generatedAt: input.now, rows: ordered, gaps,
     totals: {
       open: rows.length,
-      decided: rows.filter(row => row.verdict === 'decided').length,
-      suppressed: rows.filter(row => row.verdict === 'suppressed').length,
-      gaps: gaps.length,
+      decided: count('decided'),
+      suppressed: count('suppressed'),
+      gaps: count('gap'),
+      unsaid: count('unsaid'),
     },
   }
 }
@@ -105,11 +111,13 @@ export function routingCoverage(input: {
 export function formatCoverage(report: CoverageReport): string {
   const owed = report.rows.filter(row => row.verdict !== 'decided').map(row => row.verdict === 'gap'
     ? `gap        ${row.thread}  ${row.ageHours.toFixed(1)}h  no decision recorded`
-    : `suppressed ${row.thread}  ${row.ageHours.toFixed(1)}h  ${row.cascade!.rule} <- ${row.cascade!.trigger}`
-      + ` (decision ${row.cascade!.decisionId.slice(0, 8)}${row.bound ? ', bound spent: next copy is judged' : ''})`)
+    : row.verdict === 'unsaid'
+      ? `unsaid     ${row.thread}  ${row.ageHours.toFixed(1)}h  ${row.kind} decision (rule ${row.rule}) never reached the board`
+      : `suppressed ${row.thread}  ${row.ageHours.toFixed(1)}h  ${row.cascade!.rule} <- ${row.cascade!.trigger}`
+        + ` (decision ${row.cascade!.decisionId.slice(0, 8)}${row.bound ? ', bound spent: next copy is judged' : ''})`)
   const decided = report.rows.filter(row => row.verdict === 'decided')
     .map(row => `decided    ${row.thread}  ${row.kind}  rule=${row.rule}`)
   return [...owed, ...decided,
     `total      ${report.totals.open} open: ${report.totals.decided} decided, ${report.totals.suppressed} suppressed,`
-    + ` ${report.totals.gaps} gap${report.totals.gaps === 1 ? '' : 's'}`].join('\n')
+    + ` ${report.totals.gaps} gap${report.totals.gaps === 1 ? '' : 's'}, ${report.totals.unsaid} unsaid`].join('\n')
 }
