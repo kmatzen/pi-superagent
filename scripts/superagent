@@ -364,7 +364,12 @@ engine_pids() {
 }
 engine_list() { engine_pids | tr '\n' ' ' | sed 's/ *$//'; }
 # The panel is the engine's second fingerprint: a loop that has ended releases the port it bound.
-panel_busy() { nc -z 127.0.0.1 "$PANEL_PORT" 2>/dev/null; }
+# bash's own `/dev/tcp`, not `nc`: with no netcat every port reads free, `start` skips its kill loop, and a router comes up beside the stranger that owns the panel port.
+port_listening() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0
+  command -v nc >/dev/null 2>&1 && nc -z 127.0.0.1 "$1" 2>/dev/null
+}
+panel_busy() { port_listening "$PANEL_PORT"; }
 panel_listener_pids() { lsof -nP -a -ti "tcp:${PANEL_PORT}" -sTCP:LISTEN 2>/dev/null; }
 # What the running engine booted on, from its own ready file: the field that hid the fault in the report
 # (`router.start kept logging githubRepo= empty from the old boot`) is the field to print.
@@ -528,6 +533,14 @@ reap_engine_tabs() {
   return 0
 }
 
+# The router's stable pi session id, from the kernel, then util-linux, then node: a missing uuidgen wrote an empty file, and an empty session id is a router on the session picker.
+new_session_id() {
+  if [ -r /proc/sys/kernel/random/uuid ]; then cat /proc/sys/kernel/random/uuid
+  elif command -v uuidgen >/dev/null 2>&1; then uuidgen | tr 'A-Z' 'a-z'
+  else node -e 'process.stdout.write(require("crypto").randomUUID())'
+  fi
+}
+
 start() {
   # A deployment that stores its credential in a world-readable URL is not a deployment to bring up: the
   # router's own workers are the readers. Refuse before herdr, the port and the tab, so the fix is the first
@@ -556,13 +569,13 @@ start() {
   RECORDED_PANEL_PID="$(cat "$STATE/panel.pid" 2>/dev/null)"
   export RECORDED_PANEL_PID
   if [ -z "$SESSION_ID" ]; then
-    [ -f "$STATE/session-id" ] || uuidgen | tr 'A-Z' 'a-z' > "$STATE/session-id"
+    [ -s "$STATE/session-id" ] || new_session_id > "$STATE/session-id"
     SESSION_ID="$(cat "$STATE/session-id")"
   fi
   # A router that outlived its session may still hold the panel's port. Free it (SIGTERM, then SIGKILL
   # after 5 s) so the new panel binds where people look for it; workers never hold the port.
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    nc -z 127.0.0.1 "$PANEL_PORT" 2>/dev/null || break
+    panel_busy || break
     # Listeners only, and `-a` is load-bearing: without it lsof ORs the port match with the state match and
     # answers with every listening socket on the box. Clients are not the panel — measured 2026-11-09, a client
     # connected to the panel made `start` refuse with "belongs to a process that is not this router".
@@ -582,7 +595,7 @@ start() {
     done
     sleep 0.5
   done
-  if nc -z 127.0.0.1 "$PANEL_PORT" 2>/dev/null; then
+  if panel_busy; then
     # Name the port and the pid(s) holding it: "pid(s): 4242" reads as "something else on this box owns it",
     # where "refusing to start" alone reads as "the commit broke the start script".
     echo "superagent: port $PANEL_PORT is still busy after 10s (pid(s): $(lsof -ti "tcp:${PANEL_PORT}" 2>/dev/null | tr '\n' ' ')); refusing to start a session pi would crash on. Move it with PI_SUPERAGENT_PANEL_PORT." >&2

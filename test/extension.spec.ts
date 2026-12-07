@@ -2511,7 +2511,8 @@ describe('the state a router start leaves behind', () => {
         writeFileSync(join(root, name, 'blob'), Buffer.alloc(1024 * 1024))
         utimesSync(join(root, name), new Date(Date.now() - age * 86_400_000), new Date(Date.now() - age * 86_400_000))
       }
-      const report = await sweepWorktrees(root, new Set(['tk-open']), 20, 1024 * 1024)
+      // Sizes named, not measured: `du -sk` counts blocks, and a file of zeros allocates none (1 MiB of zeros read 1 KiB on the offload runner).
+      const report = await sweepWorktrees(root, new Set(['tk-open']), 20, 1024 * 1024, async () => 1024 * 1024)
       expect(report.removed, 'oldest goes first, and the count limit never rescued them').toBe(2)
       expect(readdirSync(root), 'the open ticket keeps its workspace').toEqual(['tk-open'])
     } finally { rmSync(root, { recursive: true, force: true }) }
