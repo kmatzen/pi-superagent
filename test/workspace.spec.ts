@@ -1,9 +1,9 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { afterAll, describe, expect, it, vi } from 'vitest'
-import { checkoutRepository, DELEGATION_TOOLS, decideToolCall, prepareWorkspace, setupProblems, WorkspaceError, longWait } from '../src/pi/workspace.ts'
+import { checkoutRepository, DELEGATION_TOOLS, decideToolCall, prepareWorkspace, routeOwnerCredential, setupProblems, WorkspaceError, longWait } from '../src/pi/workspace.ts'
 
 const dirs: string[] = []
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'pi-ws-')); dirs.push(d); return d }
@@ -160,5 +160,32 @@ describe('a worker cannot archive work out of the box (agent-inbox#1504)', () =>
     expect(decideToolCall({ toolName: 'bash', args: { command: 'git push origin main' } }, policy)).toBeUndefined()
     expect(decideToolCall({ toolName: 'bash', args: { command: 'git bundle list-heads /tmp/x.bundle' } }, policy)).toBeUndefined()
     expect(decideToolCall({ toolName: 'bash', args: { command: 'gh repo fork o/r --remote-name fork' } }, policy)).toBeUndefined()
+  })
+})
+
+describe('the clone carries its owner credential', () => {
+  // --local, because this host's own global config lists the gh login and would answer for the clone.
+  const listed = (dir: string) => execFileSync('git', ['-C', dir, 'config', '--local', '--get-all',
+    'credential.https://github.com.helper'], { encoding: 'utf8' }).split('\n')
+
+  it('writes the owner into the host section git consults, behind the clear sentinel', () => {
+    const dir = tmp()
+    execFileSync('git', ['init', '-q', dir])
+    const helper = join(dir, 'git-credential-owner')
+    writeFileSync(helper, '#!/bin/sh\n')
+    chmodSync(helper, 0o755)
+    routeOwnerCredential(dir, 'kmatzen/pi-superagent', helper)
+    const list = listed(dir)
+    expect(list[0]).toBe('')
+    expect(list).toContain(`!${helper} kmatzen`)
+  })
+
+  it('writes nothing when the deployment names no helper, so the gh login stays in play', () => {
+    const dir = tmp()
+    execFileSync('git', ['init', '-q', dir])
+    routeOwnerCredential(dir, 'kmatzen/pi-superagent', undefined)
+    expect(() => listed(dir)).toThrow()
+    routeOwnerCredential(dir, 'kmatzen/pi-superagent', join(dir, 'absent-helper'))
+    expect(() => listed(dir)).toThrow()
   })
 })

@@ -60,8 +60,26 @@ export function prepareWorkspace(request: WorkspaceRequest): PreparedWorkspace {
 const run = promisify(execFile)
 
 /** Publish only a complete checkout. Resumed workers keep their branch, edits and any legacy workspace. */
-export async function checkoutRepository(workspace: PreparedWorkspace, repo: string, ticketId: string) {
-  if (readdirSync(workspace.dir).length) return
+/**
+ * git consults the host section's helpers on a fetch and sends them no `path=`, so an owner-prefixed section in
+ * global config (`credential.https://github.com/<owner>/.helper`) is never consulted — measured with GIT_TRACE on
+ * git 2.55 (macOS) and 2.43 (Linux). The clone is where the repository is known, so its local host section is where
+ * the owner's token belongs; without it every push from a personal-repo ticket takes the gh login and the worker
+ * reports a patch for a person to push (agent-inbox#1506).
+ */
+export function routeOwnerCredential(dir: string, repo: string, helper: string | undefined): void {
+  const owner = repo.split('/')[0]
+  if (!owner || !helper || !existsSync(helper)) return
+  // The empty value is git's clear sentinel: it drops the inherited gh login from this clone's list.
+  execFileSync('git', ['-C', dir, 'config', 'credential.https://github.com.helper', ''], { stdio: 'ignore' })
+  execFileSync('git', ['-C', dir, 'config', '--add', 'credential.https://github.com.helper', `!${helper} ${owner}`], { stdio: 'ignore' })
+}
+
+export async function checkoutRepository(workspace: PreparedWorkspace, repo: string, ticketId: string, credentialHelper?: string) {
+  if (readdirSync(workspace.dir).length) {
+    routeOwnerCredential(workspace.dir, repo, credentialHelper)
+    return
+  }
   // An enterprise-managed account name carries an underscore: the watched board's own account is one, and a
   // stricter owner pattern refused to clone it, so no worker could start.
   const [owner, name] = repo.split('/')
@@ -79,6 +97,7 @@ export async function checkoutRepository(workspace: PreparedWorkspace, repo: str
     if (leaked.length) {
       throw new WorkspaceError('git-credential-in-url', `refusing to hand ${repo} to ${ticketId}: the clone's git config carries a credential`, describeCredentials(stage, leaked))
     }
+    routeOwnerCredential(stage, repo, credentialHelper)
     renameSync(stage, workspace.dir)
   } catch (error) {
     // A guard's refusal is its own reason: wrapping it in `prepare-failed` hides the credential from the log.
