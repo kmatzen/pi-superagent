@@ -9,7 +9,7 @@ import { promisify } from 'node:util'
 
 const runGit = promisify(execFile)
 import { join, resolve } from 'node:path'
-import { Engine, endedByItsPulls, latestReport, Locks, passBar, UserError, type AssessmentOutcome, type Assessor, type Candidate, type Decision, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
+import { Engine, endedByItsPulls, latestReport, Locks, passBar, routingCoverage, UserError, type AssessmentOutcome, type Assessor, type Candidate, type CoverageReport, type Decision, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import { SqliteRepositories } from './store.ts'
 import {GithubSource, PRIORITY_GRANTS_PER_POLL, WON_SLOT_KEY, publishBody, wonSlotReason, type GithubApi, type IssueState} from './source-github.ts'
 import { ghApi, ghCall, ghPulls } from './gh-api.ts'
@@ -155,6 +155,12 @@ export const rearmExhaustedCount = (counters: RegrantCounters | undefined, day: 
 export const sweepPassFields = (out: SweepResult, day: string, rearms: RegrantCounters | undefined) => ({
   day, skipped: out.skipped, passed: out.passed?.length ?? 0, reasons: sweepReasonCounts(out.passed),
   rearmed: sweepCount(rearms, day), rearmExhausted: rearmExhaustedCount(rearms, day),
+})
+/** The `routing.coverage` fields: what the board is owed, and which threads owe a decision nobody recorded. */
+export const coverageFields = (report: CoverageReport) => ({
+  open: report.totals.open, decided: report.totals.decided, suppressed: report.totals.suppressed,
+  gaps: report.totals.gaps, gapThreads: report.gaps.slice(0, 8).map(row => row.thread),
+  suppressedBy: report.rows.filter(row => row.cascade).slice(0, 8).map(row => `${row.thread}<-${row.cascade!.trigger}`),
 })
 /**
  * Whether a sweep pass read the board, which is the only thing that moves the sweep's read position:
@@ -512,6 +518,11 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       },
     })
     if (sweepReadBoard(out.skipped)) repos.kv.set(SWEEP_CURSOR_KEY, at)
+    // Every open issue owes a recorded decision, and a pass that leaves one with none says so on the log the panel
+    // reads: #1530 was answered three times in three minutes and read, from its board page, as never answered at all.
+    const coverage = routingCoverage({ board: github.sweepBoard(), thread: key => repos.threads.get(key),
+      decision: id => repos.decisions.get(id), now: at })
+    if (coverage.totals.gaps + coverage.totals.suppressed > 0) log.line('info', 'routing.coverage', coverageFields(coverage))
     const thread = out.swept ?? out.reasked
     if (!thread) {
       // The sibling of `sweep.emitted`, so a pass that starts nobody explains itself in the same file (agent-inbox#1084).
