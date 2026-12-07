@@ -1436,8 +1436,8 @@ describe('a pull request per ticket', () => {
   it('a patch the router published to GitHub is named by its URL, and the ticket ends on it (#1504)', async () => {
     const f = fixture(true, undefined, undefined, undefined, { pullApi: pullsFake().api,
       patchArchive: async req => ({
-        url: 'https://github.com/fleet/patches/tree/patches/o-r/fix-published', cloneUrl: 'https://github.com/fleet/patches.git',
-        remote: 'fleet/patches', ref: 'patches/o-r/fix-published', sha: 'a1b2c3d4e5f6a1b2', branch: req.branch,
+        url: 'https://github.com/fleet/patches/tree/fleet/T1/fix-published', cloneUrl: 'https://github.com/fleet/patches.git',
+        remote: 'fleet/patches', ref: 'fleet/T1/fix-published', sha: 'a1b2c3d4e5f6a1b2', branch: req.branch,
       }),
     })
     await working(f, '513')
@@ -1445,8 +1445,8 @@ describe('a pull request per ticket', () => {
     await settle()
     await f.running.tick()
     const text = f.receipts('513')
-    expect(text).toMatch(/\*\*Patch, published:\*\* \[`patches\/o-r\/fix-published`\]/)
-    expect(text).toContain('git fetch https://github.com/fleet/patches.git patches/o-r/fix-published')
+    expect(text).toMatch(/\*\*Patch, published:\*\* \[`fleet\/T1\/fix-published`\]/)
+    expect(text).toContain('git fetch https://github.com/fleet/patches.git fleet/T1/fix-published')
     expect(text).toMatch(/lands when a person pushes/)
     await f.running.tick()
     expect(f.closes, 'GitHub holds the work, so the ticket may end').toEqual([513])

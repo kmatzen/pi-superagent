@@ -109,8 +109,8 @@ describe('how work reaches a repository', () => {
 
 describe('the patch a person pushes', () => {
   const published = {
-    url: 'https://github.com/fleet/patches/tree/patches/o-r/fix-x', cloneUrl: 'https://github.com/fleet/patches.git',
-    remote: 'fleet/patches', ref: 'patches/o-r/fix-x', sha: 'a1b2c3d4e5f6a1b2', branch: 'fix/x',
+    url: 'https://github.com/fleet/patches/tree/fleet/T1/fix-x', cloneUrl: 'https://github.com/fleet/patches.git',
+    remote: 'fleet/patches', ref: 'fleet/T1/fix-x', sha: 'a1b2c3d4e5f6a1b2', branch: 'fix/x',
   }
 
   it('names the branch, and says it is on the box only when nothing published it', () => {
@@ -137,16 +137,29 @@ describe('the patch a person pushes', () => {
     const text = receiptText('#1504', 'worker', {
       state: 'ready', summary: 'the fix is committed and published', branch: 'fix/x', workspace: '/work/T1', patch: published,
     })
-    expect(text).toMatch(/\*\*Patch, published:\*\* \[`patches\/o-r\/fix-x`\]\(https:\/\/github\.com\/fleet\/patches\/tree\/patches\/o-r\/fix-x\)/)
-    expect(text).toContain('`git fetch https://github.com/fleet/patches.git patches/o-r/fix-x && git checkout -b fix/x FETCH_HEAD`')
+    expect(text).toMatch(/\*\*Patch, published:\*\* \[`fleet\/T1\/fix-x`\]\(https:\/\/github\.com\/fleet\/patches\/tree\/fleet\/T1\/fix-x\)/)
+    expect(text).toContain('`git fetch https://github.com/fleet/patches.git fleet/T1/fix-x && git checkout -b fix/x FETCH_HEAD`')
     expect(text, 'a path on the box is not in a receipt that names GitHub').not.toContain('/work/T1')
     expect(text).toMatch(/lands when a person pushes/)
+  })
+
+  it('leads with the pull request when the router opened one, and keeps the fetch (agent-inbox#1504)', () => {
+    const text = receiptText('#1504', 'worker', {
+      state: 'ready', summary: 'the fix is committed and published', branch: 'fix/x', workspace: '/work/T1',
+      patch: { ...published, url: 'https://github.com/fleet/patches/pull/77' },
+    })
+    expect(text).toMatch(/\*\*Pull request:\*\* \[`fleet\/patches#77`\]\(https:\/\/github\.com\/fleet\/patches\/pull\/77\)/)
+    expect(text).toContain('opens `fleet/T1/fix-x`')
+    expect(text, 'the fetch travels too, because a pull request can be closed').toContain('git fetch https://github.com/fleet/patches.git fleet/T1/fix-x')
+    expect(text, 'a receipt that names a pull request cannot say none is open').not.toMatch(/no pull request is open/)
+    expect(text).toMatch(/merges on review like any other/)
   })
 
   it('says so when the patch reached no GitHub, and refuses to end the ticket on a file (#1504)', () => {
     const text = receiptText('#1504', 'worker', {
       state: 'ready', summary: 'the fix is committed', branch: 'fix/x', workspace: '/work/T1',
       patch: { file: '/state/patches/T1/a1b2c3d4e5f6.bundle', sha: 'a1b2c3d4e5f6a1b2', branch: 'fix/x' },
+
     })
     expect(text).toMatch(/No GitHub copy exists/)
     expect(text).toContain('`/state/patches/T1/a1b2c3d4e5f6.bundle`')

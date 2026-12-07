@@ -121,12 +121,19 @@ const MERGED_ALREADY = (urls: readonly string[], reads: readonly PullReport[]): 
  */
 /** The patch a person pushes. A path on the box is named only when no GitHub copy exists: the sweep takes
  *  paths, and a person cannot fetch from one (agent-inbox#1304, #1504). */
+/** A published patch that arrived as a pull request is delivery a person reviews, not a branch someone pushes. */
+export const opensPull = (patch?: SavedPatch): boolean =>
+  !!patch && isPublished(patch) && /^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+$/.test(patch.url)
+
 function patchLines(branch: string, workspace?: string, patch?: SavedPatch): string {
   const safe = branch.replace(/[`\s]/g, '').slice(0, 200)
   if (patch && isPublished(patch)) {
     const fetch = `git fetch ${patch.cloneUrl} ${patch.ref} && git checkout -b ${safe} FETCH_HEAD`
-    return `\n\n**Patch, published:** [\`${patch.ref}\`](${patch.url}) on \`${patch.remote}\` (\`${patch.sha.slice(0, 12)}\`), `
-      + `\`${safe}\` off its target. One command: \`${fetch}\`.`
+    const pull = /^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/(\d+)$/.exec(patch.url)
+    const head = pull
+      ? `**Pull request:** [\`${patch.remote}#${pull[1]}\`](${patch.url}) opens \`${patch.ref}\` (\`${patch.sha.slice(0, 12)}\`) on \`${patch.remote}\``
+      : `**Patch, published:** [\`${patch.ref}\`](${patch.url}) on \`${patch.remote}\` (\`${patch.sha.slice(0, 12)}\`)`
+    return `\n\n${head}, \`${safe}\` off its target. One command: \`${fetch}\`.`
   }
   const where = workspace ? ` \`${workspace}\`` : " this ticket's workspace"
   if (!patch) return `\n\n**Patch, not delivered:** branch \`${safe}\` in${where}, on this box only.`
@@ -147,6 +154,10 @@ const FINISHED = 'This ticket ends with the report: no pull request is open on i
 const FINISHED_PATCH = 'This ticket ends with the report: no pull request is open on it, and this work lands when a person pushes '
   + 'the branch above. Nothing runs it now, and this issue closes with it. A comment on the closed issue, or reopening it, '
   + 'starts the work again; nothing else does. Push it, or comment here to keep the ticket open for it.'
+
+/** A published patch that opened its own pull request is ordinary delivery: review, merge, done. */
+const FINISHED_PULL = 'This ticket ends with the report: the pull request above is the work, and it merges on review like any '
+  + 'other. Nothing on the fleet box holds it, and this issue closes with the report.'
 
 /** Said when the patch reached no GitHub: the ticket stays open, because closing it buries work that exists only as a file. */
 const UNDELIVERED = 'This ticket does not end with the report: the patch above is on the fleet box and on no GitHub, so nothing '
@@ -195,7 +206,7 @@ export function receiptText(thread: string, origin: ReportOrigin, run: ReportedR
       if (run.state === 'ready' && !pulls) {
         if (!run.branch) return `${head}${patch}\n\n${FINISHED}`
         const landed = run.patch ? isPublished(run.patch) : true
-        return `${head}${patch}\n\n${landed ? FINISHED_PATCH : UNDELIVERED}`
+        return `${head}${patch}\n\n${landed ? (opensPull(run.patch) ? FINISHED_PULL : FINISHED_PATCH) : UNDELIVERED}`
       }
       // A merged pull request is not in review: the ticket ends when the follower sees it closed, and the receipt
       // says merged rather than asking for the merge that already happened.
