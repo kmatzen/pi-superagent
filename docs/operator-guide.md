@@ -530,6 +530,18 @@ a worker that opens a pull request there opens it as that account, not as the bo
 `kmatzen/pi-superagent` documents it as "agent-authored, operator identity by request" — because the board can no
 longer tell an agent's pull request from the person's own typing by its author.
 
+The worker's `git push` needs that credential too, and `gh` does not hand it over. Measured 2026-12-07 with
+`GIT_TRACE` (git 2.55 macOS, 2.43 Linux): git consults the helpers of the **host** section,
+`credential.https://github.com.helper`, and sends a helper no `path=`, so a `credential.https://github.com/<owner>/`
+section in global config is never read, with or without `credential.useHttpPath` — two deployment rounds shipped
+that inert shape before it was measured. The clone is where the repository is known, so the router writes the
+routing into the clone's own local host section: git's empty clear, then `!<helper> <owner>`, so the host's gh
+login cannot answer that clone's pushes first. Applied to a fresh clone and to a resumed workspace, and writes
+nothing where no helper is configured, so a clone keeps gh's login rather than losing credentials; no global git
+setting is touched. `PI_SUPERAGENT_CREDENTIAL_HELPER` names the helper (default
+`~/.pi/agent/scripts/git-credential-owner`, which pi-harness installs and which takes its owner as an argument
+precisely because git sends no path to read).
+
 What bounds a worker is the guard in its own pi: the commands in `PI_SUPERAGENT_BLOCKED` are refused, and writes
 stay inside its workspace. Treat both as guardrails for an honest agent, not confinement: a name block is a
 pattern on the command text, so a worker that copies or renames a binary walks past it, and a symlink inside
