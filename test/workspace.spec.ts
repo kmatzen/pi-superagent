@@ -78,7 +78,8 @@ describe('the worker environment', () => {
   it('a blocked command is a shim that says what it refused, first on PATH', () => {
     const root = tmp()
     const w = prepareWorkspace({ root, ticketId: 'TK-3', stateDir: root, blockedCommands: ['gh-publish'] })
-    const ran = spawnSync('/bin/sh', ['-lc', 'gh-publish repo'], { env: { ...process.env, PATH: w.path }, encoding: 'utf8' })
+    // Non-login, the shell a worker's command runs in: a login shell's profile can replace PATH wholesale and drop the shim dir.
+    const ran = spawnSync('/bin/sh', ['-c', 'gh-publish repo'], { env: { ...process.env, PATH: w.path }, encoding: 'utf8' })
     expect(ran.status).toBe(126)
     expect(ran.stderr).toMatch(/gh-publish is blocked for ticket workers/)
     expect(w.path.split(':')[0]!).toBe(join(root, 'worker-bin'))
