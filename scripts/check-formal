@@ -28,20 +28,59 @@ if [ ! -f "$JAR" ]; then
     || { rm -f "$JAR"; echo "check-formal: could not fetch $JAR"; exit 1; }
 fi
 
+# Two declarations a configuration may make on `\*` comment lines in its own .cfg, which TLC ignores:
+#
+#   \* SPEC <Module>     the module this configuration runs, for the case the suite used to forbid —
+#                        one module with two configurations (TicketBudget-refill.cfg, -nofill.cfg).
+#                        Without it, the cfg's own file name is the module name, as before.
+#   \* EXPECT "<line>"   the verdict this configuration exists to produce. The model whose whole result
+#                        IS a counterexample (TicketBudget-nofill: a lifetime launch budget strands a
+#                        live ticket) is the suite's own evidence, and TLC exits non-zero when it finds
+#                        one, so an undeclared violation is something the gate can only reject.
+#                        Declared, it is required: a counterexample that stops reproducing fails the
+#                        run, which is the only reason to check one in.
+# The directive lines are exact — prose goes on its own `\*` line — so a typo'd directive fails loudly
+# (the cfg falls back to its basename, and the "no <module>.tla" guard below names it). Both read with
+# `sed -n 1p` rather than `head -1`: the script runs under `set -o pipefail`, and `head` closing the pipe
+# early makes the sed in front of it exit 141, which aborts the whole run. The diagnostic greps below carry
+# `|| true` for the same reason — a run whose output matches none of them would end the script before it
+# prints the reason it ended.
+mod_of()    { sed -n 's/^\\\* SPEC \([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*$/\1/p' "$1" | sed -n 1p; }
+expect_of() { sed -n 's/^\\\* EXPECT "\(.*\)"[[:space:]]*$/\1/p' "$1" | sed -n 1p; }
+
 rc=0
 for cfg in formal/*.cfg; do
-  spec="${cfg%.cfg}"
+  name="$(basename "${cfg%.cfg}")"
+  mod="$(mod_of "$cfg")"
+  spec="formal/${mod:-$name}"
+  expect="$(expect_of "$cfg")"
+  if [ ! -f "$spec.tla" ]; then
+    echo "check-formal: ${name} FAILED — no ${spec}.tla; name the module in the cfg (\* SPEC <Module>)"
+    rc=1
+    continue
+  fi
   out="$(mktemp)"
-  if ! "$JAVA" -XX:+UseParallelGC -Xmx4g -cp "$JAR" tlc2.TLC -config "$cfg" "$spec.tla" >"$out" 2>&1; then
-    grep -E "Error|violat" "$out" | head -5
-    echo "check-formal: ${spec##*/} FAILED"
+  tlc_rc=0
+  "$JAVA" -XX:+UseParallelGC -Xmx4g -cp "$JAR" tlc2.TLC -config "$cfg" "$spec.tla" >"$out" 2>&1 || tlc_rc=$?
+  states="$(grep -E 'distinct states found' "$out" | tail -1 || true)"
+  if [ -n "$expect" ]; then
+    if [ "$tlc_rc" = 0 ] || ! grep -qF -- "$expect" "$out"; then
+      grep -E "Error|violat|Parse" "$out" | head -5 || true
+      printf '%-22s %s\n' "${name}:" "FAILED — expected \"${expect}\""
+      rc=1
+    else
+      printf '%-22s %s\n' "${name}:" "expected violation reproduced — ${expect} (${states})"
+    fi
+  elif [ "$tlc_rc" != 0 ]; then
+    grep -E "Error|violat" "$out" | head -5 || true
+    printf '%-22s %s\n' "${name}:" "FAILED"
     rc=1
   elif grep -qE "violated|not a state predicate|Parse Error" "$out"; then
-    grep -E "violated|not a state predicate|Parse Error" "$out" | head -3
-    echo "check-formal: ${spec##*/} FAILED"
+    grep -E "violated|not a state predicate|Parse Error" "$out" | head -3 || true
+    printf '%-22s %s\n' "${name}:" "FAILED"
     rc=1
   else
-    printf '%-10s %s\n' "${spec##*/}:" "$(grep -E 'distinct states found' "$out" | tail -1)"
+    printf '%-22s %s\n' "${name}:" "$states"
   fi
   rm -f "$out"
 done
