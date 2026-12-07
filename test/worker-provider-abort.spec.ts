@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -125,5 +125,24 @@ describe('the worker resume for a provider-cut model call (agent-inbox#1534)', (
     expect(w.f.types()).toContain('selfNudge')
     for (let i = 0; i < MAX_SELF_NUDGES; i++) w.f.silentTurn()
     expect(w.f.reports()).toMatchObject([{ state: 'failed', origin: 'silent' }])
+  })
+
+  it('leaves a queued input in the inbox for the next drain, as a cancel does', async () => {
+    // Deleting the file at settle is how a ticket ends up waiting on a message its worker was never given — the reason a cancel keeps it.
+    const w = fakePi()
+    w.start({}, 10)
+    w.f.emit('session_start')
+    writeFileSync(join(w.dir(), 'inbox', '1.json'), JSON.stringify({ text: 'the ask the router queued', mode: 'followUp' }))
+    await until(() => w.f.sent.includes('the ask the router queued'))
+
+    w.f.abortTurn()
+    expect(existsSync(join(w.dir(), 'inbox', '1.json')), 'the queued ask survives the cut').toBe(true)
+    expect(w.f.types(), 'and it is not logged as read').not.toContain('input_read')
+    expect(w.f.nudged(), 'the cut is the provider\'s, so no nudge asks for a report it never had a turn to write').toBe(false)
+
+    // The next drain is the proof it was queued, not stranded: it sends the same ask again.
+    await until(() => w.f.sent.filter(t => t === 'the ask the router queued').length > 1)
+    expect(w.f.sent.filter(t => t === 'the ask the router queued').length, 're-sent by the drain after the resume').toBeGreaterThan(1)
+    w.f.emit('session_shutdown') // the 10 ms drain outlives the tmp dir otherwise, and its ENOENT fails the run
   })
 })
