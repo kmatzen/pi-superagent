@@ -1,12 +1,13 @@
 /** Trigger ingestion, thread correlation, subscription fan-out, evaluation queuing, and the ready sweep. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { askSignature, isoTime, liveTicket, mandateWithdrawn, parkedWaiting, threadKey } from './model.ts'
-import type { ActorRef, ChannelRef, ThreadRef, Ticket, Trigger } from './model.ts'
+import { askSignature, isoTime, liveTicket, mandateWithdrawn, parkedWaiting, payloadSignature, threadKey } from './model.ts'
+import { CASCADE_BOUND, cascadeRecord } from './coverage.ts'
+import type { ActorRef, CascadeRecord, ChannelRef, ThreadRef, Ticket, Trigger } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Tickets } from './tickets.ts'
 
-export type ReceiveResult = 'stored' | 'duplicate' | 'filtered' | 'repeat'
+export type ReceiveResult = 'stored' | 'duplicate' | 'filtered' | 'repeat' | 'cascade'
 
 /**
  * One open issue a Source lists on its board, as the ready sweep is offered it. The sweep builds its own Trigger
@@ -79,6 +80,9 @@ export interface SweepResult {
  */
 export const SWEEP_REARM_BOUND = 2
 
+/** Newest payloads per Thread: 8 bounds the row and outlives an incident's alert cycle. */
+const PAYLOADS_KEPT = 8
+
 /** The sweep's order: priority label first, then the oldest ask; ties by thread key, so a pass is deterministic. */
 export const sweepRank = (board: readonly SweepCandidate[]): SweepCandidate[] =>
   [...board].sort((a, b) => (Number(b.priority === true) - Number(a.priority === true))
@@ -122,6 +126,26 @@ export class Intake extends EnginePart {
         decisionId: answered.decisionId, kind: answered.kind })
       return 'repeat'
     }
+    // One ask arriving as many issues: the sibling's Decision answers it, named as the trigger, and the bound is
+    // what stops a suppression from ending the issue. (The operator's cascade exception, 2026-12-07.)
+    const fresh = this.thread(trigger.threads[0]!)
+    const payload = payloadSignature(trigger)
+    if (!fresh.decided) {
+      const used = fresh.cascades?.day === at.slice(0, 10) ? fresh.cascades.used : 0
+      const cascade = cascadeRecord({ text: trigger.text, payload, at, usedToday: used,
+        answered: this.repo.threads.list().flatMap(other => other.key === fresh.key || !other.decided
+          || !other.payloads?.includes(payload) ? []
+          : [{ thread: other.key, decisionId: other.decided.decisionId, at: other.decided.at }]) })
+      if (cascade) {
+        fresh.payloads = [...new Set([...(fresh.payloads ?? []), payload])].slice(-PAYLOADS_KEPT)
+        fresh.cascades = { day: at.slice(0, 10), used: used + 1 }
+        fresh.cascaded = cascade
+        this.repo.threads.save(fresh)
+        this.repo.triggers.saveDisposition(trigger.id, { fanout: [], at, cascade })
+        this.emit('trigger.cascade', { triggerId: trigger.id, threadKey: fresh.key, ...cascade })
+        return 'cascade'
+      }
+    }
     const keys = trigger.threads.map(threadKey)
     // Track reached tickets and whether they were reached only via context threads (a ticket's own thread makes `context` false).
     const reached = new Map<string, { ticket: Ticket; context: boolean }>()
@@ -129,6 +153,7 @@ export class Intake extends EnginePart {
       const thread = this.thread(ref)
       if (!thread.lastAt || trigger.at > thread.lastAt) thread.lastAt = trigger.at
       thread.correlated = [...new Set([...thread.correlated, ...keys.filter(other => other !== thread.key)])]
+      thread.payloads = [...new Set([...(thread.payloads ?? []), payload])].slice(-PAYLOADS_KEPT)
       for (const ticketId of thread.subscriptions) {
         const ticket = this.repo.tickets.get(ticketId)
         // Only a person's message on a non-context thread resumes an ended ticket; bots and CI do not (the Executor re-reads

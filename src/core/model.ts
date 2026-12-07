@@ -60,6 +60,7 @@ export interface TriggerDisposition {
   acked?: string[]
   /** Intake dropped it as a restatement of an ask this Thread's last Decision answered; `of` names that Decision. */
   repeat?: { of: string; kind: DecisionKind }
+  cascade?: CascadeRecord
   at: string
 }
 /**
@@ -69,6 +70,18 @@ export interface TriggerDisposition {
  */
 export const askSignature = (trigger: Pick<Trigger, 'threads' | 'actor' | 'human' | 'text'>): string =>
   key(threadKey(trigger.threads[0]!), trigger.actor.id, String(trigger.human), trigger.text)
+
+/** The ask minus its Thread — the key that sees one payload arriving on many Threads, which `askSignature` cannot. */
+export const payloadSignature = (trigger: Pick<Trigger, 'actor' | 'human' | 'text'>): string =>
+  key(trigger.actor.id, String(trigger.human), trigger.text)
+
+export interface CascadeRecord {
+  rule: 'cascadeDependency'
+  /** The Thread whose Decision already answered this exact payload. */
+  trigger: string
+  decisionId: string
+  at: string
+}
 
 /** What deciding a follow-up's owners reads: the stored tickets, Threads and dispositions, as the Store and the core keep them. */
 export interface FollowupRecords {
@@ -203,6 +216,10 @@ export interface Thread {
    * against. A Decision the judge never saw (`unavailable`) clears it, so an ask the queue never delivered is judged again.
    */
   decided?: { at: string; evalId: string; decisionId: string; kind: DecisionKind; signatures: string[] }
+  /** The {@link payloadSignature}s ever delivered here, newest last; what a sibling's copy is matched against. */
+  payloads?: string[]
+  cascades?: { day: string; used: number }
+  cascaded?: CascadeRecord
   /**
    * Source-native attributes needed by channels or readers (for example a Feishu thread id). Its Source may also describe
    * the thread for people: `label`, a display name, and `facts`, a {@link ThreadFacts} map.
