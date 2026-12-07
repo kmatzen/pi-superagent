@@ -868,7 +868,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   // directory no receipt names. The state directory is not swept, so the copy goes there (agent-inbox#1304).
   const productionPatchArchive = (req: { ticketId: string; branch: string; workspace: string }): Promise<SavedPatch | PatchFailure> =>
     publishThenArchive({ checkouts: checkoutsIn(req.workspace), branch: req.branch, ticketId: req.ticketId },
-      cfg.patchRemote, cfg.githubTokenFile,
+      cfg.githubTokenFile ? { tokenFile: cfg.githubTokenFile, ticket: req.ticketId, api: ghCall(accounts.pulls) } : undefined,
       () => join(cfg.dataDir, 'patches', req.ticketId),
       error => log.line('warn', 'patch.publish_failed', { ticket: req.ticketId, branch: req.branch, error }))
   const savePatch = deps.patchArchive ?? productionPatchArchive
@@ -3562,7 +3562,6 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     // identifies the agent, and naming the shared account here would drop every comment the operator writes.
     ...(env.PI_SUPERAGENT_GITHUB_REPO ? { githubRepo: env.PI_SUPERAGENT_GITHUB_REPO } : {}),
     ...(env.PI_SUPERAGENT_GITHUB_SELF ? { githubSelf: env.PI_SUPERAGENT_GITHUB_SELF } : {}),
-    ...(env.PI_SUPERAGENT_PATCH_REMOTE?.trim() ? { patchRemote: env.PI_SUPERAGENT_PATCH_REMOTE.trim() } : {}),
     ...(env.PI_SUPERAGENT_GITHUB_TOKEN_FILE ? { githubTokenFile: env.PI_SUPERAGENT_GITHUB_TOKEN_FILE } : {}),
     // Checkouts outside the worktree root that this deployment reads: the board's checkout, the checkout the
     // router runs from. The credential guard scans them; ':' and ',' both separate, so config.env and a shell

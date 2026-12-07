@@ -47,8 +47,6 @@ export interface RouterConfig {
    * repository this list does not name.
    */
   workerTokenMap?: string
-  /** Where the router publishes a patch its worker could not push (`PI_SUPERAGENT_PATCH_REMOTE`, `owner/name`). */
-  patchRemote?: string
   /** How the target repository is reached, from the preflight. Unset means the credential's own pull-request route. */
   pullMode?: PullMode
   /** A JSON ledger of GPU job claims (`{ entries: [{ ref, session, expiresAt }] }`), handed to workers: a worker that
@@ -262,8 +260,9 @@ export const pullBrief = (closes?: string, mode: PullMode | boolean = 'pull-requ
     'push your branch to the fork, and open a pull request against the target with `gh pr create --repo <owner>/<repo>`,',
     'naming in its body the licence of any code you copied in. That is a normal delivery: report ready with its URL.',
     '(2) When forking is refused, commit on a new branch in your workspace and report ready with `branch` set to that name:',
-    'the router publishes the branch to the fleet\'s patch repository, and the ticket then carries a GitHub link a person',
-    'lands in one command. When neither route can carry the change, report blocked with the question naming the grant you lack.',
+    'the router pushes that branch to the target repository itself under `fleet/<ticket>/` and opens the pull request there,',
+    'so the ticket carries a real pull request in the repository that owns the code. When neither route can carry the change,',
+    'report blocked with the question naming the grant you lack.',
     'Never a third route: a git bundle, a patch archive, a tarball, or a path on this box is not delivery — the box',
     'deletes them, and a ready report naming one closes the ticket over work nobody can find (agent-inbox#1504).',
   ].join('\n')
