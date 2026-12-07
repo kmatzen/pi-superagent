@@ -47,6 +47,8 @@ export interface RouterConfig {
    * repository this list does not name.
    */
   workerTokenMap?: string
+  /** Where the router publishes a patch its worker could not push (`PI_SUPERAGENT_PATCH_REMOTE`, `owner/name`). */
+  patchRemote?: string
   /** How the target repository is reached, from the preflight. Unset means the credential's own pull-request route. */
   pullMode?: PullMode
   /** A JSON ledger of GPU job claims (`{ entries: [{ ref, session, expiresAt }] }`), handed to workers: a worker that
@@ -256,18 +258,22 @@ export const pullBrief = (closes?: string, mode: PullMode | boolean = 'pull-requ
   if (kind === 'patch-and-receipt') return [
     'Preflight checked your GitHub credential against the target repository: it can read that repository and commit to a',
     'checkout of it, but it cannot push, and it cannot open a pull request. Do not spend the run discovering this at the end.',
-    'So scope the work as a patch and a receipt, and finish it: work in the git checkout inside your workspace on a new',
-    'branch, commit the change there, and report ready with `branch` set to that branch name. A person with rights pushes it,',
-    'so the receipt must make that a single command: name the workspace path, the branch, and the exact',
-    '`git -C <workspace> push origin <branch>` to run. Put what changed and why in the commit message, since the patch',
-    'travels with no pull request to explain it. Say in the summary that a human pushes, so the ask is unmistakable.',
-    'A request that changes no repository, such as a question, an investigation or an operation, reports ready as it is.',
+    'Two routes deliver, and you choose one before you start. (1) Fork it: `gh repo fork <owner>/<repo> --remote-name fork`,',
+    'push your branch to the fork, and open a pull request against the target with `gh pr create --repo <owner>/<repo>`,',
+    'naming in its body the licence of any code you copied in. That is a normal delivery: report ready with its URL.',
+    '(2) When forking is refused, commit on a new branch in your workspace and report ready with `branch` set to that name:',
+    'the router publishes the branch to the fleet\'s patch repository, and the ticket then carries a GitHub link a person',
+    'lands in one command. When neither route can carry the change, report blocked with the question naming the grant you lack.',
+    'Never a third route: a git bundle, a patch archive, a tarball, or a path on this box is not delivery — the box',
+    'deletes them, and a ready report naming one closes the ticket over work nobody can find (agent-inbox#1504).',
   ].join('\n')
   if (kind === 'no-github') return [
     'If the request changes code or files, work in the git checkout inside your workspace on a new branch and commit it',
-    'there. This worker has no GitHub access, so do not try to push or open a pull request: report ready with `branch` set',
-    'to the branch name, and say in the summary that the commits are in the ticket workspace. A request that changes no',
-    'repository, such as a question, an investigation or an operation, reports ready as it is.',
+    'there. This worker has no GitHub access, so do not try to push or open a pull request. Commits that live only on this',
+    'box are not delivered: report blocked with the question "Who will push branch <name> from ticket <id>?", and name',
+    'the branch and the workspace path in the summary so that person can act on it. Never a git bundle, a patch archive,',
+    'or a tarball in its place: the box deletes them, and the ticket closes over work nobody can find (agent-inbox#1504).',
+    'A request that changes no repository, such as a question, an investigation or an operation, reports ready as it is.',
   ].join('\n')
   return [
     'If the request changes code or files in a GitHub repository, work in a git checkout inside your workspace on a new branch,',
@@ -280,6 +286,9 @@ export const pullBrief = (closes?: string, mode: PullMode | boolean = 'pull-requ
     'shows that order with each one\'s state, and when one merges you hear about it to make the follow-on change the rest need.',
     'A review reaches you with its comments on the code numbered: answer every number, by changing the code or by saying',
     'why not, and in ticket_report list each number with what you did. A comment left unanswered is the review not done.',
+    'When the checkout you changed will not take your push, fork it and open the pull request from the fork; when no route',
+    'to GitHub exists, report blocked naming the grant you lack. Never a git bundle, a patch archive, or a path on this box',
+    'for a person to push: the box deletes those, and a ready report naming one closes the ticket over invisible work.',
     'Say who can merge from what you checked, not from what you assume. Read the repository first: '
     + '`gh pr view <url> --json state,mergedAt,autoMergeRequest`. Where auto-merge is enabled the fleet merges green '
     + 'pull requests: arm it with `gh pr merge <n> --auto` and the repository\'s merge method, prove the arming by '

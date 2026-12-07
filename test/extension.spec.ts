@@ -11,6 +11,7 @@ import type { AgentInfo, Herdr } from '../src/pi/herdr.ts'
 import type { ChecksState, PullApi, PullState } from '../src/pi/pulls.ts'
 import { unreadablePullError } from '../src/pi/gh-api.ts'
 import { paneKeysScrubbed, scrubPaneEnv, suiteGhCalls } from './setup.ts'
+import type { PatchFailure, SavedPatch } from '../src/pi/patch-archive.ts'
 
 import { PRIORITY_REGRANT_CAP, REGRANT_CAP, REGRANT_JUDGE_BACKLOG, WAKE_DEFAULT_HOURS, regrantable, regrantPlan, standingAskEntitled, sweepReasonCounts, wakeAtOf } from '../src/pi/extension.ts'
 
@@ -90,7 +91,7 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
                    maxConcurrent?: number; launchDrainMs?: number; tickStallMs?: number; tickStallReportMs?: number; tickAbandonMs?: number;
                    workerStartMs?: number; closeRecheckMs?: number; scopesWork?: boolean; groupCap?: boolean; clock?: () => number; sizeOf?: (dir: string) => Promise<number>;
                    judgeReadyMs?: number; judgeStallMs?: number; judgeStallReportMs?: number; alertIssue?: number;
-                   patchArchive?: (req: { ticketId: string; branch: string; workspace: string }) => Promise<{ file: string; sha: string } | { error: string }> } = {}) {
+                   patchArchive?: (req: { ticketId: string; branch: string; workspace: string }) => Promise<SavedPatch | PatchFailure> } = {}) {
   const dir = reuse ?? tmp()
   const feed: Feed = { issues: options.issues ?? [], comments: [], posts: [], closedIssues: [] }
   const closes: number[] = []
@@ -1409,13 +1410,11 @@ describe('a pull request per ticket', () => {
     return () => repos.tickets.list().find(t => t.channels[0]?.thread === `#${issue}`)!
   }
 
-  it('a ready report naming an unpushed branch: the copy the sweep cannot take is named on the issue (#1304)', async () => {
-    // `patch-and-receipt` is the mode on a repository the worker's credential cannot push (kmatzen/pi-superagent).
-    // The report ends the ticket, and the only copy of the work is a directory on a disk the fleet sweeps, so the
-    // step after the report has to move it and tell the person where it went.
+  it('a ready report naming an unpushed branch: the receipt says no GitHub copy, and the issue stays open (#1304, #1504)', async () => {
+    // `patch-and-receipt` is the mode on a repository the worker's credential cannot push, and the report ends the ticket.
     const asked: Array<{ ticketId: string; branch: string; workspace: string }> = []
-    const f = fixture(true, undefined, undefined, undefined, {
-      patchArchive: async req => { asked.push(req); return { file: `/state/patches/${req.ticketId}/a1b2c3d4e5f6.bundle`, sha: 'a1b2c3d4e5f6a1b2' } },
+    const f = fixture(true, undefined, undefined, undefined, { pullApi: pullsFake().api,
+      patchArchive: async req => { asked.push(req); return { file: `/state/patches/${req.ticketId}/a1b2c3d4e5f6.bundle`, sha: 'a1b2c3d4e5f6a1b2', branch: req.branch } },
     })
     await working(f, '511')
     f.workers[0]!.report!({ state: 'ready', summary: 'The fix is committed; a person with rights pushes it.', branch: 'fix/patch-kept' })
@@ -1427,7 +1426,30 @@ describe('a pull request per ticket', () => {
     const text = f.receipts('511')
     expect(text).toContain('branch `fix/patch-kept`')
     expect(text).toContain('a1b2c3d4e5f6.bundle')
-    expect(text, 'the ticket says the work lands on a human push, not on its own').toMatch(/lands when a person pushes/)
+    expect(text, 'a file on the box is named as undelivered, never as a safe copy').toMatch(/No GitHub copy exists/)
+    expect(text).not.toMatch(/Safe copy/)
+    expect(text, 'the ticket says it does not end on a file').toMatch(/does not end with the report/)
+    await f.running.tick()
+    expect(f.closes, 'closing the issue would bury the only copy (agent-inbox#1504)').not.toContain(511)
+  })
+
+  it('a patch the router published to GitHub is named by its URL, and the ticket ends on it (#1504)', async () => {
+    const f = fixture(true, undefined, undefined, undefined, { pullApi: pullsFake().api,
+      patchArchive: async req => ({
+        url: 'https://github.com/fleet/patches/tree/patches/o-r/fix-published', cloneUrl: 'https://github.com/fleet/patches.git',
+        remote: 'fleet/patches', ref: 'patches/o-r/fix-published', sha: 'a1b2c3d4e5f6a1b2', branch: req.branch,
+      }),
+    })
+    await working(f, '513')
+    f.workers[0]!.report!({ state: 'ready', summary: 'The fix is committed and published.', branch: 'fix/published' })
+    await settle()
+    await f.running.tick()
+    const text = f.receipts('513')
+    expect(text).toMatch(/\*\*Patch, published:\*\* \[`patches\/o-r\/fix-published`\]/)
+    expect(text).toContain('git fetch https://github.com/fleet/patches.git patches/o-r/fix-published')
+    expect(text).toMatch(/lands when a person pushes/)
+    await f.running.tick()
+    expect(f.closes, 'GitHub holds the work, so the ticket may end').toEqual([513])
   })
 
   it('a patch copy that fails costs the receipt nothing and is said in the log (#1304)', async () => {

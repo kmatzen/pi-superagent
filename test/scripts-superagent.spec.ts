@@ -1,5 +1,5 @@
-import { spawn, spawnSync, execFileSync } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync, execFileSync, type ChildProcess } from 'node:child_process'
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createServer, type AddressInfo } from 'node:net'
@@ -47,9 +47,33 @@ const envFor = (extra: Record<string, string> = {}) => ({
   // The checkout these tests run from is often mid-edit; the guard on it has its own test.
   PI_SUPERAGENT_ALLOW_DIRTY: '1', ...extra,
 })
-const run = (args: string[], extra: Record<string, string> = {}) => spawnSync(SCRIPT, args, { encoding: 'utf8', env: envFor(extra) })
+/** Awaits, never spawnSync: a worker parked in its own loop misses the fixed 60s reply window of vitest's
+ * worker->main rpc, and the whole run dies on "Timeout calling onTaskUpdate" with every test passed
+ * (47698867519). These calls are the suite's longest blocks - the file allows 90s for one of them - so they
+ * cannot be sync. Capture goes to files and the await ends at `exit`, not at `close`: a `start` leaves a pilot
+ * that inherited the script's stdout, so a pipe stays open past the script's death and `close` never comes
+ * (measured: the case at :152 went 1.5s -> 30s and died on the describe timeout). The shape is spawnSync's. */
+interface ScriptResult { status: number; stdout: string; stderr: string }
+const callScript = (bin: string, args: string[], env: Record<string, string>): Promise<ScriptResult> => {
+  const dir = mkdtempSync(join(tmpdir(), 'sa-capture-'))
+  const files: [number, number] = [openSync(join(dir, 'out'), 'w'), openSync(join(dir, 'err'), 'w')]
+  const child = spawn(bin, args, { env, stdio: ['ignore', files[0], files[1]] })
+  return new Promise((resolve, reject) => {
+    child.once('error', reject)
+    child.once('exit', status => {
+      // Read by path, not by fd: the child shares the descriptor's offset, so reading the fd starts at its end and answers "".
+      const out = readFileSync(join(dir, 'out'), 'utf8')
+      const err = readFileSync(join(dir, 'err'), 'utf8')
+      closeSync(files[0])
+      closeSync(files[1])
+      rmSync(dir, { recursive: true, force: true })
+      resolve({ status: status ?? -1, stdout: out, stderr: err })
+    })
+  })
+}
+const run = (args: string[], extra: Record<string, string> = {}) => callScript(SCRIPT, args, envFor(extra))
 /** The same command from a binary of the test's choosing: the guard must hold when `superagent` is a symlink. */
-const runFrom = (bin: string, args: string[], extra: Record<string, string> = {}) => spawnSync(bin, args, { encoding: 'utf8', env: envFor(extra) })
+const runFrom = (bin: string, args: string[], extra: Record<string, string> = {}) => callScript(bin, args, envFor(extra))
 // Real SQLite through python3, the way `backup` in scripts/superagent makes its copy: the sqlite3 CLI is a second
 // install, and where it is missing (measured 2026-12-04: this box, and a remote build box that has no `nc`
 // either) the case below failed at `Error: spawnSync sqlite3 ENOENT` on this branch and on the merge base alike.
@@ -64,9 +88,13 @@ const PY_SQLITE = [
   'sys.stdout.write("\\n".join(rows))',
 ].join('\n')
 const sqlite = (db: string, sql: string) => execFileSync('python3', ['-c', PY_SQLITE, db, sql], { encoding: 'utf8' })
+/** Awaits a squatter's death, including one already behind us: the router kills the pid it recorded during `start`, and `exit` fires once, so a listener added in the `finally` would wait for an event that has passed. */
+const reaped = (child: ChildProcess) => child.exitCode !== null || child.signalCode !== null
+  ? Promise.resolve()
+  : new Promise<void>(resolve => child.once('exit', () => resolve()))
 // Every case that needs a router: a start that failed says what it hit, port and pid included.
-const started = (extra: Record<string, string> = {}) => {
-  const r = run(['start'], extra)
+const started = async (extra: Record<string, string> = {}) => {
+  const r = await run(['start'], extra)
   expect(r.status, `${portHint()}\n${r.stderr}`).toBe(0)
   return r
 }
@@ -120,7 +148,7 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
         const r = await fetch(`http://127.0.0.1:${PANEL_PORT}`).catch(() => null)
         expect(r?.status, 'the squatter is listening').toBe(200)
       }, { timeout: 5000 })
-      const out = run(['start'])
+      const out = await run(['start'])
       expect(out.status, out.stderr).not.toBe(0)
       expect(out.stderr).toMatch(/not this router/)
       expect(out.stderr, 'the refusal names the port and the pid, so a worker reads "second run on this box"')
@@ -131,7 +159,7 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
       // Kill it and wait for the port: a case that starts while the squatter is still closing hits the same
       // refusal this file guards, and under a parallel load the close is not instantaneous.
       squatter.kill()
-      await new Promise<void>(resolve => squatter.once('exit', () => resolve()))
+      await reaped(squatter)
       await portFree()
     }
   })
@@ -155,7 +183,7 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
       const holder = readFileSync(selfPid, 'utf8').trim()
       expect(holder, 'the port owner knows its own pid').toMatch(/^\d+$/)
       writeFileSync(join(state, 'panel.pid'), `${holder}\n`) // what the router wrote when it bound this port
-      const out = run(['start'])
+      const out = await run(['start'])
       expect(out.status, `${portHint()}\n${out.stderr}`).toBe(0)
       expect(routerTab(), 'the new router starts on the port the old one held').toContain(`PI_SUPERAGENT_PANEL_PORT=${PANEL_PORT}`)
       expect(squatter.pid, 'the recorded pid is the process that held the port').toBe(Number(holder))
@@ -163,83 +191,83 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
         { timeout: 10_000 })
     } finally {
       squatter.kill()
-      await new Promise<void>(resolve => squatter.once('exit', () => resolve()))
+      await reaped(squatter)
       await portFree()
     }
   })
 
-  it('every case starts on a port this run took, so two runs of this file cannot collide on one box', () => {
+  it('every case starts on a port this run took, so two runs of this file cannot collide on one box', async () => {
     expect(PANEL_PORT, 'an ephemeral port, not the box-wide constant the runs collided on').toBeGreaterThan(1024)
-    started()
+    await started()
     expect(routerTab()).toContain(`--env PI_SUPERAGENT_PANEL_PORT=${PANEL_PORT}`)
   })
 
-  it('treats a ready-wait of 0 as one second, not as a start that always fails', () => {
+  it('treats a ready-wait of 0 as one second, not as a start that always fails', async () => {
     // 0 reads as "do not wait"; without a floor the loop never runs, the ready check fires, and a scheduled
     // health check restarts a healthy router forever.
-    const out = run(['start'], { PI_SUPERAGENT_READY_WAIT: '0', FAKE_HERDR_READY: state })
+    const out = await run(['start'], { PI_SUPERAGENT_READY_WAIT: '0', FAKE_HERDR_READY: state })
     expect(out.stderr).toMatch(/did not report ready within 1s/)
     expect(out.status).toBe(1)
   })
 
-  it('exits 1 when the router never reports ready, because 0 promises healthy', () => {
+  it('exits 1 when the router never reports ready, because 0 promises healthy', async () => {
     // The ready path is a directory here, so the fake herdr cannot write it and startup never completes.
-    const out = run(['start'], { PI_SUPERAGENT_READY_WAIT: '1', FAKE_HERDR_READY: state })
+    const out = await run(['start'], { PI_SUPERAGENT_READY_WAIT: '1', FAKE_HERDR_READY: state })
     expect(out.status, out.stderr).toBe(1)
     expect(out.stderr).toMatch(/did not report ready/)
   })
 
-  it('init validates access and keeps existing settings on repeat or conflict', () => {
+  it('init validates access and keeps existing settings on repeat or conflict', async () => {
     for (const [bin, body] of [['gh', 'echo "$PERMISSION"'], ['pi', 'exit 0']] as const) {
       writeFileSync(join(herdrDir, bin), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
     }
     const env = { PATH: `${herdrDir}:${process.env.PATH}`, PERMISSION: 'WRITE' }
     const file = join(state, 'config.env')
-    expect(run(['init', 'org/repo'], { ...env, PERMISSION: 'READ' }).status).toBe(1)
+    expect((await run(['init', 'org/repo'], { ...env, PERMISSION: 'READ' })).status).toBe(1)
     expect(existsSync(file)).toBe(false)
-    expect(run(['init', 'org/repo'], env).status).toBe(0)
+    expect((await run(['init', 'org/repo'], env)).status).toBe(0)
     const saved = readFileSync(file, 'utf8') + 'PI_SUPERAGENT_MAX_WORKERS=2\n'
     writeFileSync(file, saved)
-    expect(run(['init', 'org/repo'], env).status).toBe(0)
-    expect(run(['init', 'org/other'], env).status).toBe(1)
+    expect((await run(['init', 'org/repo'], env)).status).toBe(0)
+    expect((await run(['init', 'org/other'], env)).status).toBe(1)
     expect(readFileSync(file, 'utf8')).toBe(saved)
   })
 
-  it('says not running with code 1 on a box with nothing started', () => {
-    const r = run(['status'])
+  it('says not running with code 1 on a box with nothing started', async () => {
+    const r = await run(['status'])
     expect(r.status).toBe(1)
     expect(r.stdout + r.stderr).toMatch(/not running/)
   })
 
-  it('starts the router as a pi agent in a herdr tab, and reports it healthy', () => {
-    started()
+  it('starts the router as a pi agent in a herdr tab, and reports it healthy', async () => {
+    await started()
     expect(routerStart()).toMatch(/^agent start superagent --kind pi --pane w1:p1 /)
     expect(routerTab()).toContain('--label engine')
     expect(routerTab()).toContain('--env PI_SUPERAGENT_ROLE=router')
     expect(readFileSync(join(herdrDir, 'workspaces'), 'utf8').trim(), 'the router and its workers share one workspace').toBe('superagent')
-    expect(run(['status']).status).toBe(0)
-    expect(run(['status']).stdout).toMatch(/herdr agent superagent/)
+    expect((await run(['status'])).status).toBe(0)
+    expect((await run(['status'])).stdout).toMatch(/herdr agent superagent/)
   })
 
-  it("waits for a new tab's shell instead of failing the start: that is how the first herdr restart failed", () => {
-    expect(run(['start'], { FAKE_HERDR_BUSY: '2' }).status).toBe(0)
+  it("waits for a new tab's shell instead of failing the start: that is how the first herdr restart failed", async () => {
+    expect((await run(['start'], { FAKE_HERDR_BUSY: '2' })).status).toBe(0)
     expect(readFileSync(join(herdrDir, 'calls'), 'utf8').match(/agent start superagent/g)).toHaveLength(3)
   })
 
-  it('without herdr there is no router: no other terminal to fall back to', () => {
-    const r = run(['start'], { FAKE_HERDR_DOWN: '1' })
+  it('without herdr there is no router: no other terminal to fall back to', async () => {
+    const r = await run(['start'], { FAKE_HERDR_DOWN: '1' })
     expect(r.status).toBe(1)
     expect(r.stderr).toMatch(/herdr is not reachable/)
-    expect(run(['status'], { FAKE_HERDR_DOWN: '1' }).status).toBe(1)
-    const healed = run(['remedy'], { FAKE_HERDR_DOWN: '1' })
+    expect((await run(['status'], { FAKE_HERDR_DOWN: '1' })).status).toBe(1)
+    const healed = await run(['remedy'], { FAKE_HERDR_DOWN: '1' })
     expect(healed.stdout + healed.stderr).toMatch(/herdr is not reachable/)
     expect(healed.status, 'a remedy that could not bring the router back is a failing health job').toBe(1)
   })
 
-  it('reads deployment settings from the state dir, so the health check and a hand restart agree', () => {
+  it('reads deployment settings from the state dir, so the health check and a hand restart agree', async () => {
     writeFileSync(join(state, 'config.env'), '# deployment\nPI_SUPERAGENT_GITHUB_REPO=o/spike\nPI_SUPERAGENT_GITHUB_SELF=bot\nPI_SUPERAGENT_GITHUB_TOKEN_FILE=/s/github-token\n'
       + 'PI_SUPERAGENT_MAX_WORKERS=2\nPI_SUPERAGENT_BLOCKED=gh,ssh\nPI_SUPERAGENT_JUDGE_THINKING=high\nPI_SUPERAGENT_ALLOWED=alice,bob\n')
-    started()
+    await started()
     expect(routerTab()).toContain('--env PI_SUPERAGENT_GITHUB_REPO=o/spike')
     expect(routerTab()).toContain('--env PI_SUPERAGENT_GITHUB_SELF=bot')
     expect(routerTab(), 'the path travels, never the token').toContain('--env PI_SUPERAGENT_GITHUB_TOKEN_FILE=/s/github-token')
@@ -251,103 +279,103 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect(routerTab()).toContain('--env PI_SUPERAGENT_HERDR_WORKSPACE=superagent')
   })
 
-  it('starts the panel and hands the router herdr itself, but no SDK path: pi supplies its own', () => {
-    started()
+  it('starts the panel and hands the router herdr itself, but no SDK path: pi supplies its own', async () => {
+    await started()
     expect(routerTab()).toContain(`--env PI_SUPERAGENT_PANEL_PORT=${PANEL_PORT}`)
     expect(routerTab()).toContain(`--env PI_SUPERAGENT_HERDR_BIN=${FAKE}`)
     // A path from `npm root -g` named a second copy of pi, and a missing file for a pi installed any other way.
     expect(routerTab()).not.toContain('PI_SUPERAGENT_SDK_PATH')
   })
 
-  it('an SDK entry file the operator sets still reaches the router', () => {
-    expect(run(['start'], { PI_SUPERAGENT_SDK_PATH: '/opt/pi/dist/index.js' }).status, portHint()).toBe(0)
+  it('an SDK entry file the operator sets still reaches the router', async () => {
+    expect((await run(['start'], { PI_SUPERAGENT_SDK_PATH: '/opt/pi/dist/index.js' })).status, portHint()).toBe(0)
     expect(routerTab()).toContain('--env PI_SUPERAGENT_SDK_PATH=/opt/pi/dist/index.js')
   })
 
-  it('starts pi in one stable session, because a router on the session picker answers nothing', () => {
-    started()
+  it('starts pi in one stable session, because a router on the session picker answers nothing', async () => {
+    await started()
     const id = /-- --session-id ([0-9a-f-]{36})/.exec(routerStart())?.[1]
     expect(id).toBeTruthy()
     // The extension refuses to be the router in any process whose command line lacks this id.
     expect(routerTab()).toContain(`--env PI_SUPERAGENT_SESSION_ID=${id}`)
-    run(['stop']); run(['start'])
+    await run(['stop']); await run(['start'])
     expect(readFileSync(join(state, 'session-id'), 'utf8').trim()).toBe(id)
   })
 
-  it('refuses to start a second router over a live one', () => {
-    started()
-    const r = run(['start'])
+  it('refuses to start a second router over a live one', async () => {
+    await started()
+    const r = await run(['start'])
     expect(r.status).toBe(1)
     expect(r.stderr).toMatch(/already running/)
   })
 
-  it('reports a failing part with 4, and a setup requirement with 3', () => {
-    started()
+  it('reports a failing part with 4, and a setup requirement with 3', async () => {
+    await started()
     writeFileSync(join(state, 'health.json'), '{"github":{"state":"error","detail":"cli offline"}}')
-    expect(run(['status']).status, 'a part a restart cannot fix is not the stall a restart fixes').toBe(4)
+    expect((await run(['status'])).status, 'a part a restart cannot fix is not the stall a restart fixes').toBe(4)
     writeFileSync(join(state, 'setup.json'), '{"problem":{"code":"state-missing","place":"Deployment"}}')
-    expect(run(['status']).status).toBe(3)
+    expect((await run(['status'])).status).toBe(3)
   })
 
-  it('a start closes the engine tabs a dead pi left behind (agent-inbox#1022)', () => {
+  it('a start closes the engine tabs a dead pi left behind (agent-inbox#1022)', async () => {
     // Measured 2026-11-25: 10 tabs labelled `engine` with `agent_status=unknown` were still standing after the
     // `superagent restart` that fixed the stall, and 26 tabs were there after a boot. Each `start` opens one;
     // nothing had ever closed one. `unknown` is herdr's own word for a tab with no pi in it.
     for (let i = 2; i <= 11; i++) writeFileSync(join(herdrDir, `tab.${i}.args`), '--label engine --workspace w1\n')
     writeFileSync(join(herdrDir, 'tab.12.args'), '--label worker-12 --workspace w1\n')
-    started()
+    await started()
     const closed = readFileSync(join(herdrDir, 'closed'), 'utf8').trim().split('\n').sort()
     expect(closed, 'all ten, in the same start that fixed the stall').toEqual(
       Array.from({ length: 10 }, (_, i) => `w1:t${i + 2}`).sort())
     expect(closed, 'a worker tab is nobody\u2019s leak').not.toContain('w1:t12')
     expect(readFileSync(join(herdrDir, 'tab.1.args'), 'utf8'), 'and the new router got its own tab').toContain('--label engine')
-    const r = run(['start'])
+    const r = await run(['start'])
     expect(r.stderr).toMatch(/already running/)
     expect(readFileSync(join(herdrDir, 'closed'), 'utf8').trim().split('\n'), 'a second start closes nothing new').toHaveLength(10)
   })
 
-  it('a stalled judge is a failing part, and a restart clears it', () => {
-    started()
+  it('a stalled judge is a failing part, and a restart clears it', async () => {
+    await started()
     writeFileSync(join(state, 'health.json'), JSON.stringify({
       runtime: { state: 'ready' }, tick: { state: 'ok', n: 900 },
       judge: { state: 'error', detail: 'no decision for 47 min while 6 eval(s) were delivered', lastDecisionAgeSec: 2820 },
     }))
-    const r = run(['status'])
+    const r = await run(['status'])
     expect(r.status, 'loud from outside the process: this is the number the health check reads').toBe(4)
     expect(r.stderr).toMatch(/1 failing part\(s\).*no decision for 47 min/)
     writeFileSync(join(state, 'health.json'), JSON.stringify({ runtime: { state: 'ready' }, tick: { state: 'ok', n: 901 } }))
-    expect(run(['status']).status, 'the block goes when the judge decides again').toBe(0)
+    expect((await run(['status'])).status, 'the block goes when the judge decides again').toBe(0)
   })
 
-  it('a stalled tick block is 2: up, and not beating, which is the fault a restart clears', () => {
-    started()
+  it('a stalled tick block is 2: up, and not beating, which is the fault a restart clears', async () => {
+    await started()
     writeFileSync(join(state, 'health.json'), '{"runtime":{"state":"ready"},"tick":{"state":"error","stage":"poll","detail":"stalled in poll 240000ms"},"source":{"state":"ok"}}')
-    const r = run(['status'])
+    const r = await run(['status'])
     expect(r.status).toBe(2)
     expect(r.stderr).toMatch(/running and not beating:.*stalled in poll/)
   })
 
-  it('a health.json the router stopped writing is a failing part: a wedged loop reports nothing', () => {
+  it('a health.json the router stopped writing is a failing part: a wedged loop reports nothing', async () => {
     // The tick loop rewrites health.json on every pass, so the file going quiet is the same fault as a stalled
     // tick — and the only form visible when the router itself is the wedged thing, unable to report its stall.
-    started()
+    await started()
     const file = join(state, 'health.json')
     writeFileSync(file, '{"runtime":{"state":"ready"},"tick":{"state":"ok","n":12}}')
-    expect(run(['status']).status, 'a fresh file that says ok is healthy').toBe(0)
+    expect((await run(['status'])).status, 'a fresh file that says ok is healthy').toBe(0)
     const old = new Date(Date.now() - 20 * 60_000 - 5_000)   // 20 whole minutes, and the age line floors
     utimesSync(file, old, old)
-    const r = run(['status'])
+    const r = await run(['status'])
     expect(r.status).toBe(2)
     expect(r.stderr).toMatch(/health.json is 20 min old: the tick loop that writes it is not running/)
-    expect(run(['status'], { PI_SUPERAGENT_HEALTH_STALE_MIN: '60' }).status, 'the dial is the operator\'s').toBe(0)
+    expect((await run(['status'], { PI_SUPERAGENT_HEALTH_STALE_MIN: '60' })).status, 'the dial is the operator\'s').toBe(0)
   })
 
-  it('remedy starts a router that is down, and leaves a healthy one untouched', () => {
-    const up = run(['--respect-stop', 'remedy'])
+  it('remedy starts a router that is down, and leaves a healthy one untouched', async () => {
+    const up = await run(['--respect-stop', 'remedy'])
     expect(up.stdout, up.stderr).toMatch(/not running: superagent start; starting the router/)
     expect(existsSync(join(herdrDir, 'agent.superagent'))).toBe(true)
     const before = readFileSync(join(herdrDir, 'calls'), 'utf8')
-    const healthy = run(['--respect-stop', 'remedy'])
+    const healthy = await run(['--respect-stop', 'remedy'])
     expect(healthy.stdout).toMatch(/running: herdr agent superagent.*nothing to do/)
     expect(healthy.status).toBe(0)
     // status asks herdr one question; a healthy router costs the health check no change to herdr at all.
@@ -356,12 +384,12 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect(existsSync(join(state, 'watchdog-restart')), 'no restart, so no restart record').toBe(false)
   })
 
-  it('remedy restarts a router that is up and not beating: start refuses it, so only a restart recovers', restartCase, () => {
+  it('remedy restarts a router that is up and not beating: start refuses it, so only a restart recovers', restartCase, async () => {
     // The gap this closes: with the tick loop parked, `status` failed and the job's one remedy, `start`,
     // answered "already running" — every five minutes, forever, with the board stopped.
-    started()
+    await started()
     writeFileSync(join(state, 'health.json'), '{"runtime":{"state":"ready"},"tick":{"state":"error","stage":"poll","detail":"stalled in poll 240000ms"}}')
-    const r = run(['--respect-stop', 'remedy'])
+    const r = await run(['--respect-stop', 'remedy'])
     expect(r.stdout).toMatch(/running and not beating.*restarting the router/)
     const calls = readFileSync(join(herdrDir, 'calls'), 'utf8')
     expect(calls).toContain('tab close w1:t1')
@@ -371,43 +399,43 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     // router rewrites health.json on its first beat, and the next pass reads 0 with no restart to make.
     expect(r.status).toBe(2)
     writeFileSync(join(state, 'health.json'), '{"runtime":{"state":"ready"},"tick":{"state":"ok","n":1}}')
-    expect(run(['status']).status, 'the stall is gone, so the remedy is over').toBe(0)
+    expect((await run(['status'])).status, 'the stall is gone, so the remedy is over').toBe(0)
   })
 
-  it('a health.json nobody rewrote restarts too: the loop that writes it is the loop that died', restartCase, () => {
-    started()
+  it('a health.json nobody rewrote restarts too: the loop that writes it is the loop that died', restartCase, async () => {
+    await started()
     const file = join(state, 'health.json')
     writeFileSync(file, '{"runtime":{"state":"ready"},"tick":{"state":"ok","n":12}}')
     const old = new Date(Date.now() - 20 * 60_000 - 5_000)
     utimesSync(file, old, old)
-    const r = run(['--respect-stop', 'remedy'])
+    const r = await run(['--respect-stop', 'remedy'])
     expect(r.stdout).toMatch(/health.json is 20 min old: the tick loop that writes it is not running.*restarting the router/)
     expect(existsSync(join(state, 'watchdog-restart'))).toBe(true)
   })
 
-  it('a healthy beat clears the restart cooldown: a loop that dies in the boot after a watchdog restart dies within reach of the watchdog again', restartCase, () => {
+  it('a healthy beat clears the restart cooldown: a loop that dies in the boot after a watchdog restart dies within reach of the watchdog again', restartCase, async () => {
     // The 2026-11-11 outage lasted 25 min: the watchdog restarted the router, the loop died in that boot, and
     // the cooldown refused to touch it for its full window.
-    started()
+    await started()
     const stalled = '{"runtime":{"state":"ready"},"tick":{"state":"error","stage":"poll"}}'
     writeFileSync(join(state, 'health.json'), stalled)
-    expect(run(['--respect-stop', 'remedy']).stdout).toMatch(/restarting the router/)
+    expect((await run(['--respect-stop', 'remedy'])).stdout).toMatch(/restarting the router/)
     expect(existsSync(join(state, 'watchdog-restart'))).toBe(true)
     writeFileSync(join(state, 'health.json'), '{"runtime":{"state":"ready"},"tick":{"state":"ok","n":1}}')
-    expect(run(['--respect-stop', 'remedy']).stdout).toMatch(/nothing to do/)
+    expect((await run(['--respect-stop', 'remedy'])).stdout).toMatch(/nothing to do/)
     expect(existsSync(join(state, 'watchdog-restart')), 'the beat proved the restart worked').toBe(false)
     writeFileSync(join(state, 'health.json'), stalled)
-    expect(run(['--respect-stop', 'remedy']).stdout, 'a second death is not swallowed by the cooldown of the recovery that preceded it').toMatch(/restarting the router/)
+    expect((await run(['--respect-stop', 'remedy'])).stdout, 'a second death is not swallowed by the cooldown of the recovery that preceded it').toMatch(/restarting the router/)
   })
 
-  it('backup keeps one sqlite-safe copy of the database per day, and the last 14 days', () => {
+  it('backup keeps one sqlite-safe copy of the database per day, and the last 14 days', async () => {
     sqlite(join(state, 'tickets.db'), 'create table t(x); insert into t values (42);')
-    expect(run(['backup']).status).toBe(0)
+    expect((await run(['backup'])).status).toBe(0)
     const day = new Date().toISOString().slice(0, 10).replace(/-/g, '')
     const dest = join(state, 'archive', `tickets-${day}.db`)
     expect(existsSync(dest), "today's copy").toBe(true)
     expect(sqlite(dest, 'select x from t').trim(), 'the copy is readable').toBe('42')
-    expect(run(['backup']).stdout).toMatch(/today's copy exists/)
+    expect((await run(['backup'])).stdout).toMatch(/today's copy exists/)
     rmSync(dest)
     for (let i = 1; i <= 15; i++) {
       const old = join(state, 'archive', `tickets-202610${String(i).padStart(2, '0')}.db`)
@@ -415,84 +443,84 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
       const when = new Date(Date.parse('2026-10-01T00:00:00Z') + i * 86_400_000)
       utimesSync(old, when, when)
     }
-    run(['backup'])
+    await run(['backup'])
     expect(readdirSync(join(state, 'archive')).length, 'today plus the 13 newest').toBe(14)
   })
 
-  it('the stall restart is rate limited, so a fault a restart cannot fix cannot restart the router forever', restartCase, () => {
-    started()
+  it('the stall restart is rate limited, so a fault a restart cannot fix cannot restart the router forever', restartCase, async () => {
+    await started()
     const stalled = '{"runtime":{"state":"ready"},"tick":{"state":"error","stage":"poll"}}'
     writeFileSync(join(state, 'health.json'), stalled)
-    expect(run(['--respect-stop', 'remedy']).stdout).toMatch(/restarting the router/)
+    expect((await run(['--respect-stop', 'remedy'])).stdout).toMatch(/restarting the router/)
     writeFileSync(join(state, 'health.json'), stalled)   // the new router never came up beating
-    const second = run(['--respect-stop', 'remedy'])
+    const second = await run(['--respect-stop', 'remedy'])
     expect(second.stdout).toMatch(/restart suppressed, the last one was 0 min ago \(cooldown 30 min\)/)
     expect(second.status, 'a suppressed restart is not a failing health job').toBe(0)
     expect(readFileSync(join(herdrDir, 'calls'), 'utf8').match(/agent start superagent/g)).toHaveLength(2)
     writeFileSync(join(state, 'health.json'), stalled)
-    expect(run(['--respect-stop', 'remedy'], { PI_SUPERAGENT_RESTART_COOLDOWN_MIN: '0' }).stdout)
+    expect((await run(['--respect-stop', 'remedy'], { PI_SUPERAGENT_RESTART_COOLDOWN_MIN: '0' })).stdout)
       .toMatch(/restarting the router/)
   })
 
-  it('remedy names a part a restart cannot fix and leaves it alone: code 4 is an alarm, not a restart', () => {
-    started()
+  it('remedy names a part a restart cannot fix and leaves it alone: code 4 is an alarm, not a restart', async () => {
+    await started()
     writeFileSync(join(state, 'health.json'), '{"runtime":{"state":"ready"},"source":{"state":"error","detail":"github poll failed 3x"}}')
-    const r = run(['--respect-stop', 'remedy'])
+    const r = await run(['--respect-stop', 'remedy'])
     expect(r.stdout).toMatch(/running with 1 failing part\(s\):.*github poll failed.*nothing to do, a restart will not fix it/)
     expect(readFileSync(join(herdrDir, 'calls'), 'utf8').match(/agent start superagent/g)).toHaveLength(1)
   })
 
-  it('remedy keeps a deliberate stop deliberate, with no flag to remind it', () => {
-    started(); run(['stop'])
+  it('remedy keeps a deliberate stop deliberate, with no flag to remind it', async () => {
+    await started(); await run(['stop'])
     const calls = readFileSync(join(herdrDir, 'calls'), 'utf8')
-    const r = run(['remedy'])
+    const r = await run(['remedy'])
     expect(r.status).toBe(0)
     expect(r.stdout).toMatch(/manual stop marker present, leaving the router stopped/)
     expect(readFileSync(join(herdrDir, 'calls'), 'utf8')).toBe(calls)
     expect(existsSync(join(herdrDir, 'agent.superagent'))).toBe(false)
   })
 
-  it('a remedy whose restart fails leaves no stop marker, so the next pass sees a router that is down', restartCase, () => {
+  it('a remedy whose restart fails leaves no stop marker, so the next pass sees a router that is down', restartCase, async () => {
     // `stop` writes the manual-stop marker as a matter of record. Left behind by a start that failed, it reads
     // as "the operator stopped this on purpose": code 0, and the health check goes quiet on a router that is
     // simply not running.
-    started()
+    await started()
     writeFileSync(join(state, 'health.json'), '{"runtime":{"state":"ready"},"tick":{"state":"error","stage":"poll"}}')
     rmSync(join(state, 'ready'))   // so the start this restart performs cannot finish on the old ready file
-    const r = run(['--respect-stop', 'remedy'], { PI_SUPERAGENT_READY_WAIT: '1', FAKE_HERDR_READY: state })
+    const r = await run(['--respect-stop', 'remedy'], { PI_SUPERAGENT_READY_WAIT: '1', FAKE_HERDR_READY: state })
     expect(r.stdout + r.stderr).toMatch(/the router did not report ready/)
     expect(r.status, 'a pass that leaves the router not beating is not a clean bill of health').toBe(2)
     expect(existsSync(join(state, 'stopped'))).toBe(false)
-    expect(run(['status']).status, 'the next pass keeps working on it, instead of honouring a stop nobody made').toBe(2)
+    expect((await run(['status'])).status, 'the next pass keeps working on it, instead of honouring a stop nobody made').toBe(2)
   })
 
-  it('a stop asks pi to exit, closes the router tab, leaves a marker, and the check respects it', () => {
-    started()
-    expect(run(['stop']).status).toBe(0)
+  it('a stop asks pi to exit, closes the router tab, leaves a marker, and the check respects it', async () => {
+    await started()
+    expect((await run(['stop'])).status).toBe(0)
     const calls = readFileSync(join(herdrDir, 'calls'), 'utf8')
     expect(calls).toContain('agent send-keys superagent ctrl+c ctrl+c')
     expect(calls).toContain('tab close w1:t1')
     expect(existsSync(join(state, 'stopped'))).toBe(true)
-    expect(run(['status']).status).toBe(0)
-    expect(run(['status']).stdout).toMatch(/stopped by request/)
-    expect(run(['--respect-stop', 'start']).stdout).toMatch(/left stopped/)
+    expect((await run(['status'])).status).toBe(0)
+    expect((await run(['status'])).stdout).toMatch(/stopped by request/)
+    expect((await run(['--respect-stop', 'start'])).stdout).toMatch(/left stopped/)
   })
 
-  it('a router that will not exit loses its tab: its workers are their own sessions and stay', () => {
-    started()
-    const r = run(['stop'], { FAKE_HERDR_STUCK: '1' })
+  it('a router that will not exit loses its tab: its workers are their own sessions and stay', async () => {
+    await started()
+    const r = await run(['stop'], { FAKE_HERDR_STUCK: '1' })
     expect(r.stderr).toMatch(/did not exit/)
     expect(readFileSync(join(herdrDir, 'calls'), 'utf8')).toContain('tab close w1:t1')
-    expect(run(['status']).stdout).toMatch(/stopped by request/)
+    expect((await run(['status'])).stdout).toMatch(/stopped by request/)
   })
 
-  it('start clears an intentional stop, so a human restart works', () => {
-    started(); run(['stop'])
-    expect(run(['start']).status, portHint()).toBe(0)
+  it('start clears an intentional stop, so a human restart works', async () => {
+    await started(); await run(['stop'])
+    expect((await run(['start'])).status, portHint()).toBe(0)
     expect(existsSync(join(state, 'stopped'))).toBe(false)
   })
 
-  it('--state moves everything: the stop marker, the place file and the settings stay out of the default', () => {
+  it('--state moves everything: the stop marker, the place file and the settings stay out of the default', async () => {
     // The harness's state dir stands in for a live router's; this run must leave it untouched.
     const other = join(state, '..', 'other-state')
     mkdirSync(other, { recursive: true })
@@ -501,28 +529,28 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     const flags = ['--state', other]
     // The pilot engine names the state directory it serves, so it has to be told the one --state moved to.
     const startOther = { FAKE_HERDR_READY: join(other, 'ready'), PI_SUPERAGENT_STATE: other }
-    expect(run([...flags, 'start'], startOther).status, portHint()).toBe(0)
+    expect((await run([...flags, 'start'], startOther)).status, portHint()).toBe(0)
     expect(routerTab()).toContain('--env PI_SUPERAGENT_GITHUB_REPO=o/other')
     expect(existsSync(join(other, 'router.herdr'))).toBe(true)
-    expect(run([...flags, 'stop']).status).toBe(0)
+    expect((await run([...flags, 'stop'])).status).toBe(0)
     expect(existsSync(join(other, 'stopped'))).toBe(true)
     expect(readdirSync(state).sort(), 'the default state dir gained nothing').toEqual(['config.env'])
   })
 
-  it('an unknown flag is a usage error, not a silent success', () => {
-    expect(run(['--deply', 'status']).status).toBe(2)
+  it('an unknown flag is a usage error, not a silent success', async () => {
+    expect((await run(['--deply', 'status'])).status).toBe(2)
   })
 
   // Issue #314: the watched checkout kept its `repo`-scoped token in a 0644 .git/config, where all ~20 worker
   // sessions per run could read it and `git remote -v` could print it. The deploy is the last place that can
   // refuse it before the workers start.
-  it('refuses to deploy over a watched checkout whose remote URL carries the credential', () => {
+  it('refuses to deploy over a watched checkout whose remote URL carries the credential', async () => {
     const root = mkdtempSync(join(tmpdir(), 'pi-sa-watch-')); dirs.push(root)
     const watched = join(root, 'pi-superagent')
     mkdirSync(join(watched, '.git'), { recursive: true })
     const secret = `ghp_${'x'.repeat(36)}`
     writeFileSync(join(watched, '.git', 'config'), `[remote "origin"]\n\turl = https://x-access-token:${secret}@github.com/kmatzen/pi-superagent.git\n`)
-    const out = run(['start'], { PI_SUPERAGENT_WATCHED_CHECKOUTS: watched })
+    const out = await run(['start'], { PI_SUPERAGENT_WATCHED_CHECKOUTS: watched })
     expect(out.status, out.stderr).toBe(1)
     expect(out.stderr).toMatch(/carries a git credential in the clear/)
     expect(out.stderr).toMatch(/remote set-url origin/)
@@ -531,22 +559,22 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect(existsSync(join(herdrDir, 'calls')), 'nothing was started').toBe(false)
     // The same checkout with the credential moved out of the URL deploys, so the guard costs nothing when clean.
     writeFileSync(join(watched, '.git', 'config'), '[remote "origin"]\n\turl = https://github.com/kmatzen/pi-superagent.git\n')
-    expect(run(['start'], { PI_SUPERAGENT_WATCHED_CHECKOUTS: `${watched}:${watched}` }).status, 'a clean URL deploys').toBe(0)
+    expect((await run(['start'], { PI_SUPERAGENT_WATCHED_CHECKOUTS: `${watched}:${watched}` })).status, 'a clean URL deploys').toBe(0)
   })
 
-  it('refuses a watched checkout even inside the state dir: the operator\'s checkouts are never edited', () => {
+  it('refuses a watched checkout even inside the state dir: the operator\'s checkouts are never edited', async () => {
     const secret = `ghp_${'u'.repeat(36)}`
     const watched = join(state, 'operator-repo')
     mkdirSync(join(watched, '.git'), { recursive: true })
     writeFileSync(join(watched, '.git', 'config'), `[remote "origin"]\n\turl = https://x-access-token:${secret}@github.com/o/r.git\n`)
-    const out = run(['start'], { PI_SUPERAGENT_WATCHED_CHECKOUTS: watched })
+    const out = await run(['start'], { PI_SUPERAGENT_WATCHED_CHECKOUTS: watched })
     expect(out.status, out.stderr).toBe(1)
     expect(out.stderr).toMatch(/carries a git credential in the clear/)
     expect(readFileSync(join(watched, '.git', 'config'), 'utf8'), 'left as it was').toContain(secret)
     expect(existsSync(join(herdrDir, 'calls')), 'nothing was started').toBe(false)
   })
 
-  it('refuses a leaked credential when the command it is running is a symlink into the checkout', () => {
+  it('refuses a leaked credential when the command it is running is a symlink into the checkout', async () => {
     // The install shape the operator's PATH points at: `<prefix>/bin/superagent` is a LINK into the package
     // (npm's global install leaves one, and a hand link into a checkout is the documented alternative). Then
     // BASH_SOURCE names the link, and a REPO_ROOT built from its dirname is `<prefix>`: no checkout there, so
@@ -563,7 +591,7 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     const link = join(root, 'superagent')
     symlinkSync(target, link)
 
-    const out = runFrom(link, ['start'])
+    const out = await runFrom(link, ['start'])
     expect(out.status, out.stderr).toBe(1)
     expect(out.stderr).toMatch(/carries a git credential in the clear/)
     expect(out.stderr).toMatch(/pi-superagent\/\.git\/config line 2/) // realpath may add a /private prefix
@@ -571,13 +599,13 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect(existsSync(join(herdrDir, 'calls')), 'nothing was started').toBe(false)
   })
 
-  it('cleans a ticket checkout that came back with a credential, and starts (operator, 2026-11-15)', () => {
+  it('cleans a ticket checkout that came back with a credential, and starts (operator, 2026-11-15)', async () => {
     // A worker pushes with the box's GitHub login; refusing here kept the fleet down 15 hours after a reboot.
     const secret = `ghp_${'y'.repeat(36)}`
     const config = join(state, 'work', 'TK-7', '.git', 'config')
     mkdirSync(join(state, 'work', 'TK-7', '.git'), { recursive: true })
     writeFileSync(config, `[remote "origin"]\n\turl = ssh://git@github.com/o/r.git\n[credential]\n\thelper = !f(){ echo password=${secret}; }; f\n`)
-    const out = run(['start'])
+    const out = await run(['start'])
     expect(out.status, out.stderr).toBe(0)
     expect(out.stderr).toMatch(/removed a git credential from \S*work\/TK-7\/\.git\/config line 4/)
     expect(out.stderr).toContain('password=ghp_***')
@@ -587,7 +615,7 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect(readFileSync(join(herdrDir, 'calls'), 'utf8')).toMatch(/agent start superagent/)
   })
 
-  it('refuses a ticket checkout that is a linked worktree, where the remotes live in the common dir', () => {
+  it('refuses a ticket checkout that is a linked worktree, where the remotes live in the common dir', async () => {
     // Measured: 2 of the live ticket checkouts are `git worktree add` checkouts, whose `.git` is a FILE
     // pointing at <repo>/.git/worktrees/<name>. Reading only <checkout>/.git/config walks straight past them,
     // and the credential sits in the COMMON dir's config.
@@ -599,7 +627,7 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     mkdirSync(join(state, 'work'), { recursive: true })
     execFileSync('git', ['-C', source, 'worktree', 'add', '-q', '-b', 'ticket', join(state, 'work', 'TK-9')])
     expect(existsSync(join(state, 'work', 'TK-9', '.git', 'config')), 'a linked worktree has no config of its own').toBe(false)
-    const out = run(['start'])
+    const out = await run(['start'])
     expect(out.status, out.stderr).toBe(0)
     expect(out.stderr, 'the common dir is the file that holds the credential').toContain(join('source-repo', '.git', 'config'))
     expect(out.stderr).toContain('x-access-token:***@github.com')
@@ -608,7 +636,7 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
       .toBe('https://github.com/kmatzen/pi-superagent.git')
   })
 
-  it('refuses a ticket worktree linked to a repository outside the state dir: that one is not the fleet\'s to edit', () => {
+  it('refuses a ticket worktree linked to a repository outside the state dir: that one is not the fleet\'s to edit', async () => {
     const secret = `ghp_${'v'.repeat(36)}`
     const outside = mkdtempSync(join(tmpdir(), 'pi-sa-outside-')); dirs.push(outside)
     execFileSync('git', ['init', '-q', outside])
@@ -616,7 +644,7 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     execFileSync('git', ['-C', outside, 'remote', 'add', 'origin', `https://x-access-token:${secret}@github.com/o/r.git`])
     mkdirSync(join(state, 'work'), { recursive: true })
     execFileSync('git', ['-C', outside, 'worktree', 'add', '-q', '-b', 'ticket', join(state, 'work', 'TK-10')])
-    const out = run(['start'])
+    const out = await run(['start'])
     expect(out.status, out.stderr).toBe(1)
     expect(out.stderr).toMatch(/carries a git credential in the clear/)
     expect(out.stderr).not.toContain(secret)
@@ -624,7 +652,7 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect(existsSync(join(herdrDir, 'calls')), 'nothing was started').toBe(false)
   })
 
-  it('cleans the checkout a worker cloned itself: work/<ticket>/repo, one level below the ticket dir', () => {
+  it('cleans the checkout a worker cloned itself: work/<ticket>/repo, one level below the ticket dir', async () => {
     // The ticket prompt tells a worker to clone into its workspace, so the checkout lands at
     // <worktrees>/<ticket>/repo/. Measured on the live box: 26 of the 29 ticket checkouts are that shape, and
     // the one holding the exposed token today is one of them. Scanning only <worktrees>/<ticket>/.git says
@@ -637,7 +665,7 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     const nested = join(state, 'work', 'TK-12', 'repo', 'vendor', 'dep', '.git', 'config')
     mkdirSync(dirname(nested), { recursive: true })
     writeFileSync(nested, `[remote "origin"]\n\turl = https://x-access-token:${secret}@github.com/o/r.git\n`)
-    const out = run(['start'])
+    const out = await run(['start'])
     expect(out.status, out.stderr).toBe(0)
     expect(out.stderr).toContain(join('work', 'TK-11', 'repo', '.git', 'config'))
     expect(out.stderr).toContain('x-access-token:***@github.com')
@@ -647,17 +675,17 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect(readFileSync(nested, 'utf8'), 'below the depth bound nothing is read or written').toContain(secret)
   })
 
-  it('a restart on a box that leaked mid-life cleans the worker\'s clone and brings the fleet back', () => {
+  it('a restart on a box that leaked mid-life cleans the worker\'s clone and brings the fleet back', async () => {
     // `restart` is `stop; start`, and the boot service and the scheduled health check both start. Refusing here
     // ended the fleet until a person fixed the URL: after the 2026-11-15 reboot that was 15 hours with nobody told.
     const secret = `ghp_${'q'.repeat(36)}`
     const config = join(state, 'work', 'TK-14', 'repo', '.git', 'config')
     mkdirSync(dirname(config), { recursive: true })
     writeFileSync(config, '[remote "origin"]\n\turl = https://github.com/kmatzen/pi-superagent.git\n')
-    expect(run(['start']).status, 'the fleet comes up clean').toBe(0)
+    expect((await run(['start'])).status, 'the fleet comes up clean').toBe(0)
     // A worker bakes the token into the remote while the router is live.
     writeFileSync(config, `[remote "origin"]\n\turl = https://x-access-token:${secret}@github.com/kmatzen/pi-superagent.git\n`)
-    const out = run(['restart'])
+    const out = await run(['restart'])
     expect(out.status, out.stderr).toBe(0)
     expect(out.stderr).toMatch(/removed a git credential from/)
     expect(out.stderr).not.toContain(secret)
@@ -665,7 +693,7 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect(readFileSync(join(herdrDir, 'calls'), 'utf8').match(/agent start superagent/g), 'started again').toHaveLength(2)
   })
 
-  it('start refuses a checkout whose code has uncommitted changes, unless told otherwise', () => {
+  it('start refuses a checkout whose code has uncommitted changes, unless told otherwise', async () => {
     // 2026-11-10: an edit to this script, never committed, ran live and posted on the board.
     const repo = mkdtempSync(join(tmpdir(), 'sa-guard-'))
     mkdirSync(join(repo, 'scripts'))
@@ -677,13 +705,13 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     git('init', '-q'); git('add', '-A'); git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'seed')
     writeFileSync(join(repo, 'src', 'x.ts'), 'export const x = 2\n')
     const bin = join(repo, 'scripts', 'superagent')
-    const refused = runFrom(bin, ['start'], { PI_SUPERAGENT_ALLOW_DIRTY: '' })
+    const refused = await runFrom(bin, ['start'], { PI_SUPERAGENT_ALLOW_DIRTY: '' })
     expect(refused.status).toBe(1)
     expect(refused.stderr).toContain('uncommitted changes to the code it runs')
     expect(refused.stderr).toContain('src/x.ts')
-    const forced = runFrom(bin, ['--allow-dirty', 'start'], { PI_SUPERAGENT_ALLOW_DIRTY: '' })
+    const forced = await runFrom(bin, ['--allow-dirty', 'start'], { PI_SUPERAGENT_ALLOW_DIRTY: '' })
     expect(forced.stderr, 'the override gets past the guard').not.toContain('uncommitted changes')
-    runFrom(bin, ['stop'], { PI_SUPERAGENT_ALLOW_DIRTY: '' })
+    await runFrom(bin, ['stop'], { PI_SUPERAGENT_ALLOW_DIRTY: '' })
     rmSync(repo, { recursive: true, force: true })
   })
 
@@ -725,7 +753,7 @@ echo '{"stopped":"TK-1"}'
     expect(refused.status).toBe(1)
   })
 
-  it('abandon-pull posts the thread and the reason, and answers on its exit code', () => {
+  it('abandon-pull posts the thread and the reason, and answers on its exit code', async () => {
     // The shell lever for a pull request that can never close (an archived fork): the panel has the endpoint, the
     // operator's shell had no way to ask it, so the ticket sat waiting on a read-only repository.
     const bin = join(state, 'bin2'); mkdirSync(bin, { recursive: true })
@@ -740,7 +768,7 @@ echo '{"abandoned":"github:o/r#14","reason":"the fork is archived"}'
     writeFileSync(join(state, 'panel-token'), 'sekrit')
     const env = { PATH: `${bin}:${process.env.PATH ?? ''}`, CURL_LOG: calls }
     const run = (args: string[]) => spawnSync(SCRIPT, args, { encoding: 'utf8', env: { ...process.env, PI_SUPERAGENT_STATE: state, ...env } })
-    const ok = run(['abandon-pull', 'TK-1', 'o/r#14', 'the fork is archived'])
+    const ok = await run(['abandon-pull', 'TK-1', 'o/r#14', 'the fork is archived'])
     expect(ok.status, ok.stderr).toBe(0)
     const logged = readFileSync(calls, 'utf8')
     expect(logged).toContain('-X POST')
@@ -750,12 +778,12 @@ echo '{"abandoned":"github:o/r#14","reason":"the fork is archived"}'
     expect(logged).toContain('the fork is archived')
     // A panel that refused is a lever that did not move: the shell says so with its exit code, not with prose alone.
     writeFileSync(join(bin, 'refuse'), '1')
-    expect(run(['abandon-pull', 'TK-1', 'o/r#14', 'again']).status).toBe(1)
+    expect((await run(['abandon-pull', 'TK-1', 'o/r#14', 'again'])).status).toBe(1)
     rmSync(join(bin, 'refuse'))
-    expect(run(['abandon-pull', 'TK-1']).status, 'a thread is not optional').toBe(2)
+    expect((await run(['abandon-pull', 'TK-1'])).status, 'a thread is not optional').toBe(2)
   })
 
-  it('the value config.env declares is the value the router starts with, not the one the shell inherited', () => {
+  it('the value config.env declares is the value the router starts with, not the one the shell inherited', async () => {
     // agent-inbox#1434, measured on the box: config.env declared PI_SUPERAGENT_MAX_WORKERS=14 and
     // PI_SUPERAGENT_REGRANT_CAP=1 (with the operator's reason as a trailing comment), the running router's
     // `/proc/<pid>/environ` carried 12 and 2, and every tick reported `cap=12` for four hours with the lane
@@ -767,7 +795,7 @@ echo '{"abandoned":"github:o/r#14","reason":"the fork is archived"}'
     writeFileSync(join(state, 'config.env'),
       'PI_SUPERAGENT_MAX_WORKERS=14   # load 6.9 at 12 workers, builds offloaded\n'
       + 'PI_SUPERAGENT_REGRANT_CAP=1   # the sweep yields to any eval\n')
-    const r = started({ PI_SUPERAGENT_MAX_WORKERS: '12', PI_SUPERAGENT_REGRANT_CAP: '2' })
+    const r = await started({ PI_SUPERAGENT_MAX_WORKERS: '12', PI_SUPERAGENT_REGRANT_CAP: '2' })
     const tab = routerTab()
     expect(tab).toContain('--env PI_SUPERAGENT_MAX_WORKERS=14')
     expect(tab).toContain('--env PI_SUPERAGENT_REGRANT_CAP=1')
@@ -777,19 +805,19 @@ echo '{"abandoned":"github:o/r#14","reason":"the fork is archived"}'
     expect(r.stderr).toMatch(/PI_SUPERAGENT_MAX_WORKERS=14 from .*config.env replaces the inherited PI_SUPERAGENT_MAX_WORKERS=12/)
   })
 
-  it('a caller that must keep its own number names the key in PI_SUPERAGENT_ENV_OVERRIDE', () => {
+  it('a caller that must keep its own number names the key in PI_SUPERAGENT_ENV_OVERRIDE', async () => {
     writeFileSync(join(state, 'config.env'), 'PI_SUPERAGENT_MAX_WORKERS=14\nPI_SUPERAGENT_REGRANT_CAP=1\n')
-    started({ PI_SUPERAGENT_MAX_WORKERS: '12', PI_SUPERAGENT_ENV_OVERRIDE: 'PI_SUPERAGENT_MAX_WORKERS' })
+    await started({ PI_SUPERAGENT_MAX_WORKERS: '12', PI_SUPERAGENT_ENV_OVERRIDE: 'PI_SUPERAGENT_MAX_WORKERS' })
     expect(routerTab()).toContain('--env PI_SUPERAGENT_MAX_WORKERS=12')
     expect(routerTab(), 'an override for one key does not override the others').toContain('--env PI_SUPERAGENT_REGRANT_CAP=1')
   })
 
-  it('reads only PI_SUPERAGENT_* from config.env, and survives CRLF and stray spaces', () => {
+  it('reads only PI_SUPERAGENT_* from config.env, and survives CRLF and stray spaces', async () => {
     // config.env is a 0600 file the operator edits by hand: a foreign key must not reach the router's
     // environment, a file edited on Windows must not put \r in every value, and `KEY = value` must not
     // kill the start with a bad substitution (audit 2026-11-11).
     writeFileSync(join(state, 'config.env'), 'PI_SUPERAGENT_TICK_MS=44444\r\nNODE_OPTIONS=--require=/tmp/pwn\r\nPI_SUPERAGENT_MAX_WORKERS = 3\n')
-    started()
+    await started()
     const routerEnv = routerTab()
     expect(routerEnv).toContain('PI_SUPERAGENT_TICK_MS=44444')
     expect(routerEnv).toContain('PI_SUPERAGENT_MAX_WORKERS=3')
@@ -812,9 +840,9 @@ echo '{"abandoned":"github:o/r#14","reason":"the fork is archived"}'
     const strangerPane = () => readFileSync(join(herdrDir, 'agent.superagent'), 'utf8')
     const calls = () => readFileSync(join(herdrDir, 'calls'), 'utf8')
 
-    it('starts the router under its own name instead of refusing with "already running"', () => {
+    it('starts the router under its own name instead of refusing with "already running"', async () => {
       wearRouterName()
-      const r = run(['start'])
+      const r = await run(['start'])
       expect(r.status, `${portHint()}\n${r.stderr}`).toBe(0)
       expect(r.stderr, 'the operator reads a name collision, not a broken start')
         .toMatch(/herdr agent superagent is a pane that is not this router/)
@@ -823,51 +851,51 @@ echo '{"abandoned":"github:o/r#14","reason":"the fork is archived"}'
       expect(strangerPane(), "the stranger's pane is untouched: renaming it is a person's call").toBe('w1:p99')
       expect(existsSync(join(herdrDir, 'closed')) ? readFileSync(join(herdrDir, 'closed'), 'utf8') : '',
         'no tab of a session this router does not own was closed').not.toContain('w1:t99')
-      expect(run(['status']).status, 'the router is healthy under its own name').toBe(0)
-      expect(run(['start']).stderr, 'and a second start sees the router, by the recorded name')
+      expect((await run(['status'])).status, 'the router is healthy under its own name').toBe(0)
+      expect((await run(['start'])).stderr, 'and a second start sees the router, by the recorded name')
         .toMatch(/already running: herdr agent superagent-r2/)
     })
 
-    it('says not running with code 1, so the health check starts a router it cannot prove', () => {
+    it('says not running with code 1, so the health check starts a router it cannot prove', async () => {
       wearRouterName()
-      const r = run(['status'])
+      const r = await run(['status'])
       expect(r.stdout + r.stderr).toMatch(/not running/)
       expect(r.status, 'code 1 is the code whose remedy is a start').toBe(1)
       expect(r.stdout + r.stderr, 'a pane that is not ours is never reported as the router tab').not.toMatch(/tab: up/)
-      expect(run(['remedy']).status, 'and the remedy brings the router up around the stranger').toBe(0)
+      expect((await run(['remedy'])).status, 'and the remedy brings the router up around the stranger').toBe(0)
       expect(existsSync(join(herdrDir, 'start.superagent-r2.args'))).toBe(true)
     })
 
-    it('takes a pane by its cwd: the router tab is the only one opened in the state dir', () => {
+    it('takes a pane by its cwd: the router tab is the only one opened in the state dir', async () => {
       // No place file and no recorded session: the state a router booted by an older build is in. herdr
       // reports the pane's cwd, and only `start` opens a tab with --cwd "$STATE" — a worker pane is a ticket
       // checkout under $WORKTREES — so the cwd alone separates the router from every worker on the box.
       writeFileSync(join(herdrDir, 'agent.superagent'), 'w1:p7')
       writeFileSync(join(herdrDir, 'agent.superagent.meta'), `pane=w1:p7\ntab=w1:t7\ncwd=${state}\nsession=\nstatus=idle\n`)
-      const r = run(['status'])
+      const r = await run(['status'])
       expect(r.stdout + r.stderr).toMatch(/tab: up \(herdr agent superagent in workspace superagent\)/)
       expect(r.stdout + r.stderr, 'a tab with no engine is code 2, whose remedy is a restart').toMatch(/running and not beating/)
     })
 
-    it('asks its own agent to exit, and never the stranger wearing the name', () => {
-      started()
+    it('asks its own agent to exit, and never the stranger wearing the name', async () => {
+      await started()
       wearRouterName() // the router's pane is gone and a stranger took the name while the router kept running
-      const r = run(['stop'])
+      const r = await run(['stop'])
       expect(r.status, r.stdout + r.stderr).toBe(0)
       expect(strangerPane(), 'the stranger keeps its session: in pi a second ctrl+c exits it').toBe('w1:p99')
       expect(existsSync(join(herdrDir, 'agent.superagent.meta'))).toBe(true)
       expect(calls(), 'no keystroke went to a pane this router cannot prove').not.toMatch(/agent send-keys superagent/)
     })
 
-    it('an engine alive under a stranger name is code 5, and the remedy recovers the lane', restartCase, () => {
-      started()
+    it('an engine alive under a stranger name is code 5, and the remedy recovers the lane', restartCase, async () => {
+      await started()
       rmSync(join(herdrDir, 'agent.superagent'))
       rmSync(join(herdrDir, 'agent.superagent.meta'))
       wearRouterName()
-      const s = run(['status'])
+      const s = await run(['status'])
       expect(s.status, s.stdout + s.stderr).toBe(5)
       expect(s.stdout + s.stderr, 'the engine is the router, the tab is not').toMatch(/running with no herdr tab/)
-      const r = run(['remedy'])
+      const r = await run(['remedy'])
       expect(r.status, r.stdout + r.stderr).toBe(0)
       expect(existsSync(join(herdrDir, 'start.superagent-r2.args')), 'recovered under its own name').toBe(true)
       expect(strangerPane(), 'and the stranger was never touched by the recovery').toBe('w1:p99')

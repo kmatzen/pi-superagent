@@ -146,3 +146,19 @@ describe('waits that would hold a person\'s review back', () => {
     expect(verdict?.deny).toMatch(/one `gh pr checks`.*then `sleep 60` at most/)
   })
 })
+
+describe('a worker cannot archive work out of the box (agent-inbox#1504)', () => {
+  const policy = { blocked: [], workspace: '/w', allowDelegation: false }
+  const deny = (command: string) => decideToolCall({ toolName: 'bash', args: { command } }, policy)?.deny
+  it('refuses git bundle create, and names the route that delivers', () => {
+    expect(deny('git bundle create /tmp/x.bundle --all')).toBeDefined()
+    expect(deny('cd /w/repo && git -C . bundle create ../safe.bundle main')).toBeDefined()
+    expect(deny('git bundle create /tmp/x.bundle main')).toMatch(/not how work leaves this box/)
+    expect(deny('git bundle create /tmp/x.bundle main')).toMatch(/forking the repository/)
+  })
+  it('leaves every git route to GitHub open', () => {
+    expect(decideToolCall({ toolName: 'bash', args: { command: 'git push origin main' } }, policy)).toBeUndefined()
+    expect(decideToolCall({ toolName: 'bash', args: { command: 'git bundle list-heads /tmp/x.bundle' } }, policy)).toBeUndefined()
+    expect(decideToolCall({ toolName: 'bash', args: { command: 'gh repo fork o/r --remote-name fork' } }, policy)).toBeUndefined()
+  })
+})

@@ -35,7 +35,7 @@ import { reportTool, type ReportOrigin } from './report-tool.ts'
 import { chainRebaseLockTool } from './stack-tool.ts'
 import { LINKS_KEY, RebaseLocks, wakeStackAbove } from './stack.ts'
 import { pullEndText, receiptText, type PullReport, type ReportedRun } from './receipts.ts'
-import { archivePatch, isSaved, type PatchFailure, type SavedPatch } from './patch-archive.ts'
+import { archivePatch, isPublished, isSaved, publishThenArchive, type PatchFailure, type SavedPatch } from './patch-archive.ts'
 import { isListed } from './authors.ts'
 import { workerRole } from './worker-role.ts'
 import { createPanelServer } from './server.ts'
@@ -867,11 +867,23 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   // ticket's own workspace, 2026-12-05: the janitor deleted it and the finished patch went to an ad-hoc archive
   // directory no receipt names. The state directory is not swept, so the copy goes there (agent-inbox#1304).
   const productionPatchArchive = (req: { ticketId: string; branch: string; workspace: string }): Promise<SavedPatch | PatchFailure> =>
-    archivePatch({
-      checkouts: checkoutsIn(req.workspace), branch: req.branch,
-      dir: join(cfg.dataDir, 'patches', req.ticketId),
-    })
+    publishThenArchive({ checkouts: checkoutsIn(req.workspace), branch: req.branch, ticketId: req.ticketId },
+      cfg.patchRemote, cfg.githubTokenFile,
+      () => join(cfg.dataDir, 'patches', req.ticketId),
+      error => log.line('warn', 'patch.publish_failed', { ticket: req.ticketId, branch: req.branch, error }))
   const savePatch = deps.patchArchive ?? productionPatchArchive
+
+  const LOCAL_PATCH = 'router:local-patch'
+  const localPatches = (): Record<string, string> => repos.kv.get<Record<string, string>>(LOCAL_PATCH) ?? {}
+  const notePatch = (ticketId: string, saved: SavedPatch): SavedPatch => {
+    const rows = localPatches()
+    const file = isPublished(saved) ? undefined : saved.file
+    if (rows[ticketId] === file) return saved
+    if (file) rows[ticketId] = file
+    else delete rows[ticketId]
+    repos.kv.set(LOCAL_PATCH, rows)
+    return saved
+  }
 
   // One message per assignment, ending and text; a failed launch drops the text, since it retries every poll.
   // `patch` is the copy in flight: the receipt names its path, so the receipt goes out when the copy answers.
@@ -933,7 +945,9 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       ? savePatch({ ticketId: ticket.id, branch: run.branch, workspace: `${cfg.worktreeRoot}/${ticket.id}` })
         .then(saved => {
           if (isSaved(saved)) {
-            log.line('info', 'patch.archived', { ticket: ticket.id, branch: run.branch, file: saved.file, sha: saved.sha.slice(0, 12) })
+            notePatch(ticket.id, saved)
+            log.line('info', isPublished(saved) ? 'patch.published' : 'patch.local_only',
+              { ticket: ticket.id, branch: run.branch, where: isPublished(saved) ? saved.url : saved.file, sha: saved.sha.slice(0, 12) })
             return saved
           }
           log.line('warn', 'patch.archive_failed', { ticket: ticket.id, branch: run.branch, error: saved.error })
@@ -1102,6 +1116,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
 
   const closer = new IssueCloser({
     tickets: repos.tickets, kv: repos.kv, pullApi, home, log, pendingCheck: ticketId => !!wakes()[ticketId],
+    undelivered: ticketId => !!localPatches()[ticketId],
     ...(githubApi?.closeIssue ? { closeIssue: (issue: number) => githubApi.closeIssue!(issue) } : {}),
     flushReplies: async () => { outbox.flush(); await outbox.drained() },
     ...(cfg.keepIssuesOpen ? { keepIssuesOpen: true } : {}),
@@ -3547,6 +3562,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     // identifies the agent, and naming the shared account here would drop every comment the operator writes.
     ...(env.PI_SUPERAGENT_GITHUB_REPO ? { githubRepo: env.PI_SUPERAGENT_GITHUB_REPO } : {}),
     ...(env.PI_SUPERAGENT_GITHUB_SELF ? { githubSelf: env.PI_SUPERAGENT_GITHUB_SELF } : {}),
+    ...(env.PI_SUPERAGENT_PATCH_REMOTE?.trim() ? { patchRemote: env.PI_SUPERAGENT_PATCH_REMOTE.trim() } : {}),
     ...(env.PI_SUPERAGENT_GITHUB_TOKEN_FILE ? { githubTokenFile: env.PI_SUPERAGENT_GITHUB_TOKEN_FILE } : {}),
     // Checkouts outside the worktree root that this deployment reads: the board's checkout, the checkout the
     // router runs from. The credential guard scans them; ':' and ',' both separate, so config.env and a shell
