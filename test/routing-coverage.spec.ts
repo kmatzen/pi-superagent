@@ -57,7 +57,7 @@ describe('routing coverage', () => {
   it('lists an issue that reached no decision as a gap, oldest first, instead of leaving it out', () => {
     const h = harness()
     const report = coverage(h, [issue('1530', 10), issue('1531', 30), issue('1532', 1)])
-    expect(report.totals).toEqual({ open: 3, decided: 0, suppressed: 0, gaps: 3 })
+    expect(report.totals).toEqual({ open: 3, decided: 0, suppressed: 0, gaps: 3, unsaid: 0 })
     expect(report.gaps.map(row => row.thread)).toEqual(['github:#1532', 'github:#1530', 'github:#1531'])
     expect(report.gaps[0]).toMatchObject({ thread: 'github:#1532', verdict: 'gap' })
     expect(report.gaps[0]!.ageHours).toBeCloseTo(0.82, 2)
@@ -135,7 +135,7 @@ describe('the cascade carve-out', () => {
     expect(h.repo.tickets.open()).toHaveLength(0)
 
     const report = coverage(h, [issue('1530', 1), issue('1531', 2)])
-    expect(report.totals).toEqual({ open: 2, decided: 1, suppressed: 1, gaps: 0 })
+    expect(report.totals).toEqual({ open: 2, decided: 1, suppressed: 1, gaps: 0, unsaid: 0 })
     expect(formatCoverage(report)).toContain(`suppressed github:#1531`)
     expect(formatCoverage(report)).toContain(`${CASCADE_RULE} <- github:#1530`)
   })
@@ -182,7 +182,7 @@ describe('coverage over the traffic a board re-files', () => {
     expect(h.engine.receive(trigger('2', '189', ALERT))).toBe('cascade')
     expect(h.engine.receive(trigger('3', '190', ALERT))).toBe('cascade')
     const report = coverage(h, [issue('188', 1), issue('189', 1), issue('190', 1)])
-    expect(report.totals).toEqual({ open: 3, decided: 1, suppressed: 2, gaps: 0 })
+    expect(report.totals).toEqual({ open: 3, decided: 1, suppressed: 2, gaps: 0, unsaid: 0 })
     expect(h.requests).toHaveLength(1)
     const decisions: Decision[] = h.repo.threads.list().flatMap(thread => h.repo.decisions.byThread(thread.key))
     expect(decisions).toHaveLength(1)

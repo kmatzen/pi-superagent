@@ -9,7 +9,7 @@ import { promisify } from 'node:util'
 
 const runGit = promisify(execFile)
 import { join, resolve } from 'node:path'
-import { Engine, endedByItsPulls, latestReport, Locks, passBar, routingCoverage, UserError, type AssessmentOutcome, type Assessor, type Candidate, type CoverageReport, type Decision, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
+import { Engine, endedByItsPulls, latestReport, Locks, passBar, routingCoverage, UserError, declineMessage, isDecline, type AssessmentOutcome, type Assessor, type Candidate, type CoverageReport, type Decision, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import { SqliteRepositories } from './store.ts'
 import {GithubSource, PRIORITY_GRANTS_PER_POLL, WON_SLOT_KEY, publishBody, wonSlotReason, type GithubApi, type IssueState} from './source-github.ts'
 import { ghApi, ghCall, ghPulls } from './gh-api.ts'
@@ -159,7 +159,8 @@ export const sweepPassFields = (out: SweepResult, day: string, rearms: RegrantCo
 /** The `routing.coverage` fields: what the board is owed, and which threads owe a decision nobody recorded. */
 export const coverageFields = (report: CoverageReport) => ({
   open: report.totals.open, decided: report.totals.decided, suppressed: report.totals.suppressed,
-  gaps: report.totals.gaps, gapThreads: report.gaps.slice(0, 8).map(row => row.thread),
+  gaps: report.totals.gaps, unsaid: report.totals.unsaid,
+  gapThreads: report.gaps.slice(0, 8).map(row => `${row.thread}${row.verdict === 'unsaid' ? ' (unsaid)' : ''}`),
   suppressedBy: report.rows.filter(row => row.cascade).slice(0, 8).map(row => `${row.thread}<-${row.cascade!.trigger}`),
 })
 /**
@@ -478,6 +479,13 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   github?.bootstrap()
   let paused = false
 
+  /** Whether a Decision's answer reached the ask's page: the refusal is the only answer with no post of its own, so it is the one the outbox is asked about. */
+  const answerReachedBoard = (decision: Decision | undefined): boolean => {
+    if (!decision || !isDecline(decision)) return true
+    const notice = declineMessage(decision, repos.triggers.get(decision.triggerIds[0] ?? ''))
+    return notice ? outbox.status(notice.id) === 'sent' : true
+  }
+
   /**
    * The ready sweep's pass, between intake and the judge: free slots, a judge with nothing queued, open asks nobody
    * is on (agent-inbox#963). One trigger per pass, one per issue per day; the judge decides the rest.
@@ -521,8 +529,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     // Every open issue owes a recorded decision, and a pass that leaves one with none says so on the log the panel
     // reads: #1530 was answered three times in three minutes and read, from its board page, as never answered at all.
     const coverage = routingCoverage({ board: github.sweepBoard(), thread: key => repos.threads.get(key),
-      decision: id => repos.decisions.get(id), now: at })
-    if (coverage.totals.gaps + coverage.totals.suppressed > 0) log.line('info', 'routing.coverage', coverageFields(coverage))
+      decision: id => repos.decisions.get(id), now: at, spoken: answerReachedBoard })
+    if (coverage.totals.gaps + coverage.totals.suppressed + coverage.totals.unsaid > 0) log.line('info', 'routing.coverage', coverageFields(coverage))
     const thread = out.swept ?? out.reasked
     if (!thread) {
       // The sibling of `sweep.emitted`, so a pass that starts nobody explains itself in the same file (agent-inbox#1084).
