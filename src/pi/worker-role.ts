@@ -61,6 +61,21 @@ export const SILENT_NUDGE_FILE = 'zz-self-nudge.json'
 /** Nudges one worker gets for the outcome it forgot; past that, the next silence files the failure. */
 export const MAX_SELF_NUDGES = 2
 
+/** Resumes for a provider-cut call before the watchdog counts the silence as the worker's; exhaustion falls back to the nudge. */
+export const PROVIDER_ABORT_RESUMES = 3
+
+/** Sent in place of the nudge when the provider, not the worker, ended the run. */
+export const PROVIDER_ABORT_RESUME = 'Your last model call was cut short by the provider (a connection abort, not your doing), so your turn ended with no output. '
+  + 'Resume the work you were in the middle of, and call ticket_report when it is done.'
+
+/** Provider-cut assistant message (pi records it as `stopReason: "aborted"`, no content). Not the settle's
+ *  `aborted` flag: that also fires for a person's cancel in the tab, where resuming is the wrong answer, and
+ *  pi's own auto-retry cannot reach this class (pi-ai's `isRetryableAssistantError` accepts only `"error"`). */
+export function providerAbortedMessage(message: unknown): boolean {
+  const m = message as { role?: string; stopReason?: string; content?: unknown } | undefined
+  return m?.role === 'assistant' && m.stopReason === 'aborted'
+}
+
 /** Written when a person types in the worker's tab: the router keeps a freed tab its person is still using. */
 export const PERSON_FILE = 'person.json'
 
@@ -316,6 +331,9 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   let silentStreak = 0
   let nudges = 0
   let silentFiled = false
+  // The provider, not the worker, ended the last run: set by the aborted assistant message, cleared at agent_start.
+  let abortedRun = false
+  let resumes = 0
   const inflight = new Map<string, { file: string; text: string }>()
   // pi 1.5 marks a session busy only after its input handlers ran: a second send in one idle burst starts a
   // second run that pi kills on screen, never through this file, and the next settle deleted it unread (24
@@ -337,12 +355,21 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   pi.on('agent_start', () => {
     running = true
     starting = undefined
+    abortedRun = false
     append('events.jsonl', { type: 'turnStarted' })
   })
   pi.on('agent_settled', (event) => {
     // Filed here, before the settle: only this process knows the order of a run's events for certain.
     const silent = !reported
-    if (silent && handedOver) {
+    let resume = false
+    if (silent && abortedRun && !handedOver) {
+      if (resumes < PROVIDER_ABORT_RESUMES) resume = true
+      else append('events.jsonl', { type: 'providerAbortedExhausted', resumes })
+    }
+    if (resume) {
+      resumes += 1
+      append('events.jsonl', { type: 'providerAborted', resume: resumes })
+    } else if (silent && handedOver) {
       // A hand-over report frees this session and the router reads nothing after it, so this run is the worker's
       // own background task (a log tail, a finished remote build) waking a session that already answered: a nudge
       // buys a report nobody reads, and the round after files a false "finished without calling ticket_report"
@@ -368,10 +395,12 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     reported = false
     const aborted = Boolean((event as { aborted?: boolean } | undefined)?.aborted)
     append('events.jsonl', { type: 'turn', effects: turnEffects, ...(turnEffects ? {} : { reasoning: lastReasoning.slice(0, 4000) }) })
+    // The worker got back to work, so a later blip gets the full budget again.
+    if (turnEffects) resumes = 0
     turnEffects = false
     for (const [name, { file }] of inflight) {
-      // Aborted: the run gave the message back, so the next drain sends it to the idle session as its own turn.
-      if (aborted) continue
+      // Aborted, or cut short by the provider: the run gave the message back, so the next drain sends it again.
+      if (aborted || abortedRun) continue
       rmSync(file, { force: true })
       append('events.jsonl', { type: 'input_read', name })
     }
@@ -379,6 +408,8 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     running = false
     starting = undefined
     append('events.jsonl', { type: 'settled' })
+    // Last, after `running` is cleared: the send starts a new run, and mid-run sends steer (see the drain below).
+    if (resume) void Promise.resolve(pi.sendUserMessage(PROVIDER_ABORT_RESUME, { deliverAs: 'followUp' })).catch(() => {})
   })
   let lastActivity = 0
   const activity = (): void => {
@@ -394,6 +425,7 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   // A steer or follow-up joins the run without an agent_start, the router's only other sign of a read.
   pi.on('message_end', (event?: unknown) => {
     const message = (event as { message?: { role?: string; content?: unknown } } | undefined)?.message
+    if (providerAbortedMessage(message)) abortedRun = true
     if (message?.role === 'assistant') {
       const blocks = Array.isArray(message.content) ? message.content : []
       const text = blocks.map(part => (part as { type?: string; text?: string }).type === 'text' ? (part as { text?: string }).text ?? '' : '').join('\n').trim()
