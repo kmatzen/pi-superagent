@@ -25,7 +25,10 @@ java -cp ~/.cache/tla2tools/tla2tools.jar tlc2.TLC -config TicketBudget-nofill.c
 
 Refill is `TRUE` in the configuration that matches the code, because `REGRANT_CAP` counts launches per issue per
 **day**: the window reopening is what keeps a ticket alive. Set it `FALSE` and TLC returns the stranded ticket —
-live, owing no person anything, two launches spent, and no worker ever again. No JDK on the machine? The jar in
+live, owing no person anything, two launches spent, and no worker ever again. Both configurations run in the gate:
+each names its module (`\* SPEC TicketBudget`) in its own file, and `TicketBudget-nofill.cfg` declares the verdict
+it must produce (`\* EXPECT "Temporal properties were violated"`), so `scripts/check-formal` requires the stranded
+ticket and fails the run the day it stops reproducing. No JDK on the machine? The jar in
 `~/.cache/tla2tools` runs in a JRE container:
 `docker run --rm -v ~/.cache/tla2tools:/lib/tla2tools:ro -v "$PWD:/spec" -w /spec eclipse-temurin:17-jre java -cp /lib/tla2tools/tla2tools.jar tlc2.TLC -config TicketBudget-refill.cfg TicketBudget.tla`.
 
