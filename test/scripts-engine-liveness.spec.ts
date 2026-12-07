@@ -1,9 +1,10 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { installPilot } from './pilot.js'
 
 // The engine is a process and the tab is a terminal; the measured fault (2026-11-23 19:15) is the two disagreeing.
 const dirs: string[] = []
@@ -47,8 +48,12 @@ const fakeEngine = (over: {
 } = {}): number => {
   const bin = join(state, 'bin'); mkdirSync(bin, { recursive: true })
   const file = join(bin, over.name ?? 'pi')
-  if (!existsSync(file)) copyFileSync(PILOT, file)
-  const args = ['-c', over.ignoresTerm ? 'trap "" TERM INT; while :; do sleep 1; done' : PILOT_LOOP]
+  installPilot(file)
+  // macOS has no /proc, so engine_pids() reads only $STATE/panel.pid there (scripts/superagent:330). Only the
+  // deployment's router pi writes it, when its panel binds: a shell and a worker pi do not bind a panel.
+  const panelPid = (over.role ?? 'router') === 'router' && (over.name ?? 'pi') === 'pi'
+    ? 'echo $$ > "${PI_SUPERAGENT_STATE%/}/panel.pid"; ' : ''
+  const args = ['-c', panelPid + (over.ignoresTerm ? 'trap "" TERM INT; while :; do sleep 1; done' : PILOT_LOOP)]
   const child = spawn(over.execPath ?? file, args, {
     detached: true, stdio: 'ignore', argv0: over.argv0,
     env: { ...cleanEnv(), PI_SUPERAGENT_ROLE: over.role ?? 'router', PI_SUPERAGENT_STATE: over.state ?? state },
@@ -90,7 +95,7 @@ beforeEach(() => {
   const root = mkdtempSync(join(tmpdir(), 'pi-sa-engine-')); dirs.push(root)
   state = join(root, 'state'); herdrDir = join(root, 'herdr')
   mkdirSync(join(state, 'bin'), { recursive: true })
-  copyFileSync(PILOT, join(state, 'bin', 'pi'))
+  installPilot(join(state, 'bin', 'pi'))
   mkdirSync(herdrDir, { recursive: true })
 })
 
