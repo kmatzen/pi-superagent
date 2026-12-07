@@ -1505,7 +1505,10 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
 
   // One credential per target repository, and one probe of what it can do: measured 2026-12-01, five tickets on a
   // personal repository ran to completion and then stalled at a push the deployment already knew was refused.
+  // A clone carries its owner's credential: without it a personal-repo push takes the gh login and the worker reports a patch for a person (agent-inbox#1506).
   const tokenRules = parseTokenMap(cfg.workerTokenMap)
+  const credentialHelper = process.env.PI_SUPERAGENT_CREDENTIAL_HELPER?.trim()
+    || join(process.env.HOME ?? '', '.pi/agent/scripts/git-credential-owner')
   const targetRepo = (ticket: Ticket): string | undefined => {
     const channel = ticket.channels[0]
     const repo = channel?.source === 'github' ? (channel.address as { repo?: string } | undefined)?.repo : undefined
@@ -1550,7 +1553,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       })
       // In asks-only mode the watched repository is the ask board: cloning it put a checkout with no code in
       // it in front of every worker, and a ticket naming no repository then ran for a day in an empty directory.
-      if (cfg.githubRepo && !cfg.prepare && !cfg.watchRepoIsAsks) await checkoutRepository(workspace, cfg.githubRepo, ticket.id)
+      if (cfg.githubRepo && !cfg.prepare && !cfg.watchRepoIsAsks) await checkoutRepository(workspace, cfg.githubRepo, ticket.id, credentialHelper)
       if (herdrWorkers) {
         return herdrWorkers.launch({
           ticket, thread: channel?.thread ?? ticket.id, workspace: workspace.dir, report,
