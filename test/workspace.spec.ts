@@ -188,4 +188,68 @@ describe('the clone carries its owner credential', () => {
     routeOwnerCredential(dir, 'kmatzen/pi-superagent', join(dir, 'absent-helper'))
     expect(() => listed(dir)).toThrow()
   })
+
+  it('writes nothing into a workspace directory that is not a clone, nor into its ancestor repo', () => {
+    const root = tmp()
+    const ancestor = join(root, 'ancestor')
+    execFileSync('git', ['init', '-q', ancestor])
+    const workspace = join(ancestor, 'work', 'TK-1')
+    mkdirSync(workspace, { recursive: true })
+    writeFileSync(join(workspace, 'notes'), 'a resumed directory with no clone in it')
+    const helper = join(root, 'git-credential-owner')
+    writeFileSync(helper, '#!/bin/sh\n', { mode: 0o755 })
+    routeOwnerCredential(workspace, 'kmatzen/pi-superagent', helper)
+    expect(readFileSync(join(ancestor, '.git', 'config'), 'utf8')).not.toContain('credential')
+  })
+
+  it('is what git asks on a real fetch: the clone answers, and the clear sentinel drops the inherited login', () => {
+    const root = tmp()
+    const home = join(root, 'home')
+    mkdirSync(home)
+    // Stand in for this host's global config: the gh login that answers github.com today, for every clone.
+    const inherited = join(home, 'gh-login-helper')
+    writeFileSync(inherited, "#!/bin/sh\nprintf 'username=gh-login\\npassword=inherited-gh-secret\\n\\n'\n", { mode: 0o755 })
+    writeFileSync(join(home, '.gitconfig'), `[credential "https://github.com"]\n\thelper = "!${inherited}"\n`)
+    const helper = join(root, 'git-credential-owner')
+    writeFileSync(helper, '#!/bin/sh\nprintf \'username=x-access-token\\npassword=owner-%s\\n\\n\' "$1"\n', { mode: 0o755 })
+
+    const routed = join(root, 'routed-clone')
+    const plain = join(root, 'plain-clone')
+    execFileSync('git', ['init', '-q', routed])
+    execFileSync('git', ['init', '-q', plain])
+    routeOwnerCredential(routed, 'kmatzen/pi-superagent', helper)
+
+    // git's own request on an HTTP fetch: protocol, host, capabilities — and no path to read an owner from.
+    const ask = (dir: string) => execFileSync('git', ['-C', dir, 'credential', 'fill'], {
+      input: 'protocol=https\nhost=github.com\ncapability[]=state\n\n', encoding: 'utf8', timeout: 30_000,
+      env: { ...process.env, HOME: home, GIT_TERMINAL_PROMPT: '0' },
+    })
+    expect(ask(routed)).toContain('password=owner-kmatzen')
+    // The un-routed clone is the bug this branch fixes: the host's gh login answers a personal-repo push.
+    expect(ask(plain)).toContain('password=inherited-gh-secret')
+  })
+
+  it('reaches a fresh clone and a resumed workspace, once each', async () => {
+    const root = tmp()
+    const source = join(root, 'source')
+    execFileSync('git', ['init', '-q', source])
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'seed'], { cwd: source })
+    const gh = join(root, 'gh')
+    writeFileSync(gh, `#!/bin/sh\n[ "$3" = github.com/kmatzen/pi-superagent ] && git clone -q "${source}" .\n`, { mode: 0o755 })
+    const helper = join(root, 'git-credential-owner')
+    writeFileSync(helper, '#!/bin/sh\n', { mode: 0o755 })
+    vi.stubEnv('PATH', `${root}:${process.env.PATH}`)
+    try {
+      const workspace = prepareWorkspace({ root, ticketId: 'TK-7', stateDir: root })
+      await checkoutRepository(workspace, 'kmatzen/pi-superagent', 'TK-7', helper)
+      expect(listed(workspace.dir)).toContain(`!${helper} kmatzen`)
+      writeFileSync(join(workspace.dir, 'unfinished'), 'draft')
+      await checkoutRepository(workspace, 'kmatzen/pi-superagent', 'TK-7', helper)
+      expect(readFileSync(join(workspace.dir, 'unfinished'), 'utf8')).toBe('draft')
+      // The clear sentinel makes a resume idempotent: two writes, not a helper list that grows per launch.
+      expect(listed(workspace.dir).filter(line => line.startsWith('!'))).toEqual([`!${helper} kmatzen`])
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
 })
