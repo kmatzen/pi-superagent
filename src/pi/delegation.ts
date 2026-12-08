@@ -151,7 +151,7 @@ export function authorizeDelegation(input: AuthorizeInput): DelegationDecision {
   const grant = grantFor(input.grants, model)
   if (input.unreadableLedger) {
     return {
-      allow: false, grant, spendCapUsd,
+      allow: false, spendCapUsd,
       reason: `spend ledger unreadable (${input.unreadableLedger}): the ${PAID_MODEL_LABEL} cap is enforced against it, `
         + 'so with it unreadable no paid delegation can be bounded. Report blocked — do not restart the router to clear it.',
     }
