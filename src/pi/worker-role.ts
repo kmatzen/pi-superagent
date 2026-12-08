@@ -10,11 +10,33 @@ import {
   MERGE_SURFACE_UNREADABLE, pullEvidenceReader, type EvidenceProblem, type GhPull,
 } from './merge-evidence.ts'
 import { openRebaseLocks } from './stack.ts'
-import { guardExtension } from './workspace.ts'
+import { guardExtension, type ToolCallPolicy } from './workspace.ts'
+import { parsePaidModelLabels } from './delegation.ts'
 import { NOT_ENGLISH, nonEnglish, publishedText } from './english.ts'
 import { PUBLISH_REFUSED, runOnProblems } from './firstpost.ts'
 import { closesBoardIssue, closingRefused } from './closing.ts'
 import { escapeToolResultContent } from './chatml.ts'
+
+/** The worker's guard policy from the launch env; no state dir means no paid policy, which is no grant. */
+export function workerToolPolicy(env: NodeJS.ProcessEnv): ToolCallPolicy {
+  const base: ToolCallPolicy = {
+    blocked: (env.PI_SUPERAGENT_BLOCKED ?? '').split(',').map(s => s.trim()).filter(Boolean),
+    workspace: env.PI_SUPERAGENT_WORKSPACE ?? process.cwd(),
+    allowDelegation: env.PI_SUPERAGENT_ALLOW_DELEGATION === '1',
+  }
+  const stateDir = env.PI_SUPERAGENT_STATE?.trim()
+  if (env.PI_SUPERAGENT_PAID_MODEL !== '1' || !stateDir) return base
+  const limit = Number(env.PI_SUPERAGENT_PAID_MODEL_LIMIT_USD ?? '')
+  return {
+    ...base,
+    paidModel: {
+      grants: parsePaidModelLabels((env.PI_SUPERAGENT_PAID_MODEL_GRANTS ?? '').split(',').map(s => s.trim()).filter(Boolean)),
+      stateDir,
+      ticket: env.PI_SUPERAGENT_TICKET?.trim() || basename(stateDir),
+      ...(Number.isFinite(limit) && limit > 0 ? { spendCapUsd: limit } : {}),
+    },
+  }
+}
 
 export interface WorkerPi {
   registerTool(tool: ReturnType<typeof reportTool> | AsyncReportTool): void
@@ -299,11 +321,7 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     handedOver = false
     writeFileSync(join(dir, PERSON_FILE), JSON.stringify({ at: new Date().toISOString() }))
   })
-  guardExtension({
-    blocked: (env.PI_SUPERAGENT_BLOCKED ?? '').split(',').map(s => s.trim()).filter(Boolean),
-    workspace: env.PI_SUPERAGENT_WORKSPACE ?? process.cwd(),
-    allowDelegation: env.PI_SUPERAGENT_ALLOW_DELEGATION === '1',
-  })(pi as never)
+  guardExtension(workerToolPolicy(env))(pi as never)
 
   /** A worker has no person at its keyboard. `ask_user_question` renders in the herdr tab and waits for a
    *  keystroke that never comes: the run sits, the router gets no report and no question, and the ticket

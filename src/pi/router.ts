@@ -2,6 +2,7 @@
 import { isListed } from './authors.ts'
 import { POST_STRUCTURE } from './firstpost.ts'
 import { mandateBar } from '../core/index.ts'
+import { PAID_MODEL_LIMIT_USD, type PaidGrant } from './delegation.ts'
 import type { PullMode } from './push-access.ts'
 import type { Policy, SourceScope, Ticket } from '../core/index.ts'
 import type { GhOptions } from './gh-api.ts'
@@ -166,6 +167,8 @@ export interface RouterConfig {
   regrantJudgeBacklog?: number
   /** Evaluations in flight before the ready sweep stands down. `PI_SUPERAGENT_SWEEP_EVAL_BOUND`, default 2. */
   sweepEvalBound?: number
+  /** What one day of paid delegations adds to. `PI_SUPERAGENT_PAID_MODEL_LIMIT_USD`, default 5. */
+  paidModelLimitUsd?: number
 }
 
 export interface SdkSurface {
@@ -197,6 +200,22 @@ export const ghAccounts = (config: RouterConfig, onCall?: (args: readonly string
 export async function loadSdk(config: RouterConfig): Promise<SdkSurface> {
   const spec = config.sdkPath ?? '@earendil-works/pi-coding-agent'
   return await import(spec) as unknown as SdkSurface
+}
+
+/** Cap-and-tell for a paid grant: the ceiling, what a call must carry, and what is charged. */
+export const paidBrief = (grants: readonly PaidGrant[], spendCapUsd?: number): string => {
+  const cap = spendCapUsd !== undefined && spendCapUsd > 0 ? spendCapUsd : PAID_MODEL_LIMIT_USD
+  return [
+    'A paid model is a Copilot model that costs the operator money, and your ticket grants one by label, per ask:',
+    grants.map(g => `\`paid-model=${g.model}:${g.capUsd}\``).join(', '),
+    'That label authorizes exactly those models, for this ticket, up to that many dollars - a spend ceiling, not a',
+    "licence to delegate the rest of the issue. Your session's guard checks the ceiling before the child model starts,",
+    'and it is fail-closed: a paid delegation with no declared `maxCostUsd`, one over the cap, and any delegation while',
+    'the spend ledger is unreadable are all refused. Name one granted model, declare the money it costs',
+    '(`maxCostUsd` > 0), and every granted dollar is charged to this ticket for 24 hours, so the ceiling you see is what',
+    `is left. Paid delegations on this deployment add to at most $${cap.toFixed(2)} a day across every ticket. Free`,
+    'delegation is unchanged, `modelScope` stays the allowlist, and this grants no model outside it.',
+  ].join('\n')
 }
 
 export const briefFor = (ticket: Ticket, worktree: string): string => [

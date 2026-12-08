@@ -234,10 +234,22 @@ export interface PaidAskRead {
   paid: boolean
 }
 
+const SCRIPT_MODEL = /model\s*:\s*["']([^"']+)["']/g
+
+/** A workflow script is code the guard cannot run to see what it calls, so it reads the literals it can find. */
+export function paidModelsInScript(script: string): string[] {
+  return [...script.matchAll(SCRIPT_MODEL)].map(m => m[1]!).filter(paidModelName)
+}
+
 export function paidAsk(toolName: string, args: Record<string, unknown>): PaidAskRead {
-  const models = declaredModels(args).filter(paidModelName)
+  const named = [...declaredModels(args)]
+  if (typeof args.script === 'string') named.push(...paidModelsInScript(args.script))
+  const models = named.filter(paidModelName)
   if (!models.length) return { paid: false }
   const model = models[0]!
+  if (typeof args.script === 'string' && paidModelsInScript(args.script).includes(model)) {
+    return { paid: true, problem: `its script names the paid model ${model}, and a script's cost cannot be declared: run that piece as a \`subagent\` call with \`${COST_FIELD}\` instead` }
+  }
   if (models.length > 1) {
     return { paid: true, problem: `names ${models.length} paid models in one call; a grant covers one model per ask, so send one delegation per granted model` }
   }
