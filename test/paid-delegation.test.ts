@@ -80,7 +80,7 @@ describe('authorizeDelegation: the cap, read before the call', () => {
     const d = authorizeDelegation({ grants: grants([MODEL, 2]), events: [], ask: { model: 'gpt-5-mini (paid)', estUsd: 0.5 }, ticket: 'T', tool: 'subagent', at: AT })
     expect(d.allow).toBe(false)
     expect(d.reason).toMatch(/no grant/)
-    expect(d.reason).toMatch(/paid-model=gpt-5-mini \(paid\):<cap>/)
+    expect(d.reason).toMatch(/paid-model=gpt-5-mini \(paid\):<usd>/)
   })
 
   it('refuses an ask that declares no cost, fail-closed', () => {
@@ -187,10 +187,11 @@ describe('the tool_call guard: the cap in front of the model', () => {
   it('refuses a paid model in a parallel fan-out', () => {
     const deny = decideToolCall({ toolName: 'subagent', args: { workflow: 'parallel', args: { tasks: [{ agent: 'scout', task: 'x' }, { agent: 'worker', task: 'y', model: MODEL, [COST_FIELD]: 3 }] } } }, policy())
     expect(deny?.deny).toMatch(/over cap/)
+    expect(decideToolCall({ toolName: 'subagent', args: { workflow: 'parallel', args: { tasks: [{ agent: 'worker', task: 'y', model: MODEL }] } } }, policy())?.deny).toMatch(/maxCostUsd` is missing/)
   })
 
   it('refuses a paid session_spawn, and one with no task named', () => {
-    expect(decideToolCall({ toolName: 'session_spawn', args: { model: MODEL, [COST_FIELD]: 3 } }, policy())?.deny).toMatch(/over cap/)
+    expect(decideToolCall({ toolName: 'session_spawn', args: { model: MODEL, task: 'check the logs', [COST_FIELD]: 3 } }, policy())?.deny).toMatch(/over cap/)
     expect(decideToolCall({ toolName: 'session_spawn', args: { model: MODEL } }, policy())?.deny).toMatch(/maxCostUsd` is missing/)
   })
 

@@ -242,18 +242,22 @@ export function paidModelsInScript(script: string): string[] {
 }
 
 export function paidAsk(toolName: string, args: Record<string, unknown>): PaidAskRead {
-  const named = [...declaredModels(args)]
-  if (typeof args.script === 'string') named.push(...paidModelsInScript(args.script))
-  const models = named.filter(paidModelName)
-  if (!models.length) return { paid: false }
-  const model = models[0]!
-  if (typeof args.script === 'string' && paidModelsInScript(args.script).includes(model)) {
-    return { paid: true, problem: `its script names the paid model ${model}, and a script's cost cannot be declared: run that piece as a \`subagent\` call with \`${COST_FIELD}\` instead` }
+  const sources: Array<Record<string, unknown>> = [args]
+  for (const list of [args.tasks, (args.args as { tasks?: unknown } | undefined)?.tasks]) {
+    if (Array.isArray(list)) for (const t of list) if (t && typeof t === 'object') sources.push(t as Record<string, unknown>)
   }
+  if (typeof args.script === 'string') {
+    const scripted = paidModelsInScript(args.script)
+    if (scripted.length) return { paid: true, problem: `its script names the paid model ${scripted[0]}, and a script's cost cannot be declared: run that piece as a \`subagent\` call with \`${COST_FIELD}\` instead` }
+  }
+  const paid = sources.filter(src => declaredModels(src).some(paidModelName))
+  if (!paid.length) return { paid: false }
+  const models = [...new Set(paid.flatMap(src => declaredModels(src)).filter(paidModelName))]
+  const model = models[0]!
   if (models.length > 1) {
     return { paid: true, problem: `names ${models.length} paid models in one call; a grant covers one model per ask, so send one delegation per granted model` }
   }
-  const est = args[COST_FIELD]
+  const est = [args, ...paid].map(src => src[COST_FIELD]).find(v => v !== undefined)
   if (est === undefined) {
     return { paid: true, problem: `\`${COST_FIELD}\` is missing: a delegation to the paid model ${model} must declare the money it will cost` }
   }

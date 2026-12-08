@@ -231,12 +231,12 @@ export function decideToolCall(call: ToolCall, policy: ToolCallPolicy): { deny: 
     const ledger = readLedger(grant.stateDir)
     const ask = paid.ask!
     const spend = checkFleetSpend(ledger.events, ask.estUsd, at, cap)
-    if (!spend.allow) return { deny: spend.reason }
+    if (!spend.allow && spend.reason) return { deny: spend.reason }
     const decision = authorizeDelegation({
       grants: grant.grants, events: ledger.events, ask, ticket: grant.ticket, tool: call.toolName, at,
-      spendCapUsd: cap, unreadableLedger: ledger.unreadable,
+      spendCapUsd: cap, ...(ledger.unreadable ? { unreadableLedger: ledger.unreadable } : {}),
     })
-    if (!decision.allow) return { deny: decision.reason }
+    if (!decision.allow && decision.reason) return { deny: decision.reason }
     // Charged before the child runs, so a child killed mid-run has spent its money; an unwritable ledger refuses.
     try {
       appendLedger(decision.charged!, grant.stateDir)

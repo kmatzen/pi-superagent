@@ -245,7 +245,7 @@ export class GithubSource {
     const pulls = this.api.pullsOpen ? await this.api.pullsOpen() : []
     this.lastOpen = new Set<string>([...open.map(i => `#${i.issue}`), ...pulls.map(n => `#${n}`)])
     this.priorityThreads = new Set(open.filter(priorityOf).map(i => `#${i.issue}`))
-    this.paidByThread = new Map(open.map(i => [`#${i.issue}`, paidLabelsOf(i)]).filter(([, labels]) => labels.length))
+    this.paidByThread = new Map<string, string[]>(open.map(i => [`#${i.issue}`, paidLabelsOf(i)] as [string, string[]]).filter(([, labels]) => labels.length > 0))
     const seen = new Set(stored ?? [])
     // Issues already open at the first look are history: the first version fired them all as requests.
     if (!stored) {
