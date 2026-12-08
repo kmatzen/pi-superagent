@@ -40,7 +40,8 @@ import { isListed } from './authors.ts'
 import { workerRole } from './worker-role.ts'
 import { createPanelServer } from './server.ts'
 import { checkoutRepository, guardExtension, prepareWorkspace, setupProblems } from './workspace.ts'
-import { briefFor, ghAccounts, loadSdk, policyOf, pullBrief, scopeOf, type RouterConfig, type SdkSurface } from './router.ts'
+import { briefFor, ghAccounts, loadSdk, paidBrief, policyOf, pullBrief, scopeOf, type RouterConfig, type SdkSurface } from './router.ts'
+import { parsePaidModelLabels } from './delegation.ts'
 import { ghPushProbe, namedRepos, parseTokenMap, preflightRefusal, pushAccessCache, selectTokenFile, type PullMode } from './push-access.ts'
 import { escapeControlTokens, unescapeControlTokens } from './chatml.ts'
 
@@ -1565,6 +1566,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       // A ticket with no workspace is the ticket's failure, with the command's own output as the summary.
       const tokenFile = selectTokenFile(targetRepo(ticket), tokenRules, cfg.workerTokenFile)
       const token = tokenFile ? workerToken(tokenFile, (event, fields) => log.line('warn', event, fields)) : undefined
+      // The paid-model grants ride on the ticket's labels, read off the poll that listed the issue (#1566).
+      const paidLabels = github?.paidLabels(channel?.thread ?? ticket.id) ?? []
       const workspace = prepareWorkspace({
         root: cfg.worktreeRoot, ticketId: ticket.id, stateDir: cfg.dataDir,
         ...(cfg.prepare ? { prepare: cfg.prepare } : {}),
@@ -1582,6 +1585,12 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
             ...(token && tokenFile ? { PI_SUPERAGENT_WORKER_TOKEN_FILE: tokenFile } : {}),
             ...(cfg.blockedCommands?.length ? { PI_SUPERAGENT_BLOCKED: cfg.blockedCommands.join(',') } : {}),
             ...(cfg.allowDelegation ? { PI_SUPERAGENT_ALLOW_DELEGATION: '1' } : {}),
+            ...(paidLabels.length && cfg.allowDelegation ? {
+              PI_SUPERAGENT_PAID_MODEL: '1',
+              PI_SUPERAGENT_PAID_MODEL_GRANTS: paidLabels.join(','),
+              PI_SUPERAGENT_TICKET: ticket.id,
+              ...(cfg.paidModelLimitUsd ? { PI_SUPERAGENT_PAID_MODEL_LIMIT_USD: String(cfg.paidModelLimitUsd) } : {}),
+            } : {}),
             // The board's repository, whose issues only the router closes: the worker role refuses a closing keyword for one.
             ...(cfg.githubRepo ? { PI_SUPERAGENT_HOME_REPO: cfg.githubRepo } : {}),
             // The judge reads the ticket's own page, so it needs the number the router already knows. A
@@ -1657,6 +1666,11 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     preflight,
     briefFor: ticket => {
       const left = notesLeft()[ticket.id]
+      // The paid grant the board gave this ticket, in the worker's own brief: a cap it cannot read is a cap it breaks.
+      const paidBriefFor = (t: typeof ticket): string => {
+        const labels = github?.paidLabels(t.channels[0]?.thread ?? t.id) ?? []
+        return labels.length && cfg.allowDelegation ? paidBrief(parsePaidModelLabels(labels), cfg.paidModelLimitUsd) : ''
+      }
       const words = personWords(ticket) + (left
         ? `\n\nNotes the last worker on this ticket left for whoever continues it (private, never posted):\n${left.notes}` : '')
       // A worker started after a failed attempt shares that attempt's workspace, and must look before redoing it.
@@ -1665,6 +1679,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         ? `\nA previous worker on this ticket stopped (${before.summary}); anything it changed is still in the workspace, so check it before starting over.`
         : '')
         + (limits && limitBin ? `\n${limitsBrief(limits, grouped ? group : undefined)}` : '')
+        + (paidBriefFor(ticket) ? `\n${paidBriefFor(ticket)}` : '')
       const address = ticket.channels[0]?.source === 'github' ? ticket.channels[0].address as { issue?: string; repo?: string } : undefined
       const issue = address?.issue
       const repo = address?.repo ?? cfg.githubRepo
@@ -3574,6 +3589,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(env.PI_SUPERAGENT_PREPARE ? { prepare: env.PI_SUPERAGENT_PREPARE } : {}),
     ...(env.PI_SUPERAGENT_BLOCKED ? { blockedCommands: env.PI_SUPERAGENT_BLOCKED.split(',').map(s => s.trim()).filter(Boolean) } : {}),
     ...(env.PI_SUPERAGENT_ALLOW_DELEGATION === '1' ? { allowDelegation: true } : {}),
+    ...(Number(env.PI_SUPERAGENT_PAID_MODEL_LIMIT_USD) > 0 ? { paidModelLimitUsd: Number(env.PI_SUPERAGENT_PAID_MODEL_LIMIT_USD) } : {}),
     ...(env.PI_SUPERAGENT_SDK_PATH ? { sdkPath: env.PI_SUPERAGENT_SDK_PATH } : {}),
     // Workers always run in herdr tabs; the in-process path is for tests.
     workers: 'herdr',
