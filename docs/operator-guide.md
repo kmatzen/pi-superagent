@@ -556,3 +556,63 @@ its workspace defeats the write check (audit 2026-11-11). A per-worker `HOME` ex
 2026-11-11 and never reached a herdr worker; it is gone, and the router deletes `<state>/worker-homes` at
 startup. Plan on that trust: a ticket's text is prompt content, so only people you would hand your terminal to
 should be able to file work — that is what the intake scope decides, and the next section says who it is.
+
+## Spending money (2026-12-09, agent-inbox#1566)
+
+The fleet runs on free local capacity. A paid model is reachable only through **Lane A**, and Lane A is
+reasoning-only: it answers a question **you** wrote, and it carries no repository content. That boundary is the
+operator's decision of 2026-12-09 ("absolutely not" to proprietary code on a personal account), and it is enforced
+by taking the child's tools away, not by asking it to be careful: a request body composed by a process that holds
+the code cannot be sanitized on the way out.
+
+**You authorize one ask at a time.** A comment on the ticket mints the grant; the sentence after `paid-model:` is
+the whole of what may leave, and it is your sentence, not the worker's:
+
+```text
+paid-model: Is a lock-free ring the right shape for this hand-off, given two writers?
+model: github-copilot/claude-sonnet-5.5
+cap: 0.50
+uses: 1
+```
+
+`model` and `cap` are required, so a bare `paid-model:` label is not an authorization and grants nothing. The grant
+belongs to one assignment and is consumed by spend: a later worker on the same ticket inherits nothing, and a grant
+past its `cap` is spent.
+
+**The lane ships inert.** The account ceiling defaults to `$0`, so a merge cannot produce a bill, and every refusal
+names that you raise the ceiling. The caps, all in `config.env`:
+
+| Key | Default | Bounds |
+| --- | --- | --- |
+| `PI_SUPERAGENT_PAID` | off | the lane at all; unset is off, and `off` refuses on the next call |
+| `PI_SUPERAGENT_PAID_CAP_ACCOUNT_MONTH_USD` | `0` | the account per month — **the number that turns the lane on** |
+| `PI_SUPERAGENT_PAID_CAP_DAY_USD` | `10` | the fleet per day |
+| `PI_SUPERAGENT_PAID_CAP_ASSIGNMENT_USD` | `2` | one worker's run |
+| `PI_SUPERAGENT_PAID_CAP_DELEGATION_USD` | `0.5` | one delegation |
+| `PI_SUPERAGENT_PAID_LEDGER` | `$PI_SUPERAGENT_STATE/paid-ledger.jsonl` | the one ledger every grant, token, charge and refusal is written to |
+| `PI_SUPERAGENT_PAID_MODELS` | empty | which paid `provider/id` values are in scope |
+| `PI_SUPERAGENT_PAID_CONCURRENCY` | `1` | paid delegations at once, fleet-wide |
+
+One at a time, deliberately: the seat's rate limits are shared with the operator's own editor, so a paid burst is
+felt by a person, not only by a bill.
+
+**The credential, which is the part that makes a cap final.** The seat is the operator's own account, and on this
+host the credential file that holds it also carries a **refresh token** readable by the uid that runs every worker.
+A cap that a worker can renew around is a speed limit with no lock, so the paid session gets its own agent
+directory (`PI_CODING_AGENT_DIR`) and its provider key is `!node scripts/paid-broker.mjs` — a command that prints a
+short-lived access token for an unspent grant and prints nothing when there is none. No refresh token crosses to a
+worker. When the grant is spent or the token ages out, spending stops because there is no token, and nothing
+worker-side can renew it. A person logs into the seat on request; that is the control, not an inconvenience.
+
+The off switch is the broker refusing (`PI_SUPERAGENT_PAID=off`), never a revoke: revoking the seat revokes the
+operator's own Copilot.
+
+**One ledger answers what we spent.** `$PI_SUPERAGENT_PAID_LEDGER` is append-only JSONL — `grant`, `token`,
+`charge`, `refuse`. Because the seat is one human identity, the ledger's account field is a constant, so
+`grant + ticket + session` is the only attribution that exists; every refusal is written there too, which is what
+makes "the guard is refusing more than it should" a query instead of a rumour.
+
+**What Lane A is not.** It is not the answer to "the local model is not good enough at our hard engineering":
+that work is code-carrying, and code-carrying delegation needs a paid account that the company itself buys, which
+is an open decision on agent-inbox#1566 and stays open. Ship Lane A for the reasoning it can do; do not record it
+as the capability that this ticket opened with.
