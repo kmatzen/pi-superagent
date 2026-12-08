@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, readFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { beforeEach, describe, expect, it } from 'vitest'
@@ -289,6 +289,23 @@ describe('the guard in the worker’s own pi', () => {
     expect(on.call('subagent', { model: 'local-relay/swift-next', task: 'q' })).toBeUndefined()
     expect(on.call('subagent', { task: 'q' })).toBeUndefined()
     expect(on.call('bash', { command: 'ls' })).toBeUndefined()
+  })
+
+  it('a worker that names no ledger and no session is still a guarded worker (G2, G5, G6)', () => {
+    const state = dir()
+    const workerDir = join(state, 'workers', 'sess-7')
+    mkdirSync(workerDir, { recursive: true })
+    const { pi, call } = fakePi()
+    paidGuard(pi, { ...env, PI_SUPERAGENT_STATE: state, PI_SUPERAGENT_WORKER_DIR: workerDir },
+      { now: () => NOW, shape: () => ADMISSIBLE })
+
+    const refused = call('subagent', { model: PAID, task: grant().scope }) as { block?: boolean }
+    expect(refused.block).toBe(true)
+    const written = readPaidLedger(join(state, 'paid-ledger.jsonl'))
+    expect(written[0]).toMatchObject({ type: 'refuse', code: 'no-grant', session: 'sess-7' })
+
+    appendPaidRecord(join(state, 'paid-ledger.jsonl'), { type: 'grant', at: NOW, grant: grant({ session: 'sess-7' }) })
+    expect(call('subagent', { model: PAID, task: grant({ session: 'sess-7' }).scope })).toBeUndefined()
   })
 
   it('AC2: a refusal blocks the call and writes the reason to the ledger, leaving the worker running', () => {

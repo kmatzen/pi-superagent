@@ -589,6 +589,7 @@ names that you raise the ceiling. The caps, all in `config.env`:
 | `PI_SUPERAGENT_PAID_CAP_DAY_USD` | `10` | the fleet per day |
 | `PI_SUPERAGENT_PAID_CAP_ASSIGNMENT_USD` | `2` | one worker's run |
 | `PI_SUPERAGENT_PAID_CAP_DELEGATION_USD` | `0.5` | one delegation |
+| `PI_SUPERAGENT_PAID_LEDGER` | `$PI_SUPERAGENT_STATE/paid-ledger.jsonl` | the one ledger every grant, token, charge and refusal is written to |
 | `PI_SUPERAGENT_PAID_MODELS` | empty | which paid `provider/id` values are in scope |
 | `PI_SUPERAGENT_PAID_CONCURRENCY` | `1` | paid delegations at once, fleet-wide |
 

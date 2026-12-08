@@ -4,6 +4,7 @@
  * every worker, so a cap a worker can renew around is a speed limit with no lock (C5, G9, AC18).
  */
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
 
 export interface Grant {
   id: string
@@ -280,8 +281,11 @@ export function paidGuard(pi: GuardPi, env: NodeJS.ProcessEnv, deps: {
 } = {}): void {
   const policy = paidPolicy(env)
   const free = new Set((env.PI_SUPERAGENT_FREE_MODELS ?? '').split(',').map(s => s.trim()).filter(Boolean))
-  const ledger = deps.ledger ?? env.PI_SUPERAGENT_PAID_LEDGER?.trim() ?? ''
-  const session = deps.session ?? env.PI_SUPERAGENT_WORKER_SESSION ?? ''
+  // The router names the state dir and the worker's own dir in every worker's env (extension.ts:1598), so a refusal reaches the one ledger and a grant is matched to the assignment holding it.
+  const state = env.PI_SUPERAGENT_STATE?.trim() ?? ''
+  const workerDir = env.PI_SUPERAGENT_WORKER_DIR?.trim() ?? ''
+  const ledger = deps.ledger ?? env.PI_SUPERAGENT_PAID_LEDGER?.trim() ?? (state ? join(state, 'paid-ledger.jsonl') : '')
+  const session = deps.session ?? env.PI_SUPERAGENT_WORKER_SESSION?.trim() ?? (workerDir ? basename(workerDir) : '')
   const now = deps.now ?? (() => new Date().toISOString())
   const write = deps.record ?? appendPaidRecord
   pi.on('tool_call', (event?: unknown) => {
