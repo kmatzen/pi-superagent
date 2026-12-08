@@ -556,3 +556,26 @@ its workspace defeats the write check (audit 2026-11-11). A per-worker `HOME` ex
 2026-11-11 and never reached a herdr worker; it is gone, and the router deletes `<state>/worker-homes` at
 startup. Plan on that trust: a ticket's text is prompt content, so only people you would hand your terminal to
 should be able to file work — that is what the intake scope decides, and the next section says who it is.
+
+### A paid model, per ask (2026-12-08)
+
+`PI_SUPERAGENT_ALLOW_DELEGATION` says a worker may hand work to a session of its own. It says nothing about what
+that session runs, and with a broad `modelScope` a worker can put a job on a model that bills the Copilot premium pool.
+
+One label answers the money question, per ask. Put `paid-model=<model>:<usd>` on the issue and the router gives that
+worker that model, for that ticket, up to that many dollars.
+
+- The label is not a licence for the rest of the issue: every delegation charges it.
+- No label means no paid delegation. `modelScope` stays the allowlist, and this grants nothing outside it.
+- The ceiling is enforced at the worker's `tool_call` hook, before the child model starts, and it is fail-closed.
+
+A delegation must name one granted model and declare the money it will cost (`maxCostUsd`, the subagent tool's own
+field). Refused, with the reason sent back to the model: a paid model no label names, an ask over the cap, a paid
+model the guard cannot price (one inside a workflow script), and any paid delegation while the ledger is unreadable.
+
+Charges land in `<state>/paid-delegations.jsonl` and count for 24 hours per ticket and model, so a restarting worker
+inherits the spend and a child killed mid-run has spent its money. Every grant on the deployment adds to
+`PI_SUPERAGENT_PAID_MODEL_LIMIT_USD` (default 5) per day.
+
+The worker's brief states its grants, what is left, and what a call must carry: the cap it can read is the cap it
+respects.
