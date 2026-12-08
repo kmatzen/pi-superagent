@@ -281,7 +281,7 @@ export function paidGuard(pi: GuardPi, env: NodeJS.ProcessEnv, deps: {
 } = {}): void {
   const policy = paidPolicy(env)
   const free = new Set((env.PI_SUPERAGENT_FREE_MODELS ?? '').split(',').map(s => s.trim()).filter(Boolean))
-  // The router names the state dir and the worker's own dir in every worker's env (extension.ts:1598), so a refusal reaches the one ledger and a grant is matched to the assignment holding it.
+  // The router's worker launch names the state dir and the worker's own dir in that worker's env (`PI_SUPERAGENT_STATE`, `PI_SUPERAGENT_WORKER_DIR` in `extension.ts`), so a refusal reaches the one ledger and a grant is matched to the assignment holding it.
   const state = env.PI_SUPERAGENT_STATE?.trim() ?? ''
   const workerDir = env.PI_SUPERAGENT_WORKER_DIR?.trim() ?? ''
   const ledger = deps.ledger ?? env.PI_SUPERAGENT_PAID_LEDGER?.trim() ?? (state ? join(state, 'paid-ledger.jsonl') : '')
