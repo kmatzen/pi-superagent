@@ -2567,6 +2567,10 @@ describe('the state a router start leaves behind', () => {
     expect(configFrom(base)?.keepWorktrees).toBeUndefined()
     // A setting with no name in configFrom is a setting the operator cannot set: workerQuietMinutes had none.
     expect(configFrom({ ...base, PI_SUPERAGENT_WORKER_QUIET_MINUTES: '45' })?.workerQuietMinutes).toBe(45)
+    // The deadline's repeat window is the part of the rule that keeps a hung worker visible (#234).
+    expect(configFrom({ ...base, PI_SUPERAGENT_WORKER_DEADLINE_REPEAT_MINUTES: '30' })?.workerDeadlineRepeatMinutes).toBe(30)
+    expect(configFrom(base)?.workerDeadlineRepeatMinutes, 'unset leaves the tick\'s own hourly default').toBeUndefined()
+    expect(() => configFrom({ ...base, PI_SUPERAGENT_WORKER_DEADLINE_REPEAT_MINUTES: '0' })).toThrow(/PI_SUPERAGENT_WORKER_DEADLINE_REPEAT_MINUTES/)
     expect(configFrom({ ...base, PI_SUPERAGENT_WORKER_TOKEN_FILE: '/s/worker-token' })?.workerTokenFile).toBe('/s/worker-token')
     expect(configFrom({ ...base, PI_SUPERAGENT_CLAIMS_FILE: '/s/claims.json' })?.claimsFile).toBe('/s/claims.json')
     expect(configFrom({ ...base, PI_SUPERAGENT_MIN_FREE_GB: '30' })?.minFreeGb).toBe(30)

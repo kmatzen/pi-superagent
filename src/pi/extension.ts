@@ -828,6 +828,19 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   // The release rule, in one place: a settled report frees the agent, whoever filed it. It lived twice — in
   // this callback and in the silence sweep, which files through the domain and so never reached this code —
   // and the second copy is what freed the 6 tickets that the first one could not see (measured 2026-11-09).
+  /**
+   * Say a watchdog's ask on the ticket's own thread, not only on the panel: measured 2026-12-09
+   * (pi-superagent#234), the one report a hung worker made posted no comment, so on GitHub the ticket read
+   * as a fleet that had stopped working on it, and the panel — the only place it spoke — is one screen on the box.
+   */
+  const sayOnThread = (ticketId: string, id: string, text: string): void => {
+    const ticket = repos.tickets.get(ticketId)
+    const channel = ticket?.channels[0]
+    if (!ticket || ticket.ended || !channel) return
+    outbox.send({ id, channel, kind: 'notice', ticketId, text })
+  }
+  const latestAssignmentOf = (ticketId: string) => repos.tickets.get(ticketId)?.assignments.at(-1)
+
   const releaseIfWaiting = (ticketId: string, assignmentId: string, state: string): void => {
     const ticket = repos.tickets.get(ticketId)
     if (!ticket || ticket.ended) return
@@ -2143,23 +2156,40 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       if (executor.workers().some(w => w.ticketId === stopped.id)) continue
       engine.wake(stopped.id)
     }
-    // Quiet for 15 minutes: a question on the panel, and the worker stays bound. Silence is a long command as often as a
-    // hang, and a released worker's late report is never read (2026-11-11: 6 of 10 traced releases lost one, 4 `ready`).
+    // Quiet for 15 minutes: a question on the panel AND on the thread, and the worker stays bound. Silence is a long
+    // command as often as a hang, and a released worker's late report is never read (2026-11-11: 6 of 10 traced
+    // releases lost one, 4 `ready`). It reached the panel only until 2026-12-09: pi-superagent#234.
     for (const quiet of executor.quiet(cfg.workerQuietMinutes ?? 15)) {
+      const assignment = latestAssignmentOf(quiet.ticketId)
+      if (!assignment) continue
+      const summary = `the worker sent no event for ${Math.round(quiet.quietSeconds / 60)} minutes in ${quiet.workspace}`
       engine.report(quiet.ticketId, {
-        state: 'blocked',
-        summary: `the worker sent no event for ${Math.round(quiet.quietSeconds / 60)} minutes in ${quiet.workspace}`,
+        state: 'blocked', summary,
         question: 'steer it, stop it, or accept the work it has done',
       } as never)
+      sayOnThread(quiet.ticketId, `quiet:${assignment.id}:${createHash('sha1').update(summary).digest('hex').slice(0, 12)}`,
+        `Quiet: this ticket's worker has sent no event for ${Math.round(quiet.quietSeconds / 60)} minutes in ${quiet.workspace}. `
+        + 'Nothing is stopped: its session, tab and workspace are kept, and a report it files later still lands. '
+        + 'Reply here to steer it. On the panel, retry starts a fresh worker on the same workspace; stop ends the ticket for good.')
     }
     // The operator's deadline, not the router's: report and let a person decide. A worker mid-legitimate
-    // work must never be terminated by a clock the router owns, so this speaks and does not kill.
-    for (const late of executor.overdue(cfg.workerDeadlineHours ?? 6)) {
+    // work must never be terminated by a clock the router owns, so this speaks and does not kill. It speaks for a
+    // leased run too, and again every repeat window: the lease frees the lane by clearing `busy`, and a once-per-run
+    // report keyed on `busy` is the blind spot pi-superagent#234 was filed for.
+    for (const late of executor.overdue(cfg.workerDeadlineHours ?? 6, cfg.workerDeadlineRepeatMinutes ?? 60)) {
+      const assignment = latestAssignmentOf(late.ticketId)
+      if (!assignment) continue
       engine.report(late.ticketId, {
         state: 'blocked',
         summary: `the worker has run ${Math.round(late.ageSeconds / 3600)} hours in ${late.workspace} without finishing`,
         question: 'accept the work, steer it, or stop it on the panel',
       } as never)
+      sayOnThread(late.ticketId, `deadline:${assignment.id}:${late.deadlineReports}`,
+        `Overdue: this ticket's worker has run ${Math.round(late.ageSeconds / 3600)} hours in ${late.workspace} without finishing`
+        + (late.leased ? ', and its slot has been leased to the queue' : '') + '. '
+        + 'Nothing is stopped: this deadline speaks and never kills, and it repeats every '
+        + `${cfg.workerDeadlineRepeatMinutes ?? 60} minutes while the worker runs. `
+        + 'Reply here to steer it. On the panel, retry starts a fresh worker on the same workspace; stop ends the ticket for good.')
     }
     // Idle slot reclamation (agent-inbox#1085): a parked worker quiet past the threshold is not work in
     // progress. Measured 2026-11-28: one sat `busy: false` for 58 minutes while 20 asks starved, and a
@@ -2197,11 +2227,20 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
           + '\n\nThe workspace and every change in it are kept. Comment here to redirect it.' })
     }
     // The lease takes the slot, not the worker: a run silent this long leaves the lane, keeps its session, and
-    // reclaims the slot on its next event, so the queue drains behind a worker a person has not answered.
+    // reclaims the slot on its next event, so the queue drains behind a worker a person has not answered. It says so
+    // on the thread: a leased worker is the state every later watchdog rule used to go deaf to, so the person who can
+    // answer is the one who has to see it (pi-superagent#234).
     for (const leased of executor.lease(cfg.workerLeaseMinutes ?? 20)) {
       log.line('info', 'worker.leased', {
         ticket: leased.ticketId, agent: leased.watch, quietMinutes: Math.round(leased.quietSeconds / 60),
       })
+      const assignment = latestAssignmentOf(leased.ticketId)
+      if (!assignment) continue
+      sayOnThread(leased.ticketId, `lease:${assignment.id}:${leased.leases}`,
+        `Leased: this ticket's worker went quiet for ${Math.round(leased.quietSeconds / 60)} minutes mid-turn, so its worker slot `
+        + 'went back to the queue. Nothing is stopped: its session, tab, workspace and every change in it are kept, and a '
+        + 'report it files later still lands. Reply here to steer it. On the panel, retry starts a fresh worker on the '
+        + 'same workspace; stop ends the ticket for good.')
     }
     outbox.flush()
     // The disk floor is checked every beat, and swept only when breached: the startup pass only runs at startup.
@@ -3587,6 +3626,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const workerQuietMinutes = positiveNumber('PI_SUPERAGENT_WORKER_QUIET_MINUTES', env.PI_SUPERAGENT_WORKER_QUIET_MINUTES)
   const workerLeaseMinutes = zeroableNumber('PI_SUPERAGENT_WORKER_LEASE_MINUTES', env.PI_SUPERAGENT_WORKER_LEASE_MINUTES)
   const deadlineHours = positiveNumber('PI_SUPERAGENT_WORKER_DEADLINE_HOURS', env.PI_SUPERAGENT_WORKER_DEADLINE_HOURS)
+  const deadlineRepeatMinutes = positiveNumber('PI_SUPERAGENT_WORKER_DEADLINE_REPEAT_MINUTES', env.PI_SUPERAGENT_WORKER_DEADLINE_REPEAT_MINUTES)
   const idleParkMinutes = positiveNumber('PI_SUPERAGENT_WORKER_IDLE_PARK_MINUTES', env.PI_SUPERAGENT_WORKER_IDLE_PARK_MINUTES)
   const wakeDefaultHours = positiveNumber('PI_SUPERAGENT_WAKE_DEFAULT_HOURS', env.PI_SUPERAGENT_WAKE_DEFAULT_HOURS)
   const spinTurns = positiveNumber('PI_SUPERAGENT_WORKER_SPIN_TURNS', env.PI_SUPERAGENT_WORKER_SPIN_TURNS)
@@ -3636,6 +3676,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(workerQuietMinutes === undefined ? {} : { workerQuietMinutes }),
     ...(workerLeaseMinutes === undefined ? {} : { workerLeaseMinutes }),
     ...(deadlineHours === undefined ? {} : { workerDeadlineHours: deadlineHours }),
+    ...(deadlineRepeatMinutes === undefined ? {} : { workerDeadlineRepeatMinutes: deadlineRepeatMinutes }),
     ...(idleParkMinutes === undefined ? {} : { workerIdleParkMinutes: idleParkMinutes }),
     ...(wakeDefaultHours === undefined ? {} : { wakeDefaultHours }),
     ...(spinTurns === undefined ? {} : { workerSpinTurns: Math.floor(spinTurns) }),

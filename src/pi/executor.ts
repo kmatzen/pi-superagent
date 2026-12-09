@@ -105,9 +105,15 @@ interface Live {
   events: number
   workspace: string
   quietReported: boolean
-  deadlineReported: boolean
+  /** When the deadline rule last spoke about this run (0: never). It speaks again every repeat window, so a
+   *  worker that stays over its deadline stays visible; see `overdue`. */
+  deadlineReportedAt: number
+  /** How many times the deadline rule has spoken: the ticket notice is keyed to it, so a repeat posts. */
+  deadlineReports: number
   /** When the lease took this worker's slot back (0: it never lost one). The session keeps running. */
   leasedAt: number
+  /** How many times this run has been leased: the ticket notice is keyed to it, so a second lease posts. */
+  leases: number
   /** The state of the last report the worker itself posted. A crash records a session ending; it does not
    *  overwrite this, because a worker whose last word was `ready` finished the work. */
   lastState: string
@@ -131,6 +137,11 @@ export interface WorkerView {
   ageSeconds: number
   /** How long the lease has held this worker out of the lane (0 while it runs the slot). */
   leasedSeconds: number
+  /**
+   * True while the lease holds this run off the lane. Rules read this, not `leasedSeconds`, which rounds to 0
+   * for the first second of a lease: "leased longer than 0 seconds?" is blind on the tick right after the lease.
+   */
+  leased: boolean
   watch: string
   busy: boolean
 }
@@ -281,7 +292,7 @@ export class PiExecutor {
     const live: Live = {
       session, unsubscribe: () => {}, pendingRead: [], busy,
       startedAt: born, lastEventAt: born, events: 0, workspace: session.workspace ?? this.options.worktreeFor(ticket),
-      quietReported: false, deadlineReported: false, leasedAt: 0,
+      quietReported: false, deadlineReportedAt: 0, deadlineReports: 0, leasedAt: 0, leases: 0,
       // A worker this process adopted already has a report on the record, and a crash must not erase it: after a
       // restart the router's memory of what a worker finished lives in that record, not in this map.
       lastState: assignment.report?.state ?? '', assignmentId: assignment.id,
@@ -415,6 +426,7 @@ export class PiExecutor {
       quietSeconds: Math.round((Date.now() - live.lastEventAt) / 1000),
       ageSeconds: Math.round((Date.now() - live.startedAt) / 1000),
       leasedSeconds: !live.busy && live.leasedAt ? Math.round((Date.now() - live.leasedAt) / 1000) : 0,
+      leased: !live.busy && live.leasedAt > 0,
       watch: live.session.watch ?? '',
       busy: live.busy,
     }))
@@ -429,9 +441,12 @@ export class PiExecutor {
     return due
   }
 
-  /** Free the slot a quiet run holds, keeping its session, tab, subscription, and checkout: a report filed
-   *  after the lease still lands, which `release` loses (2026-11-11: 6 of 10 late reports, 4 `ready`). */
-  lease(minutes: number): WorkerView[] {
+  /**
+   * Free the slot a quiet run holds, keeping its session, tab, subscription, and checkout: a report filed
+   * after the lease still lands, which `release` loses (2026-11-11: 6 of 10 late reports, 4 `ready`).
+   * The lease takes the slot and nothing else — it is not a mute switch; see `overdue`.
+   */
+  lease(minutes: number): Array<WorkerView & { leases: number }> {
     if (minutes <= 0) return []
     const due = this.workers().filter(w => w.busy && w.quietSeconds >= minutes * 60)
     for (const w of due) {
@@ -439,15 +454,37 @@ export class PiExecutor {
       if (!live) continue
       live.busy = false
       live.leasedAt = Date.now()
+      live.leases += 1
     }
-    return due
+    return due.map(w => ({ ...w, leases: this.live.get(w.ticketId)?.leases ?? 0 }))
   }
 
-  /** Workers past their deadline, once each: the deadline is a prompt for a person, not a killer. */
-  overdue(hours: number): WorkerView[] {
-    const due = this.workers().filter(w => w.busy && w.ageSeconds >= hours * 3600 && !this.live.get(w.ticketId)?.deadlineReported)
-    for (const w of due) this.live.get(w.ticketId)!.deadlineReported = true
-    return due
+  /**
+   * Workers past their deadline. The deadline is a prompt for a person, not a killer: it speaks, it never
+   * kills, so a worker mid-legitimate-work is never terminated by a clock the router owns.
+   *
+   * A leased run stays eligible: the lease flips `busy` off to free the lane, and a rule keyed on `busy`
+   * goes deaf to exactly the run that stopped moving — measured 2026-12-09, pi-superagent#234, a worker hung
+   * 15 h inside one tool call with `grep -c "hours in" engine.log` = 0 for the whole day.
+   *
+   * It repeats every `repeatMinutes` while a worker stays over its deadline, because a leased run emits no
+   * event, so nothing clears a once-flag: one report at 6 h then silence for 9 more is the same blind spot
+   * with a timestamp on it. A run that is parked (settled, never leased) stays out: idle by design, and the
+   * idle-park rule owns that case.
+   */
+  overdue(hours: number, repeatMinutes = 60): Array<WorkerView & { deadlineReports: number }> {
+    const everyMs = Math.max(0, repeatMinutes) * 60_000
+    const now = Date.now()
+    const due = this.workers()
+      .filter(w => (w.busy || w.leased) && w.ageSeconds >= hours * 3600)
+      .filter(w => { const at = this.live.get(w.ticketId)?.deadlineReportedAt ?? 0; return at === 0 || now - at >= everyMs })
+    for (const w of due) {
+      const live = this.live.get(w.ticketId)
+      if (!live) continue
+      live.deadlineReportedAt = now
+      live.deadlineReports += 1
+    }
+    return due.map(w => ({ ...w, deadlineReports: this.live.get(w.ticketId)?.deadlineReports ?? 0 }))
   }
 
   /**
@@ -459,7 +496,7 @@ export class PiExecutor {
   idleParked(minutes: number): WorkerView[] {
     // A leased worker is quiet and not busy by the lease's doing, and it is mid-turn: releasing it is the
     // 2026-11-11 loss (6 of 10 late reports, 4 `ready`), so the lease, not the release, owns that case.
-    return this.workers().filter(w => !w.busy && w.leasedSeconds === 0 && w.quietSeconds >= minutes * 60)
+    return this.workers().filter(w => !w.busy && !w.leased && w.quietSeconds >= minutes * 60)
   }
 
   /**

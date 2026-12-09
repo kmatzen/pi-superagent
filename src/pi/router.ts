@@ -60,6 +60,12 @@ export interface RouterConfig {
   /** Report a worker that has run this long without finishing. Reports; never kills. */
   workerDeadlineHours?: number
   /**
+   * How often the deadline report repeats while a worker stays over it (default 60 min). It must repeat: a
+   * leased run emits no event, so a once-per-run flag is never cleared and one report at 6 h is followed by
+   * silence (pi-superagent#234). Must be positive — every beat would post on the thread.
+   */
+  workerDeadlineRepeatMinutes?: number
+  /**
    * Park a worker whose session is settled (not on a run) and quiet this long: its slot goes back to the
    * queue, its tab closes, its ticket gets a comment. Default 20 min. (agent-inbox#1085)
    */
