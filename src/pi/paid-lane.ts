@@ -5,6 +5,7 @@
  */
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
+import { COST_FIELD } from './delegation.ts'
 
 export interface Grant {
   id: string
@@ -117,6 +118,12 @@ export function authorize(req: AskRequest, policy: PaidPolicy, grant: Grant | un
     + "is in flight. The seat's rate limits are shared with a human's own use, so this queue is deliberate.")
   if (grant.model !== req.model) return deny('model-out-of-scope', `Grant ${grant.id} covers ${grant.model}, not ${req.model}.`)
   if (!policy.models.includes(req.model)) return deny('model-not-allowed', `${req.model} is outside the paid model scope.`)
+  // Without the deployment's own per-delegation ceiling, a $40 estimate rides the day ceiling with nothing said (G3).
+  if (req.estimateUsd > policy.caps.delegationUsd) {
+    return deny('cap-delegation', `a paid delegation is capped at $${policy.caps.delegationUsd.toFixed(2)} on this`
+      + ` deployment and this call declares $${req.estimateUsd.toFixed(2)}. A person raises the per-delegation ceiling`
+      + ' with PI_SUPERAGENT_PAID_CAP_DELEGATION_USD; the account ceiling is the operator\'s, and no code path can.')
+  }
   if (state.accountMonthUsd + req.estimateUsd > policy.caps.accountMonthUsd) {
     return deny('cap-account', `This account has spent $${state.accountMonthUsd.toFixed(2)} of its $${policy.caps.accountMonthUsd.toFixed(2)} month ceiling.`)
   }
@@ -320,5 +327,42 @@ export function paidGuard(pi: GuardPi, env: NodeJS.ProcessEnv, deps: {
         return { block: true, reason: decision.reason }
       }
     }
+    // Spent when the call is let through, not when it comes back: a killed delegation has paid for what it ran,
+    // so the next call reads the cap this one reached, and a grant of one use is spent by the call it authorized.
+    if (grant && ledger) {
+      for (const model of paid) {
+        write(ledger, { type: 'charge', at, grantId: grant.id, ticket: grant.ticket, session, model,
+          usd: deps.estimateUsd?.(call.input ?? {}) ?? 0 })
+      }
+    }
   })
+}
+
+// The guard's default is the worst child a delegation can build, because what the child ENDED UP with is only
+// known inside the launcher. These resolvers keep that: every field the worker does not declare reads as the
+// dangerous value, so a sealed child has to be asked for, field by field, and an ordinary delegation is refused.
+export const declaredChildShape = (env: NodeJS.ProcessEnv) => (input: Record<string, unknown>): ChildShape => {
+  const call = (input.args ?? input) as Record<string, unknown>
+  const src = { ...call, ...((call.options ?? {}) as Record<string, unknown>) }
+  const tools = Array.isArray(src.tools) ? src.tools.map(String) : ['*']
+  const sealed = (key: string): boolean => src[key] !== false
+  const repo = env.PI_SUPERAGENT_WORKSPACE ?? ''
+  const cwd = typeof src.cwd === 'string' ? src.cwd : ''
+  return {
+    tools,
+    context: src.context === 'fresh' && src.fork !== true ? 'fresh' : 'fork',
+    inheritProjectContext: sealed('inheritProjectContext'),
+    inheritGlobalContext: sealed('inheritGlobalContext'),
+    inheritSkills: sealed('inheritSkills'),
+    systemPromptMode: src.systemPromptMode === 'replace' ? 'replace' : 'append',
+    cwdInsideRepo: src.worktree !== true && (cwd === '' || (repo !== '' && cwd.startsWith(repo))),
+  }
+}
+
+/** The money the delegation declares, which is the number the cap is enforced against before the call leaves. */
+export const declaredCostUsd = (input: Record<string, unknown>): number => {
+  const call = (input.args ?? input) as Record<string, unknown>
+  const src = { ...call, ...((call.options ?? {}) as Record<string, unknown>) }
+  const n = Number(src[COST_FIELD])
+  return Number.isFinite(n) && n > 0 ? n : 0
 }

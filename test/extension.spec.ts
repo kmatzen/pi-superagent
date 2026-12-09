@@ -91,6 +91,7 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
                    maxConcurrent?: number; launchDrainMs?: number; tickStallMs?: number; tickStallReportMs?: number; tickAbandonMs?: number;
                    workerStartMs?: number; closeRecheckMs?: number; scopesWork?: boolean; groupCap?: boolean; clock?: () => number; sizeOf?: (dir: string) => Promise<number>;
                    judgeReadyMs?: number; judgeStallMs?: number; judgeStallReportMs?: number; alertIssue?: number;
+                   allowDelegation?: boolean;
                    patchArchive?: (req: { ticketId: string; branch: string; workspace: string }) => Promise<SavedPatch | PatchFailure> } = {}) {
   const dir = reuse ?? tmp()
   const feed: Feed = { issues: options.issues ?? [], comments: [], posts: [], closedIssues: [] }
@@ -153,6 +154,7 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
     ...(options.judgeStallMs === undefined ? {} : { judgeStallMs: options.judgeStallMs }),
     ...(options.judgeStallReportMs === undefined ? {} : { judgeStallReportMs: options.judgeStallReportMs }),
     ...(options.alertIssue === undefined ? {} : { alertIssue: options.alertIssue }),
+    ...(options.allowDelegation ? { allowDelegation: true } : {}),
   }
   const workers: Spy[] = []
   const judge: Spy = { prompts: [], report: undefined, disposed: false, events: [] }
@@ -3752,5 +3754,81 @@ describe('the default wake on a `waiting` end (agent-inbox#1127)', () => {
     for (const state of ['ready', 'blocked', 'failed', 'progress', 'dropped']) {
       expect(wakeAtOf(state, undefined, AT), state).toBeUndefined()
     }
+  })
+})
+
+describe('Lane A: a paid-model label buys one delegation for the assignment', () => {
+  const PAID_KEYS = ['PI_SUPERAGENT_PAID', 'PI_SUPERAGENT_PAID_MODELS', 'PI_SUPERAGENT_PAID_SEAT_FILE']
+  const ask = (issue: number, labels: string[], body: string) => ({
+    issues: [{ issue, title: 'DO: the thing', author: 'octocat', labels, association: 'OWNER' as const,
+      createdAt: '2026-11-04T09:00:00Z', updatedAt: '2026-11-05T09:00:00Z' }] as IssueState[],
+    comments: [{ issue, author: 'octocat', association: 'OWNER' as const, at: '2026-11-05T09:00:00Z', body }] as IssueComment[],
+  })
+
+  /** A router whose paid lane is configured as config.env configures it, on its own state directory. */
+  async function withPaidLane(seat: object | null, feed: { issues: IssueState[]; comments: IssueComment[] },
+                              body: (f: ReturnType<typeof fixture>, h: ReturnType<typeof memoryHerdr>) => Promise<void>) {
+    const dir = tmp()
+    if (seat) {
+      writeFileSync(join(dir, 'paid-seat.json'), JSON.stringify(seat))
+      chmodSync(join(dir, 'paid-seat.json'), 0o600)
+    }
+    Object.assign(process.env, {
+      PI_SUPERAGENT_PAID: 'on', PI_SUPERAGENT_PAID_MODELS: 'gpt-5',
+      ...(seat ? { PI_SUPERAGENT_PAID_SEAT_FILE: join(dir, 'paid-seat.json') } : {}),
+    })
+    const h = memoryHerdr()
+    try {
+      const f = fixture(true, undefined, dir, h.herdr, {
+        allowDelegation: true, tickMs: 5,
+        githubApi: { issues: async () => [...feed.issues], comments: async () => [...feed.comments], postComment: async () => {} },
+      })
+      await f.running.tick()
+      f.decide('accept')
+      await until(() => h.envs.length === 1)
+      await body(f, h)
+    } finally {
+      for (const key of PAID_KEYS) delete process.env[key]
+    }
+  }
+
+  it('mints, writes the ledger, and tells the tab where the grant lives (AC9)', async () => {
+    const feed = ask(700, ['paid-model=gpt-5:0.50'], 'paid-model: Why does the loss spike at step 40k?\nmodel: gpt-5\ncap: 0.50')
+    await withPaidLane({ login: 'kevin@example.com', access: 'gho_seat' }, feed, async (f, h) => {
+      const env = h.envs[0]!
+      expect(env.PI_SUPERAGENT_PAID_GRANT, 'the tab is told which grant it holds').toMatch(/^g-700-/)
+      expect(env.PI_SUPERAGENT_WORKER_SESSION, 'and the key the grant is written against').toBeTruthy()
+      expect(env.PI_SUPERAGENT_PAID_LEDGER).toBe(join(f.dir, 'paid-ledger.jsonl'))
+      expect(env.PI_SUPERAGENT_PAID, 'the lane is on in the tab, because the seat has a name').toBe('on')
+      expect(JSON.stringify(env), 'the seat token never rides in a tab environment').not.toMatch(/gho_seat/)
+      const rows = readFileSync(join(f.dir, 'paid-ledger.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+      expect(rows.filter(r => r.type === 'grant').map(r => r.grant)).toEqual([expect.objectContaining({
+        ticket: '#700', scope: 'Why does the loss spike at step 40k?', model: 'gpt-5', capUsd: 0.5, uses: 1,
+      })])
+      expect(rows[0].grant.session, 'the grant is keyed to the worker that holds it').toBe(env.PI_SUPERAGENT_WORKER_SESSION)
+      expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/paid\.grant ticket=#700 grant=g-700-\S+ model=gpt-5 capUsd=0.5/)
+    })
+  })
+
+  it('mints nothing on a label with no human question, and names what a person owes (AC9, AC15)', async () => {
+    const feed = ask(701, ['paid-model=gpt-5:0.50'], 'just do it, and use the paid model')
+    await withPaidLane({ login: 'kevin@example.com', access: 'gho_seat' }, feed, async (f, h) => {
+      expect(h.envs[0]!.PI_SUPERAGENT_PAID_GRANT, 'no question, no grant').toBeUndefined()
+      expect(h.envs[0]!.PI_SUPERAGENT_PAID, 'the lane is up, so the guard is the one that says no, in the tab').toBe('on')
+      const trail = readFileSync(join(f.dir, 'engine.log'), 'utf8')
+      expect(trail).toMatch(/paid\.grant\.refused ticket=#701/)
+      expect(trail).toMatch(/names the money and nothing to spend it on/)
+      expect(existsSync(join(f.dir, 'paid-ledger.jsonl')), 'a refused ask writes no money record').toBe(false)
+    })
+  })
+
+  it('refuses to bring the lane up when it cannot name the seat it spends, and says so at start (AC11)', async () => {
+    const feed = ask(702, ['paid-model=gpt-5:0.50'], 'paid-model: Why?\nmodel: gpt-5\ncap: 0.50')
+    await withPaidLane(null, feed, async (f, h) => {
+      const trail = readFileSync(join(f.dir, 'engine.log'), 'utf8')
+      expect(trail).toMatch(/WARN\s+paid\.lane.refused reason="PI_SUPERAGENT_PAID_SEAT_FILE names no seat file"/)
+      expect(h.envs[0]!.PI_SUPERAGENT_PAID, 'a lane with no nameable seat reaches the worker as off').toBe('off')
+      expect(h.envs[0]!.PI_SUPERAGENT_PAID_GRANT).toBeUndefined()
+    })
   })
 })

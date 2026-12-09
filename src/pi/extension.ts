@@ -9,7 +9,7 @@ import { promisify } from 'node:util'
 
 const runGit = promisify(execFile)
 import { join, resolve } from 'node:path'
-import { Engine, endedByItsPulls, latestReport, Locks, passBar, routingCoverage, UserError, declineMessage, isDecline, type AssessmentOutcome, type Assessor, type Candidate, type CoverageReport, type Decision, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
+import { Engine, endedByItsPulls, latestReport, Locks, passBar, routingCoverage, UserError, declineMessage, isDecline, type AssessmentOutcome, type Assignment, type Assessor, type Candidate, type CoverageReport, type Decision, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import { SqliteRepositories } from './store.ts'
 import {GithubSource, PRIORITY_GRANTS_PER_POLL, WON_SLOT_KEY, publishBody, wonSlotReason, type GithubApi, type IssueState} from './source-github.ts'
 import { ghApi, ghCall, ghPulls } from './gh-api.ts'
@@ -42,6 +42,8 @@ import { createPanelServer } from './server.ts'
 import { checkoutRepository, guardExtension, prepareWorkspace, setupProblems } from './workspace.ts'
 import { briefFor, ghAccounts, loadSdk, paidBrief, policyOf, pullBrief, scopeOf, type RouterConfig, type SdkSurface } from './router.ts'
 import { parsePaidModelLabels } from './delegation.ts'
+import { mintBrief, mintPaidGrant, paidLaneEnv, readPaidSeat, type Mint } from './paid-mint.ts'
+import { paidPolicy, type Grant } from './paid-lane.ts'
 import { ghPushProbe, namedRepos, parseTokenMap, preflightRefusal, pushAccessCache, selectTokenFile, type PullMode } from './push-access.ts'
 import { escapeControlTokens, unescapeControlTokens } from './chatml.ts'
 
@@ -361,6 +363,15 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   const cfg = deps.config
   const repos = new SqliteRepositories(`${cfg.dataDir}/tickets.db`)
   const log = openLog(cfg.dataDir)
+  // The mint writes here and the worker's guard reads the same file; a worker holds no token of its own (#1566).
+  const paidLedger = join(cfg.dataDir, 'paid-ledger.jsonl')
+  const paidSeat = readPaidSeat(process.env.PI_SUPERAGENT_PAID_SEAT_FILE ?? '')
+  // AC11: a lane that cannot name the seat it spends is delivered to workers as `off`, never as `on`.
+  const paidEnabled = process.env.PI_SUPERAGENT_PAID === 'on' && paidSeat.problems.length === 0
+  const paidDeliver = (): Record<string, string> => paidEnabled
+    ? { ...paidLaneEnv(process.env), PI_SUPERAGENT_PAID_LEDGER: paidLedger }
+    : (process.env.PI_SUPERAGENT_PAID === 'on' ? { PI_SUPERAGENT_PAID: 'off' } : {})
+  // The refusal rides into the tab as `off`, so the worker's trail says the lane was refused, not that it never existed.
   // The router owns health.json from its first moment: a router that has not polled yet is ready, and the
   // health check must find a file, not an absence.
   writeHealth(cfg.dataDir, null)
@@ -373,7 +384,12 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     maxWorkers: cfg.maxConcurrent ?? 4, tickMs: cfg.tickMs ?? 30_000,
     regrantCap: cfg.regrantCap ?? REGRANT_CAP, priorityRegrantCap: cfg.priorityRegrantCap ?? PRIORITY_REGRANT_CAP,
     regrantJudgeBacklog: cfg.regrantJudgeBacklog ?? REGRANT_JUDGE_BACKLOG,
+    paidLane: process.env.PI_SUPERAGENT_PAID === 'on'
+      ? (paidEnabled ? `on, seat ${paidSeat.login}` : `refused: ${paidSeat.problems.join('; ')}`) : 'off',
   })
+  if (process.env.PI_SUPERAGENT_PAID === 'on' && !paidEnabled) {
+    log.line('warn', 'paid.lane.refused', { reason: paidSeat.problems.join('; ') })
+  }
   const issueOf = (m: OutboundMessage): string | undefined =>
     m.channel.source === 'github' ? (m.channel.address as { issue?: string } | undefined)?.issue : undefined
   const repoOf = (m: OutboundMessage): string | undefined => (m.channel.address as { repo?: string } | undefined)?.repo
@@ -1491,6 +1507,50 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
 
   // The person's own words, verbatim and in order: fresh workers rebuilt the plan from the original request and a skim
   // of the thread, and kept missing the later instructions that replaced it (operator, 2026-11-13).
+  // Lane A's ask is a person's sentence, so the mint reads the same human speech `personWords` delivers, newest
+  // last: a machine's comment and the router's own writing are not an authorization (agent-inbox#1566, AC15).
+  const paidAsks = (ticket: Ticket): string[] => {
+    const machine = new Set([cfg.githubSelf ?? cfg.self, ...(cfg.bots ?? [])])
+    const ids = new Set([...(ticket.origin?.triggerIds ?? []), ...ticket.inputs.flatMap(input => input.kind === 'trigger' ? [input.triggerId] : [])])
+    return [...ids].flatMap(id => {
+      const trigger = repos.triggers.get(id)
+      const author = String(trigger?.meta?.author ?? trigger?.actor?.id ?? '')
+      if (!trigger?.human || !['issue', 'comment', 'review'].includes(String(trigger.meta?.via ?? 'comment')) || isListed(author, machine)) return []
+      return [{ at: trigger.at, text: trigger.text }]
+    }).sort((a, b) => a.at.localeCompare(b.at)).map(w => w.text)
+  }
+
+  // Lane A's mint, run once per assignment: the brief is rendered before the launch, and both read this answer.
+  // The mint is the router's, because a worker that could mint its own grant could spend its own money; it is
+  // keyed to the assignment, so a relaunch resumes the delegation it bought and a later worker inherits none.
+  const paidMints = new Map<string, Mint>()
+  const paidMintFor = (ticket: Ticket, assignment: Assignment): Mint | undefined => {
+    const key = `${ticket.id}/${assignment.id}`
+    const seen = paidMints.get(key)
+    if (seen) return seen
+    const thread = ticket.channels[0]?.thread ?? ticket.id
+    const labels = github?.paidLabels(thread) ?? []
+    if (!labels.length || !cfg.allowDelegation) return undefined
+    const mint = mintPaidGrant(paidLedger, {
+      // The thread, not the internal id: a ticket accepted before its first poll keeps a hash the person cannot
+      // read, and the id rewrite must not move the ask a grant is recorded against (agent-inbox#1450).
+      ticket: thread, session: assignment.id, labels, asks: paidAsks(ticket),
+      seatLogin: paidSeat.login, policy: paidPolicy(process.env), now: new Date().toISOString(),
+      ...(process.env.PI_SUPERAGENT_PAID_GRANTS_PER_TICKET_DAY
+        ? { perTicketDay: Number(process.env.PI_SUPERAGENT_PAID_GRANTS_PER_TICKET_DAY) } : {}),
+    })
+    // One entry per assignment, and the router runs for weeks: the last few hundred are what a brief and a
+    // launch of the same assignment can both read, which is the whole reason the answer is kept.
+    if (paidMints.size > 400) paidMints.delete(paidMints.keys().next().value as string)
+    paidMints.set(key, mint)
+    if (mint.ok) {
+      log.line('info', mint.minted ? 'paid.grant' : 'paid.grant.resumed', {
+        ticket: thread, grant: mint.grant.id, model: mint.grant.model, capUsd: mint.grant.capUsd,
+      })
+    } else log.line('warn', 'paid.grant.refused', { ticket: thread, reason: mint.reason })
+    return mint
+  }
+
   const personWords = (ticket: Ticket): string => {
     const machine = new Set([cfg.githubSelf ?? cfg.self, ...(cfg.bots ?? [])])
     // The request it was accepted from, then everything that reached it since.
@@ -1561,13 +1621,14 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   }
 
   const executor = new PiExecutor(engine, {
-    launch: async ({ ticket, report }) => {
+    launch: async ({ ticket, assignment, report }) => {
       const channel = ticket.channels[0]
       // A ticket with no workspace is the ticket's failure, with the command's own output as the summary.
       const tokenFile = selectTokenFile(targetRepo(ticket), tokenRules, cfg.workerTokenFile)
       const token = tokenFile ? workerToken(tokenFile, (event, fields) => log.line('warn', event, fields)) : undefined
       // The paid-model grants ride on the ticket's labels, read off the poll that listed the issue (#1566).
       const paidLabels = github?.paidLabels(channel?.thread ?? ticket.id) ?? []
+      const paidGrant = paidMintFor(ticket, assignment)
       const workspace = prepareWorkspace({
         root: cfg.worktreeRoot, ticketId: ticket.id, stateDir: cfg.dataDir,
         ...(cfg.prepare ? { prepare: cfg.prepare } : {}),
@@ -1591,6 +1652,10 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
               PI_SUPERAGENT_TICKET: ticket.id,
               ...(cfg.paidModelLimitUsd ? { PI_SUPERAGENT_PAID_MODEL_LIMIT_USD: String(cfg.paidModelLimitUsd) } : {}),
             } : {}),
+            // The lane's keys ride on the router's answer, not the worker's; the seat token stays in a file no
+            // worker reads (G9). The grant id and its session key ride only with a minted grant.
+            ...paidDeliver(),
+            ...(paidGrant?.ok ? { PI_SUPERAGENT_PAID_GRANT: paidGrant.grant.id, PI_SUPERAGENT_WORKER_SESSION: assignment.id } : {}),
             // The board's repository, whose issues only the router closes: the worker role refuses a closing keyword for one.
             ...(cfg.githubRepo ? { PI_SUPERAGENT_HOME_REPO: cfg.githubRepo } : {}),
             // The judge reads the ticket's own page, so it needs the number the router already knows. A
@@ -1664,12 +1729,15 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   }, {
     worktreeFor: ticket => `${cfg.worktreeRoot}/${ticket.id}`,
     preflight,
-    briefFor: ticket => {
+    briefFor: (ticket, assignment) => {
       const left = notesLeft()[ticket.id]
-      // The paid grant the board gave this ticket, in the worker's own brief: a cap it cannot read is a cap it breaks.
+      // The paid grant the board gave this ticket, in the worker's own brief: a cap it cannot read is a cap it
+      // breaks, and the sentence it may send is the one line the worker must not compose for itself (AC9, AC15).
       const paidBriefFor = (t: typeof ticket): string => {
         const labels = github?.paidLabels(t.channels[0]?.thread ?? t.id) ?? []
-        return labels.length && cfg.allowDelegation ? paidBrief(parsePaidModelLabels(labels), cfg.paidModelLimitUsd) : ''
+        const ceiling = labels.length && cfg.allowDelegation ? paidBrief(parsePaidModelLabels(labels), cfg.paidModelLimitUsd) : ''
+        const mint = paidMintFor(t, assignment)
+        return [ceiling, mint ? mintBrief(mint) : ''].filter(Boolean).join('\n')
       }
       const words = personWords(ticket) + (left
         ? `\n\nNotes the last worker on this ticket left for whoever continues it (private, never posted):\n${left.notes}` : '')

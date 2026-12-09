@@ -565,19 +565,40 @@ operator's decision of 2026-12-09 ("absolutely not" to proprietary code on a per
 by taking the child's tools away, not by asking it to be careful: a request body composed by a process that holds
 the code cannot be sanitized on the way out.
 
-**You authorize one ask at a time.** A comment on the ticket mints the grant; the sentence after `paid-model:` is
-the whole of what may leave, and it is your sentence, not the worker's:
+**You authorize one ask at a time, twice over.** The **label** `paid-model=<model>:<usd>` on the issue is the money
+and the model ceiling. The **comment** on that issue is the question, and the sentence after `paid-model:` is the
+whole of what may leave — your sentence, not the worker's:
 
 ```text
 paid-model: Is a lock-free ring the right shape for this hand-off, given two writers?
 model: github-copilot/claude-sonnet-5.5
 cap: 0.50
-uses: 1
 ```
 
-`model` and `cap` are required, so a bare `paid-model:` label is not an authorization and grants nothing. The grant
-belongs to one assignment and is consumed by spend: a later worker on the same ticket inherits nothing, and a grant
-past its `cap` is spent.
+`model` and `cap` are required in the comment, so a bare `paid-model:` line is not an authorization and grants
+nothing. The two authorizations have to agree: a label that names one model and a comment that names another mints
+nothing, and a comment that asks for more than the label caps mints nothing. A typo on a money authorization is not
+resolved by picking one of the two.
+
+**The mint, which is what makes a label one delegation.** When the router launches a worker on a labelled ticket it
+writes a `grant` record into the ledger before the tab exists: your sentence as the scope, the label's model and
+cap, `uses: 1`, and the session key of the assignment it is launching. Nothing else writes grants — a worker that
+could mint its own grant could spend its own money — and the key is the assignment, not the ticket:
+
+- the call that is authorized is the call the worker gets; a second paid call is refused `uses-spent`;
+- a relaunch of the same assignment resumes the delegation it bought and buys no second one;
+- a **second assignment** on a ticket that has already bought one is refused, and the refusal says that a label
+  buys a delegation, not a standing paid run (`PI_SUPERAGENT_PAID_GRANTS_PER_TICKET_DAY`, default 1, is the knob
+  for a ticket whose ask genuinely grew);
+- the grant dies with the assignment (8 hours, ceilinged at a day), so a later worker on the ticket inherits
+  nothing.
+
+The money is spent when the call is let through, not when it comes back: a delegation killed mid-flight has paid
+for what it ran, so the cap the next call reads is the one the last call reached.
+
+The worker's brief carries the mint's answer either way — the granted sentence, word for word, or the refusal with
+the authorization a person still owes — because a worker that discovers the rule by trying wastes the call it
+wanted.
 
 **The lane ships inert.** The account ceiling defaults to `$0`, so a merge cannot produce a bill, and every refusal
 names that you raise the ceiling. The caps, all in `config.env`:
@@ -592,6 +613,11 @@ names that you raise the ceiling. The caps, all in `config.env`:
 | `PI_SUPERAGENT_PAID_LEDGER` | `$PI_SUPERAGENT_STATE/paid-ledger.jsonl` | the one ledger every grant, token, charge and refusal is written to |
 | `PI_SUPERAGENT_PAID_MODELS` | empty | which paid `provider/id` values are in scope |
 | `PI_SUPERAGENT_PAID_CONCURRENCY` | `1` | paid delegations at once, fleet-wide |
+| `PI_SUPERAGENT_PAID_GRANTS_PER_TICKET_DAY` | `1` | delegations one ticket may buy in a day — the number that makes a label one ask |
+
+Every one of those keys, and only those keys, is copied from the router's environment into the worker's tab, and
+only when a grant was minted for that assignment: the seat token stays in the seat file, which the broker reads and
+a worker never opens.
 
 One at a time, deliberately: the seat's rate limits are shared with the operator's own editor, so a paid burst is
 felt by a person, not only by a bill.
@@ -602,7 +628,21 @@ A cap that a worker can renew around is a speed limit with no lock, so the paid 
 directory (`PI_CODING_AGENT_DIR`) and its provider key is `!node scripts/paid-broker.mjs` — a command that prints a
 short-lived access token for an unspent grant and prints nothing when there is none. No refresh token crosses to a
 worker. When the grant is spent or the token ages out, spending stops because there is no token, and nothing
-worker-side can renew it. A person logs into the seat on request; that is the control, not an inconvenience.
+worker-side can renew it. A person logs into the seat on request; that is the control, not an inconvenience. Provision it with:
+
+```sh
+scripts/paid-seat-up.mjs --seat ~/.pi/superagent/paid-seat.json --agent-dir ~/.pi/superagent/paid-agent
+```
+
+It prints the login the lane will spend, writes `<agent-dir>/auth.json` at mode 0600 with
+`github-copilot.key = "!node …/scripts/paid-broker.mjs"`, replaces a literal credential it finds stored there, and
+refuses a seat file that carries a refresh token, names no login, holds no access token, or is readable by anyone
+but its owner. `--check` prints that plan and writes nothing.
+
+The router prints the seat it spends on every start (`router.start paidLane="on, seat kevin@example.com"`), and a
+lane that **cannot name its seat is not enabled**: with `PI_SUPERAGENT_PAID=on` and no nameable seat the router logs
+`paid.lane.refused` and hands every worker `PI_SUPERAGENT_PAID=off`. A lane that spends an account nobody can name
+is not auditable, so it does not spend.
 
 The off switch is the broker refusing (`PI_SUPERAGENT_PAID=off`), never a revoke: revoking the seat revokes the
 operator's own Copilot.
@@ -644,6 +684,7 @@ respects.
 **A label is a ceiling, not a lane.** A paid delegation clears two guards in the worker's own pi, and a call has to
 clear both: the label cap, which says how much this ticket may spend, and Lane A's guard above, which says what may
 leave — your own question, in a child with no tools, from a seat no worker can renew. The label is the budget the
-board mints from the issue; the `paid-model:` comment is the permission a person mints for one assignment. With the
-lane off, the account ceiling at `$0`, or no comment grant for that assignment, a labelled ticket is still refused,
-and the refusal names the ceiling a person raises.
+board reads off the issue; Lane A's grant is the permission a person writes, and the router mints it into the ledger
+for the one assignment it is launching. With the lane off, the account ceiling at `$0`, a seat the router cannot
+name, or no comment grant for that assignment, a labelled ticket is still refused, and the refusal names the
+ceiling or the authorization a person owes.

@@ -51,6 +51,8 @@
   "files": [
     "src",
     "scripts/superagent",
+    "scripts/paid-broker.mjs",
+    "scripts/paid-seat-up.mjs",
     "docs",
     "formal",
     "launchd",
