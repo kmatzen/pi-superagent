@@ -214,7 +214,9 @@ export const paidBrief = (grants: readonly PaidGrant[], spendCapUsd?: number): s
     'the spend ledger is unreadable are all refused. Name one granted model, declare the money it costs',
     '(`maxCostUsd` > 0), and every granted dollar is charged to this ticket for 24 hours, so the ceiling you see is what',
     `is left. Paid delegations on this deployment add to at most $${cap.toFixed(2)} a day across every ticket. Free`,
-    'delegation is unchanged, `modelScope` stays the allowlist, and this grants no model outside it.',
+    'delegation is unchanged, `modelScope` stays the allowlist, and this grants no model outside it. The label is a',
+    "ceiling, not the lane: the paid lane's own guard gates the call as well, and its refusal names the ceiling a",
+    'person raises.',
   ].join('\n')
 }
 

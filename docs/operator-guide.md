@@ -557,7 +557,67 @@ its workspace defeats the write check (audit 2026-11-11). A per-worker `HOME` ex
 startup. Plan on that trust: a ticket's text is prompt content, so only people you would hand your terminal to
 should be able to file work — that is what the intake scope decides, and the next section says who it is.
 
-### A paid model, per ask (2026-12-08)
+## Spending money (2026-12-09, agent-inbox#1566)
+
+The fleet runs on free local capacity. A paid model is reachable only through **Lane A**, and Lane A is
+reasoning-only: it answers a question **you** wrote, and it carries no repository content. That boundary is the
+operator's decision of 2026-12-09 ("absolutely not" to proprietary code on a personal account), and it is enforced
+by taking the child's tools away, not by asking it to be careful: a request body composed by a process that holds
+the code cannot be sanitized on the way out.
+
+**You authorize one ask at a time.** A comment on the ticket mints the grant; the sentence after `paid-model:` is
+the whole of what may leave, and it is your sentence, not the worker's:
+
+```text
+paid-model: Is a lock-free ring the right shape for this hand-off, given two writers?
+model: github-copilot/claude-sonnet-5.5
+cap: 0.50
+uses: 1
+```
+
+`model` and `cap` are required, so a bare `paid-model:` label is not an authorization and grants nothing. The grant
+belongs to one assignment and is consumed by spend: a later worker on the same ticket inherits nothing, and a grant
+past its `cap` is spent.
+
+**The lane ships inert.** The account ceiling defaults to `$0`, so a merge cannot produce a bill, and every refusal
+names that you raise the ceiling. The caps, all in `config.env`:
+
+| Key | Default | Bounds |
+| --- | --- | --- |
+| `PI_SUPERAGENT_PAID` | off | the lane at all; unset is off, and `off` refuses on the next call |
+| `PI_SUPERAGENT_PAID_CAP_ACCOUNT_MONTH_USD` | `0` | the account per month — **the number that turns the lane on** |
+| `PI_SUPERAGENT_PAID_CAP_DAY_USD` | `10` | the fleet per day |
+| `PI_SUPERAGENT_PAID_CAP_ASSIGNMENT_USD` | `2` | one worker's run |
+| `PI_SUPERAGENT_PAID_CAP_DELEGATION_USD` | `0.5` | one delegation |
+| `PI_SUPERAGENT_PAID_LEDGER` | `$PI_SUPERAGENT_STATE/paid-ledger.jsonl` | the one ledger every grant, token, charge and refusal is written to |
+| `PI_SUPERAGENT_PAID_MODELS` | empty | which paid `provider/id` values are in scope |
+| `PI_SUPERAGENT_PAID_CONCURRENCY` | `1` | paid delegations at once, fleet-wide |
+
+One at a time, deliberately: the seat's rate limits are shared with the operator's own editor, so a paid burst is
+felt by a person, not only by a bill.
+
+**The credential, which is the part that makes a cap final.** The seat is the operator's own account, and on this
+host the credential file that holds it also carries a **refresh token** readable by the uid that runs every worker.
+A cap that a worker can renew around is a speed limit with no lock, so the paid session gets its own agent
+directory (`PI_CODING_AGENT_DIR`) and its provider key is `!node scripts/paid-broker.mjs` — a command that prints a
+short-lived access token for an unspent grant and prints nothing when there is none. No refresh token crosses to a
+worker. When the grant is spent or the token ages out, spending stops because there is no token, and nothing
+worker-side can renew it. A person logs into the seat on request; that is the control, not an inconvenience.
+
+The off switch is the broker refusing (`PI_SUPERAGENT_PAID=off`), never a revoke: revoking the seat revokes the
+operator's own Copilot.
+
+**One ledger answers what we spent.** `$PI_SUPERAGENT_PAID_LEDGER` is append-only JSONL — `grant`, `token`,
+`charge`, `refuse`. Because the seat is one human identity, the ledger's account field is a constant, so
+`grant + ticket + session` is the only attribution that exists; every refusal is written there too, which is what
+makes "the guard is refusing more than it should" a query instead of a rumour.
+
+**What Lane A is not.** It is not the answer to "the local model is not good enough at our hard engineering":
+that work is code-carrying, and code-carrying delegation needs a paid account that the company itself buys, which
+is an open decision on agent-inbox#1566 and stays open. Ship Lane A for the reasoning it can do; do not record it
+as the capability that this ticket opened with.
+
+### The label the board reads: a per-ask money ceiling (2026-12-08)
 
 `PI_SUPERAGENT_ALLOW_DELEGATION` says a worker may hand work to a session of its own. It says nothing about what
 that session runs, and with a broad `modelScope` a worker can put a job on a model that bills the Copilot premium pool.
@@ -573,9 +633,17 @@ A delegation must name one granted model and declare the money it will cost (`ma
 field). Refused, with the reason sent back to the model: a paid model no label names, an ask over the cap, a paid
 model the guard cannot price (one inside a workflow script), and any paid delegation while the ledger is unreadable.
 
-Charges land in `<state>/paid-delegations.jsonl` and count for 24 hours per ticket and model, so a restarting worker
-inherits the spend and a child killed mid-run has spent its money. Every grant on the deployment adds to
-`PI_SUPERAGENT_PAID_MODEL_LIMIT_USD` (default 5) per day.
+Charges land in `<state>/paid-delegations.jsonl` — a second ledger, beside Lane A's `paid-ledger.jsonl`, because it
+counts the money a label authorised, not the tokens a seat issued — and count for 24 hours per ticket and model, so
+a restarting worker inherits the spend and a child killed mid-run has spent its money. Every grant on the deployment
+adds to `PI_SUPERAGENT_PAID_MODEL_LIMIT_USD` (default 5) per day.
 
 The worker's brief states its grants, what is left, and what a call must carry: the cap it can read is the cap it
 respects.
+
+**A label is a ceiling, not a lane.** A paid delegation clears two guards in the worker's own pi, and a call has to
+clear both: the label cap, which says how much this ticket may spend, and Lane A's guard above, which says what may
+leave — your own question, in a child with no tools, from a seat no worker can renew. The label is the budget the
+board mints from the issue; the `paid-model:` comment is the permission a person mints for one assignment. With the
+lane off, the account ceiling at `$0`, or no comment grant for that assignment, a labelled ticket is still refused,
+and the refusal names the ceiling a person raises.

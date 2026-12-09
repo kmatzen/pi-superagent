@@ -8,6 +8,9 @@ import {
   readLedger, spendCapOf, spentUsd, type PaidEvent, type PaidGrant,
 } from '../src/pi/delegation.ts'
 import { decideToolCall, type ToolCallPolicy } from '../src/pi/workspace.ts'
+import { workerToolPolicy } from '../src/pi/worker-role.ts'
+import { paidGuard } from '../src/pi/paid-lane.ts'
+import { paidBrief } from '../src/pi/router.ts'
 
 const MODEL = 'Claude Sonnet 4.5 (paid)'
 const AT = '2026-01-15T12:00:00.000Z'
@@ -231,5 +234,53 @@ describe('the tool_call guard: the cap in front of the model', () => {
   it('refuses a paid delegation with no grant and no delegation policy at all', () => {
     const plain: ToolCallPolicy = { blocked: [], workspace: dir, allowDelegation: true }
     expect(decideToolCall(delegation({ model: MODEL, [COST_FIELD]: 0.5 }), plain)?.deny).toMatch(/no paid delegation is authorised/)
+  })
+})
+
+describe('the label grant beside the paid lane', () => {
+  let state = ''
+
+  beforeEach(() => {
+    state = mkdtempSync(join(tmpdir(), 'paidlane-'))
+  })
+
+  afterEach(() => {
+    rmSync(state, { recursive: true, force: true })
+  })
+
+  const laneGuard = () => {
+    const handlers: Record<string, (e?: unknown) => unknown> = {}
+    paidGuard({ on: (event, handler) => { handlers[event] = handler } },
+      { PI_SUPERAGENT_STATE: state, PI_SUPERAGENT_WORKER_SESSION: 'worker-a' })
+    return (toolName: string, input: Record<string, unknown>) =>
+      handlers.tool_call?.({ toolName, input }) as { block?: boolean; reason?: string } | undefined
+  }
+
+  it('reads the grant the router put in the launch env, and no grant when the ticket carries none', () => {
+    const policy = workerToolPolicy({
+      PI_SUPERAGENT_PAID_MODEL: '1', PI_SUPERAGENT_PAID_MODEL_GRANTS: ` ${MODEL}:2 `,
+      PI_SUPERAGENT_STATE: state, PI_SUPERAGENT_TICKET: 'agent-inbox#1566', PI_SUPERAGENT_PAID_MODEL_LIMIT_USD: '3',
+    })
+    expect(policy.paidModel).toMatchObject({
+      ticket: 'agent-inbox#1566', stateDir: state, spendCapUsd: 3,
+      grants: [{ model: MODEL, capUsd: 2, label: `paid-model=${MODEL}:2` }],
+    })
+    expect(workerToolPolicy({}).paidModel).toBeUndefined()
+  })
+
+  it('refuses the call the cap allows, because a label is a ceiling and the lane is the gate', () => {
+    const args = { agent: 'scout', task: 'read the logs', model: MODEL, [COST_FIELD]: 1 }
+    expect(decideToolCall({ toolName: 'subagent', args }, {
+      blocked: [], workspace: state, allowDelegation: true,
+      paidModel: { grants: grants([MODEL, 2]), stateDir: state, ticket: 'agent-inbox#1566', at: () => AT },
+    })).toBeUndefined()
+    const refused = laneGuard()('subagent', args)
+    expect(refused?.block).toBe(true)
+    expect(refused?.reason).toMatch(/paid lane is off/)
+    expect(readLedger(state).events.length).toBe(1)
+  })
+
+  it('tells the worker its brief is a ceiling and the lane is the gate', () => {
+    expect(paidBrief(grants([MODEL, 2]), 5)).toMatch(/ceiling, not the lane/)
   })
 })

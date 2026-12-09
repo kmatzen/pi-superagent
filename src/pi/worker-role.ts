@@ -12,6 +12,7 @@ import {
 import { openRebaseLocks } from './stack.ts'
 import { guardExtension, type ToolCallPolicy } from './workspace.ts'
 import { parsePaidModelLabels } from './delegation.ts'
+import { paidGuard } from './paid-lane.ts'
 import { NOT_ENGLISH, nonEnglish, publishedText } from './english.ts'
 import { PUBLISH_REFUSED, runOnProblems } from './firstpost.ts'
 import { closesBoardIssue, closingRefused } from './closing.ts'
@@ -322,6 +323,11 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     writeFileSync(join(dir, PERSON_FILE), JSON.stringify({ at: new Date().toISOString() }))
   })
   guardExtension(workerToolPolicy(env))(pi as never)
+  // agent-inbox#1566: a delegation naming a paid model needs a human's grant, and the child shape Lane A admits
+  // is not one a worker can build, so the honest default is refusal. The seat's credential is a person's GitHub
+  // identity that every worker here can read, so the broker, not this hook, is what makes a refusal final.
+  // A paid call must also clear the money cap in workerToolPolicy above: two gates, and neither sees the other.
+  paidGuard(pi as never, env)
 
   /** A worker has no person at its keyboard. `ask_user_question` renders in the herdr tab and waits for a
    *  keystroke that never comes: the run sits, the router gets no report and no question, and the ticket
