@@ -258,7 +258,7 @@ describe('the label grant beside the paid lane', () => {
 
   it('reads the grant the router put in the launch env, and no grant when the ticket carries none', () => {
     const policy = workerToolPolicy({
-      PI_SUPERAGENT_PAID_MODEL: '1', PI_SUPERAGENT_PAID_MODEL_GRANTS: ` ${MODEL}:2 `,
+      PI_SUPERAGENT_PAID_MODEL: '1', PI_SUPERAGENT_PAID_MODEL_GRANTS: `priority:high, paid-model=${MODEL}:2`,
       PI_SUPERAGENT_STATE: state, PI_SUPERAGENT_TICKET: 'agent-inbox#1566', PI_SUPERAGENT_PAID_MODEL_LIMIT_USD: '3',
     })
     expect(policy.paidModel).toMatchObject({
