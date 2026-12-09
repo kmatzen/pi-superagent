@@ -1450,7 +1450,8 @@ describe('a pull request per ticket', () => {
     expect(text).toMatch(/\*\*Patch, published:\*\* \[`fleet\/T1\/fix-published`\]/)
     expect(text).toContain('git fetch https://github.com/fleet/patches.git fleet/T1/fix-published')
     expect(text).toMatch(/lands when a person pushes/)
-    await f.running.tick()
+    // The close rides the flush after the receipt, so it can land a beat later: one tick read a false [] 2 of 8 runs.
+    for (let n = 0; n < 6 && f.closes.length === 0; n += 1) { await f.running.tick(); await settle() }
     expect(f.closes, 'GitHub holds the work, so the ticket may end').toEqual([513])
   })
 
