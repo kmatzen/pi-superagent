@@ -616,3 +616,34 @@ makes "the guard is refusing more than it should" a query instead of a rumour.
 that work is code-carrying, and code-carrying delegation needs a paid account that the company itself buys, which
 is an open decision on agent-inbox#1566 and stays open. Ship Lane A for the reasoning it can do; do not record it
 as the capability that this ticket opened with.
+
+### The label the board reads: a per-ask money ceiling (2026-12-08)
+
+`PI_SUPERAGENT_ALLOW_DELEGATION` says a worker may hand work to a session of its own. It says nothing about what
+that session runs, and with a broad `modelScope` a worker can put a job on a model that bills the Copilot premium pool.
+
+One label answers the money question, per ask. Put `paid-model=<model>:<usd>` on the issue and the router gives that
+worker that model, for that ticket, up to that many dollars.
+
+- The label is not a licence for the rest of the issue: every delegation charges it.
+- No label means no paid delegation. `modelScope` stays the allowlist, and this grants nothing outside it.
+- The ceiling is enforced at the worker's `tool_call` hook, before the child model starts, and it is fail-closed.
+
+A delegation must name one granted model and declare the money it will cost (`maxCostUsd`, the subagent tool's own
+field). Refused, with the reason sent back to the model: a paid model no label names, an ask over the cap, a paid
+model the guard cannot price (one inside a workflow script), and any paid delegation while the ledger is unreadable.
+
+Charges land in `<state>/paid-delegations.jsonl` — a second ledger, beside Lane A's `paid-ledger.jsonl`, because it
+counts the money a label authorised, not the tokens a seat issued — and count for 24 hours per ticket and model, so
+a restarting worker inherits the spend and a child killed mid-run has spent its money. Every grant on the deployment
+adds to `PI_SUPERAGENT_PAID_MODEL_LIMIT_USD` (default 5) per day.
+
+The worker's brief states its grants, what is left, and what a call must carry: the cap it can read is the cap it
+respects.
+
+**A label is a ceiling, not a lane.** A paid delegation clears two guards in the worker's own pi, and a call has to
+clear both: the label cap, which says how much this ticket may spend, and Lane A's guard above, which says what may
+leave — your own question, in a child with no tools, from a seat no worker can renew. The label is the budget the
+board mints from the issue; the `paid-model:` comment is the permission a person mints for one assignment. With the
+lane off, the account ceiling at `$0`, or no comment grant for that assignment, a labelled ticket is still refused,
+and the refusal names the ceiling a person raises.

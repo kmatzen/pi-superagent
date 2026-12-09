@@ -10,12 +10,34 @@ import {
   MERGE_SURFACE_UNREADABLE, pullEvidenceReader, type EvidenceProblem, type GhPull,
 } from './merge-evidence.ts'
 import { openRebaseLocks } from './stack.ts'
-import { guardExtension } from './workspace.ts'
+import { guardExtension, type ToolCallPolicy } from './workspace.ts'
+import { parsePaidModelLabels } from './delegation.ts'
 import { paidGuard } from './paid-lane.ts'
 import { NOT_ENGLISH, nonEnglish, publishedText } from './english.ts'
 import { PUBLISH_REFUSED, runOnProblems } from './firstpost.ts'
 import { closesBoardIssue, closingRefused } from './closing.ts'
 import { escapeToolResultContent } from './chatml.ts'
+
+/** The worker's guard policy from the launch env; no state dir means no paid policy, which is no grant. */
+export function workerToolPolicy(env: NodeJS.ProcessEnv): ToolCallPolicy {
+  const base: ToolCallPolicy = {
+    blocked: (env.PI_SUPERAGENT_BLOCKED ?? '').split(',').map(s => s.trim()).filter(Boolean),
+    workspace: env.PI_SUPERAGENT_WORKSPACE ?? process.cwd(),
+    allowDelegation: env.PI_SUPERAGENT_ALLOW_DELEGATION === '1',
+  }
+  const stateDir = env.PI_SUPERAGENT_STATE?.trim()
+  if (env.PI_SUPERAGENT_PAID_MODEL !== '1' || !stateDir) return base
+  const limit = Number(env.PI_SUPERAGENT_PAID_MODEL_LIMIT_USD ?? '')
+  return {
+    ...base,
+    paidModel: {
+      grants: parsePaidModelLabels((env.PI_SUPERAGENT_PAID_MODEL_GRANTS ?? '').split(',').map(s => s.trim()).filter(Boolean)),
+      stateDir,
+      ticket: env.PI_SUPERAGENT_TICKET?.trim() || basename(stateDir),
+      ...(Number.isFinite(limit) && limit > 0 ? { spendCapUsd: limit } : {}),
+    },
+  }
+}
 
 export interface WorkerPi {
   registerTool(tool: ReturnType<typeof reportTool> | AsyncReportTool): void
@@ -300,14 +322,11 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     handedOver = false
     writeFileSync(join(dir, PERSON_FILE), JSON.stringify({ at: new Date().toISOString() }))
   })
-  guardExtension({
-    blocked: (env.PI_SUPERAGENT_BLOCKED ?? '').split(',').map(s => s.trim()).filter(Boolean),
-    workspace: env.PI_SUPERAGENT_WORKSPACE ?? process.cwd(),
-    allowDelegation: env.PI_SUPERAGENT_ALLOW_DELEGATION === '1',
-  })(pi as never)
+  guardExtension(workerToolPolicy(env))(pi as never)
   // agent-inbox#1566: a delegation naming a paid model needs a human's grant, and the child shape Lane A admits
   // is not one a worker can build, so the honest default is refusal. The seat's credential is a person's GitHub
   // identity that every worker here can read, so the broker, not this hook, is what makes a refusal final.
+  // A paid call must also clear the money cap in workerToolPolicy above: two gates, and neither sees the other.
   paidGuard(pi as never, env)
 
   /** A worker has no person at its keyboard. `ask_user_question` renders in the herdr tab and waits for a
