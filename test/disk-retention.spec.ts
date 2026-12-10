@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -71,6 +71,49 @@ describe('retention of ended tickets', () => {
     const swept = await sweepWorktrees(root, new Set(), 0, Infinity, async () => 0, { merged: () => true })
     expect(swept).toMatchObject({ removed: 0, keptWork: 1, keptWorkIds: ['ended-merged'] })
     expect(existsSync(join(checkout, 'wip.py'))).toBe(true)
+  })
+
+  it('skips a work directory the janitor took mid-sweep and keeps deleting the rest', async () => {
+    const root = tmp()
+    seed(root, 'gone-first')
+    seed(root, 'settled-a')
+    seed(root, 'settled-b')
+    aged(join(root, 'gone-first'), 9 * 86_400_000)
+    aged(join(root, 'settled-a'), 8 * 86_400_000)
+    aged(join(root, 'settled-b'), 7 * 86_400_000)
+    // The janitor deletes the directory between readdir and stat; deleting it in the reader is that race, made deterministic.
+    const taken = join(root, 'gone-first')
+    const swept = await sweepWorktrees(root, new Set(), 0, Infinity, async () => 0, {
+      mtimeOf: path => {
+        if (path !== taken) return statSync(path).mtimeMs
+        rmSync(taken, { recursive: true, force: true })
+        return undefined
+      },
+      merged: () => true,
+    })
+    expect(swept).toMatchObject({ removed: 2, mergedRemoved: 2 })
+    expect(readdir(root)).toEqual([])
+  })
+
+  it('skips a work directory the janitor takes while the sweep works on the ones it listed before it', async () => {
+    const root = tmp()
+    for (const name of ['gone-mid-pass', 'busy-first']) {
+      // A ticket directory with no checkout is the shape that reaches the pass's second read of a listed name.
+      mkdirSync(join(root, name), { recursive: true })
+      writeFileSync(join(root, name, 'report.md'), 'notes')
+    }
+    aged(join(root, 'gone-mid-pass'), 9 * 86_400_000)
+    aged(join(root, 'busy-first'), 8 * 86_400_000)
+    // The loop spends a git round trip per entry, so the janitor can take a name this pass listed; `merged` is the call inside that window.
+    const taken = join(root, 'gone-mid-pass')
+    const swept = await sweepWorktrees(root, new Set(), 0, Infinity, async () => 0, {
+      merged: name => {
+        if (name === 'busy-first') rmSync(taken, { recursive: true, force: true })
+        return true
+      },
+    })
+    expect(swept).toMatchObject({ removed: 1, mergedRemoved: 1, bare: 1 })
+    expect(readdir(root)).toEqual([])
   })
 })
 

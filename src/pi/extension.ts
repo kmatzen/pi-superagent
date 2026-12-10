@@ -3103,6 +3103,8 @@ export interface SweepPressure {
   merged?: (ticketId: string) => boolean
   /** Per-ticket scratch (`<ticket>/.tmp`) cap in bytes; 0 switches the cap pass off. */
   scratchCapBytes?: number
+  /** Work-directory mtime, `undefined` when the janitor deleted it mid-sweep; injectable so a test can race it. */
+  mtimeOf?: (path: string) => number | undefined
 }
 
 /** Per-ticket scratch cap. One live ticket's `.tmp` held 17 GB, three quarters of the box's floor (2026-11-28). */
@@ -3364,16 +3366,20 @@ export async function sweepWorktrees(root: string, open: ReadonlySet<string> | (
   names = names.filter(name => !report.straysRemoved.includes(name))
   const lent = lenders(root, dirs)
   const borrowedFrom = (name: string): boolean => { if (!lent.has(name)) return false; report.lent++; return true }
+  const mtimeOf = pressure.mtimeOf ?? mtimeIfPresent
   const settled = dirs
     .filter(name => !isOpen(name))
-    .map(name => ({ name, at: statSync(join(root, name)).mtimeMs }))
+    .map(name => ({ name, at: mtimeOf(join(root, name)) }))
+    .filter((e): e is { name: string, at: number } => e.at !== undefined)
     .sort((a, b) => b.at - a.at)
   for (const [index, entry] of settled.entries()) {
     const dir = join(root, entry.name)
     const checkouts = checkoutsIn(dir)
     if (index < keep) { if (checkouts.length) report.checkouts++; continue }
     if (!checkouts.length) {
-      if (readdirSync(dir).length === 0) report.empty++; else report.bare++
+      const contents = contentsIfPresent(dir)
+      if (contents === undefined) continue // gone beside the sweep: nothing to count, nothing to delete
+      if (contents.length === 0) report.empty++; else report.bare++
     }
     const mergedPull = pressure.merged?.(entry.name) === true
     if (await holdsWork(checkouts, pressure.pushed, dir, mergedPull)) { report.keptWork++; report.keptWorkIds.push(entry.name); continue }
@@ -3463,6 +3469,16 @@ export async function sweepWorktrees(root: string, open: ReadonlySet<string> | (
 
 function safeMtime(path: string): number {
   try { return statSync(path).mtimeMs } catch { return 0 }
+}
+
+/** Its mtime, or `undefined` when the path cannot be statted: a directory the janitor just took is skipped, not fatal. */
+function mtimeIfPresent(path: string): number | undefined {
+  try { return statSync(path).mtimeMs } catch { return undefined }
+}
+
+/** Its entries, or `undefined` when the directory cannot be read: the janitor took it after this pass listed it — the ENOENT that ended a low-disk pass on 2026-12-10 (agent-inbox#1618). */
+function contentsIfPresent(dir: string): string[] | undefined {
+  try { return readdirSync(dir) } catch { return undefined }
 }
 
 /** `du -sk`: a 30 GB tree in milliseconds; a vanished or unreadable dir counts as free, so it is never the reason to delete a neighbour. */
