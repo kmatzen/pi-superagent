@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -71,6 +71,24 @@ describe('retention of ended tickets', () => {
     const swept = await sweepWorktrees(root, new Set(), 0, Infinity, async () => 0, { merged: () => true })
     expect(swept).toMatchObject({ removed: 0, keptWork: 1, keptWorkIds: ['ended-merged'] })
     expect(existsSync(join(checkout, 'wip.py'))).toBe(true)
+  })
+
+  it('skips a work directory the janitor took mid-sweep and keeps deleting the rest', async () => {
+    const root = tmp()
+    seed(root, 'gone-first')
+    seed(root, 'settled-a')
+    seed(root, 'settled-b')
+    aged(join(root, 'gone-first'), 9 * 86_400_000)
+    aged(join(root, 'settled-a'), 8 * 86_400_000)
+    aged(join(root, 'settled-b'), 7 * 86_400_000)
+    // In production the directory vanishes between readdir and stat; the injection is that race, which threw ENOENT and killed a sweep.
+    const taken = join(root, 'gone-first')
+    const swept = await sweepWorktrees(root, new Set(), 0, Infinity, async () => 0, {
+      mtimeOf: path => (path === taken ? undefined : statSync(path).mtimeMs),
+      merged: () => true,
+    })
+    expect(swept).toMatchObject({ removed: 2, mergedRemoved: 2 })
+    expect(readdir(root)).toEqual(['gone-first'])
   })
 })
 
