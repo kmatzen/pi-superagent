@@ -3377,7 +3377,9 @@ export async function sweepWorktrees(root: string, open: ReadonlySet<string> | (
     const checkouts = checkoutsIn(dir)
     if (index < keep) { if (checkouts.length) report.checkouts++; continue }
     if (!checkouts.length) {
-      if (readdirSync(dir).length === 0) report.empty++; else report.bare++
+      const contents = contentsIfPresent(dir)
+      if (contents === undefined) continue // gone beside the sweep: nothing to count, nothing to delete
+      if (contents.length === 0) report.empty++; else report.bare++
     }
     const mergedPull = pressure.merged?.(entry.name) === true
     if (await holdsWork(checkouts, pressure.pushed, dir, mergedPull)) { report.keptWork++; report.keptWorkIds.push(entry.name); continue }
@@ -3472,6 +3474,11 @@ function safeMtime(path: string): number {
 /** Its mtime, or `undefined` when the path cannot be statted: a directory the janitor just took is skipped, not fatal. */
 function mtimeIfPresent(path: string): number | undefined {
   try { return statSync(path).mtimeMs } catch { return undefined }
+}
+
+/** Its entries, or `undefined` when the directory cannot be read: the janitor took it after this pass listed it — the ENOENT that ended a low-disk pass on 2026-12-10 (agent-inbox#1618). */
+function contentsIfPresent(dir: string): string[] | undefined {
+  try { return readdirSync(dir) } catch { return undefined }
 }
 
 /** `du -sk`: a 30 GB tree in milliseconds; a vanished or unreadable dir counts as free, so it is never the reason to delete a neighbour. */

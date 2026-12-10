@@ -81,14 +81,39 @@ describe('retention of ended tickets', () => {
     aged(join(root, 'gone-first'), 9 * 86_400_000)
     aged(join(root, 'settled-a'), 8 * 86_400_000)
     aged(join(root, 'settled-b'), 7 * 86_400_000)
-    // In production the directory vanishes between readdir and stat; the injection is that race, which threw ENOENT and killed a sweep.
+    // The janitor deletes the directory between readdir and stat; deleting it in the reader is that race, made deterministic.
     const taken = join(root, 'gone-first')
     const swept = await sweepWorktrees(root, new Set(), 0, Infinity, async () => 0, {
-      mtimeOf: path => (path === taken ? undefined : statSync(path).mtimeMs),
+      mtimeOf: path => {
+        if (path !== taken) return statSync(path).mtimeMs
+        rmSync(taken, { recursive: true, force: true })
+        return undefined
+      },
       merged: () => true,
     })
     expect(swept).toMatchObject({ removed: 2, mergedRemoved: 2 })
-    expect(readdir(root)).toEqual(['gone-first'])
+    expect(readdir(root)).toEqual([])
+  })
+
+  it('skips a work directory the janitor takes while the sweep works on the ones it listed before it', async () => {
+    const root = tmp()
+    for (const name of ['gone-mid-pass', 'busy-first']) {
+      // A ticket directory with no checkout is the shape that reaches the pass's second read of a listed name.
+      mkdirSync(join(root, name), { recursive: true })
+      writeFileSync(join(root, name, 'report.md'), 'notes')
+    }
+    aged(join(root, 'gone-mid-pass'), 9 * 86_400_000)
+    aged(join(root, 'busy-first'), 8 * 86_400_000)
+    // The loop spends a git round trip per entry, so the janitor can take a name this pass listed; `merged` is the call inside that window.
+    const taken = join(root, 'gone-mid-pass')
+    const swept = await sweepWorktrees(root, new Set(), 0, Infinity, async () => 0, {
+      merged: name => {
+        if (name === 'busy-first') rmSync(taken, { recursive: true, force: true })
+        return true
+      },
+    })
+    expect(swept).toMatchObject({ removed: 1, mergedRemoved: 1, bare: 1 })
+    expect(readdir(root)).toEqual([])
   })
 })
 
