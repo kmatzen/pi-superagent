@@ -81,6 +81,30 @@ You can also stop a ticket through the local panel API.
 curl -X POST -H 'x-superagent-request: 1' "http://127.0.0.1:8788/api/tickets/<id>/stop"
 ```
 
+**Stopping is final.** The stop withdraws the ticket’s mandate: intake skips later comments on
+that thread, the router’s own wake-up refuses the ticket, and the queue will not take it — new work
+on the same ask needs a fresh accept. A worker that has stalled, hung, or gone quiet is not a
+reason to stop: it is a reason to retry.
+
+### Retry a stalled ticket
+
+`retry` ends the stalled assignment and starts a fresh worker on the same workspace, with the
+ticket, its checkout and its history kept. The panel puts a **retry** button beside **stop** on any
+ticket core considers stalled: one whose worker last reported `blocked` or `failed` with no newer
+message from a person, or whose delivery to its worker failed. A ticket on a run refuses it, so the
+lever cannot recycle a worker out of its slot.
+
+```sh
+curl -X POST -H "x-superagent-request: 1" -H "x-superagent-token: $(cat ~/.pi/superagent/panel-token)" \
+  -H 'content-type: application/json' -d '{"reason":"the worker hung inside one command"}' \
+  http://127.0.0.1:8788/api/tickets/<id>/retry
+```
+
+This is the lever for the state in pi-superagent#234 — a worker silent for hours inside one tool
+call, whose slot the lease had already handed to the queue. Its ticket now says so on its own
+thread (the quiet, lease and deadline reports go to the thread, not only to the panel), and the
+answer that keeps the ticket is retry.
+
 ## Watch a worker
 
 To see the work itself, open the herdr tab labeled `#<issue> · <title>`. It’s an ordinary pi
@@ -485,7 +509,7 @@ on each poll and posts the launch failure once.
 
 ## The panel's write endpoints (2026-11-10)
 
-`POST /api/executor/pause`, `POST /api/tickets/<id>/stop` and `POST /api/tickets/<id>/abandon` need the panel
+`POST /api/executor/pause`, `POST /api/tickets/<id>/stop`, `POST /api/tickets/<id>/retry` and `POST /api/tickets/<id>/abandon` need the panel
 secret, because binding to
 `127.0.0.1` keeps out remote callers and keeps out nothing local. The router writes it to
 `panel-token` in the state directory (`0600`) at startup:

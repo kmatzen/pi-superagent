@@ -1450,7 +1450,8 @@ describe('a pull request per ticket', () => {
     expect(text).toMatch(/\*\*Patch, published:\*\* \[`fleet\/T1\/fix-published`\]/)
     expect(text).toContain('git fetch https://github.com/fleet/patches.git fleet/T1/fix-published')
     expect(text).toMatch(/lands when a person pushes/)
-    await f.running.tick()
+    // The close rides the flush after the receipt, so it can land a beat later: one tick read a false [] 2 of 8 runs.
+    for (let n = 0; n < 6 && f.closes.length === 0; n += 1) { await f.running.tick(); await settle() }
     expect(f.closes, 'GitHub holds the work, so the ticket may end').toEqual([513])
   })
 
@@ -2567,6 +2568,10 @@ describe('the state a router start leaves behind', () => {
     expect(configFrom(base)?.keepWorktrees).toBeUndefined()
     // A setting with no name in configFrom is a setting the operator cannot set: workerQuietMinutes had none.
     expect(configFrom({ ...base, PI_SUPERAGENT_WORKER_QUIET_MINUTES: '45' })?.workerQuietMinutes).toBe(45)
+    // The deadline's repeat window is the part of the rule that keeps a hung worker visible (#234).
+    expect(configFrom({ ...base, PI_SUPERAGENT_WORKER_DEADLINE_REPEAT_MINUTES: '30' })?.workerDeadlineRepeatMinutes).toBe(30)
+    expect(configFrom(base)?.workerDeadlineRepeatMinutes, 'unset leaves the tick\'s own hourly default').toBeUndefined()
+    expect(() => configFrom({ ...base, PI_SUPERAGENT_WORKER_DEADLINE_REPEAT_MINUTES: '0' })).toThrow(/PI_SUPERAGENT_WORKER_DEADLINE_REPEAT_MINUTES/)
     expect(configFrom({ ...base, PI_SUPERAGENT_WORKER_TOKEN_FILE: '/s/worker-token' })?.workerTokenFile).toBe('/s/worker-token')
     expect(configFrom({ ...base, PI_SUPERAGENT_CLAIMS_FILE: '/s/claims.json' })?.claimsFile).toBe('/s/claims.json')
     expect(configFrom({ ...base, PI_SUPERAGENT_MIN_FREE_GB: '30' })?.minFreeGb).toBe(30)

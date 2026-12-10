@@ -1,7 +1,7 @@
 /** Panel and management API over the engine's own store: the panel can show no count the API denies. */
 import { readFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { readyFront, reasonText, type Engine, type Ticket } from '../core/index.ts'
+import { canRetry, readyFront, reasonText, type Engine, type Ticket } from '../core/index.ts'
 import type { SqliteRepositories } from './store.ts'
 import type { SessionAssessor } from './assessor.ts'
 import type { RouterConfig } from './router.ts'
@@ -15,7 +15,7 @@ export interface PanelSource {
   config: RouterConfig
   load(): { running: number; parked: number; queued: number; maxWorkers: number; starved?: number; oldestStarvedH?: number; unanswered?: number; declined?: number; swept?: number, freeGb?: number }
   /** The router's live workers: which ticket, where, and when each last spoke. */
-  workers(): Array<{ ticketId: string; sessionId: string; workspace: string; lastEventAt: string; events: number; quietSeconds: number; watch?: string; busy?: boolean }>
+  workers(): Array<{ ticketId: string; sessionId: string; workspace: string; lastEventAt: string; events: number; quietSeconds: number; watch?: string; busy?: boolean; leased?: boolean }>
   /** The judge session, the age of the last decision in seconds, and the watchdog's verdict. */
   judge?(): Record<string, unknown>
   /** The panel shares the router's event loop, so a slow request is evidence of starvation, not noise. */
@@ -78,7 +78,7 @@ export function readModel(src: PanelSource) {
       const r = t.assignments.at(-1)?.report
       const summary = String(r?.summary ?? '')
       return {
-        id: t.id, title: t.title, thread: t.channels[0]?.thread ?? '',
+        id: t.id, title: t.title, thread: t.channels[0]?.thread ?? '', retryable: canRetry(t),
         question: (t.attention as { question?: string }).question ?? '',
         summary,
         // The router nudges when a worker goes silent; that is the router speaking, not the worker asking.
@@ -87,11 +87,11 @@ export function readModel(src: PanelSource) {
         at: r?.at ?? '', url: issueUrl(t, src.config.githubRepo),
       }
     }),
-    open: open.map(t => ({ id: t.id, title: t.title, thread: t.channels[0]?.thread ?? '', state: t.assignments.at(-1)?.state ?? 'queued',
+    open: open.map(t => ({ id: t.id, title: t.title, retryable: canRetry(t), thread: t.channels[0]?.thread ?? '', state: t.assignments.at(-1)?.state ?? 'queued',
       wonSlot: (src.repos.kv.get<Record<string, string>>(WON_SLOT_KEY) ?? {})[t.channels[0]?.thread ?? ''] ?? '', waitsFor: waitingOn(t),
       screen: `/worker?ticket=${encodeURIComponent(t.id)}`,
       issue: t.channels[0]?.source === 'github' ? t.channels[0].thread : '', url: issueUrl(t, src.config.githubRepo),
-      worker: (() => { const w = src.workers().find(w => w.ticketId === t.id); return w ? `${w.busy === false ? 'parked · ' : ''}watch ${w.watch || w.workspace} · ${w.events} events · quiet ${w.quietSeconds}s` : '' })() })),
+      worker: (() => { const w = src.workers().find(w => w.ticketId === t.id); return w ? `${w.leased ? 'leased · ' : w.busy === false ? 'parked · ' : ''}watch ${w.watch || w.workspace} · ${w.events} events · quiet ${w.quietSeconds}s` : '' })() })),
     // Launchable first; an empty array means no link was ever stated, which is not a fault.
     readyFront: readyFront(tickets, src.repos.edges.list()),
     workers: src.workers(),
@@ -134,6 +134,10 @@ table{border-collapse:collapse;width:100%}td,th{padding:.3rem .5rem;border-botto
 
 export function renderPanel(m: Model): string {
   const quiet = (n: number, label: string): string => n === 0 ? '' : `<li>${n} ${esc(label)}</li>`
+  // The two levers, and the one fact that tells them apart: retry keeps the ticket, stop takes it away for good.
+  const lever = (id: string, retryable: boolean): string =>
+    (retryable ? `<button class="retry" data-ticket="${esc(id)}">retry</button> · ` : '')
+    + `<button class="stop" data-ticket="${esc(id)}">stop</button>`
   // Free space beside the worker load: the panel showed every worker while the disk it died on showed nowhere (2026-11-27).
   const disk = (m: Model): string => {
     if (m.load.freeGb === undefined) return ''
@@ -142,18 +146,21 @@ export function renderPanel(m: Model): string {
     return `<li${alarm ? ' style="color:#b00000;font-weight:600"' : ''}>${m.load.freeGb} GB free on the work disk`
       + `${alarm ? ` — under the floor of ${esc((m.health.disk as { floorGb?: number } | undefined)?.floorGb ?? '?')} GB` : ''}</li>`
   }
-  const asks = m.needsPerson.map(a => `<div class="ask">${a.url ? `<a href="${esc(a.url)}">${esc(a.thread)}</a>` : `<a href="/ticket?id=${encodeURIComponent(a.id)}">${esc(a.thread || a.id)}</a>`} — ${a.nudged ? `<strong>quiet, no question from the worker</strong>: ${esc(a.summary)}` : esc(a.question || a.summary || 'needs a person')}<div class="muted">${esc(a.title)} · <a href="${esc(a.screen)}">screen</a> · <button class="stop" data-ticket="${esc(a.id)}">stop</button></div></div>`).join('')
+  const asks = m.needsPerson.map(a => `<div class="ask">${a.url ? `<a href="${esc(a.url)}">${esc(a.thread)}</a>` : `<a href="/ticket?id=${encodeURIComponent(a.id)}">${esc(a.thread || a.id)}</a>`} — ${a.nudged ? `<strong>quiet, no question from the worker</strong>: ${esc(a.summary)}` : esc(a.question || a.summary || 'needs a person')}<div class="muted">${esc(a.title)} · <a href="${esc(a.screen)}">screen</a> · ${lever(a.id, a.retryable)}</div></div>`).join('')
     || '<p class="muted">Nothing needs you.</p>'
   const rows = (rows: Record<string, unknown>[], cols: string[]): string => {
     if (rows.length === 0) return '<p class="muted">none</p>'
     const cell = (r: Record<string, unknown>, c: string): string =>
       c === 'screen' && r[c] ? `<a href="${esc(r[c])}">screen</a>`
-        : c === 'stop' && r.id ? `<button class="stop" data-ticket="${esc(r.id)}">stop</button>`
+        : c === 'stop' && r.id ? lever(String(r.id), r.retryable === true)
           : r.url ? `<a href="${esc(r.url)}">${esc(r[c])}</a>` : esc(r[c])
     return `<table><tr>${cols.map(c => `<th>${esc(c)}</th>`).join('')}</tr>${rows.map(r => `<tr>${cols.map(c => `<td>${cell(r, c)}</td>`).join('')}</tr>`).join('')}</table>`
   }
   return page('superagent', `
 <section id="overview"><h2>Needs a person <span class="count">(${m.needsPerson.length})</span></h2>${asks}
+${m.needsPerson.length ? '<p class="muted"><strong>retry</strong> ends the stalled assignment and starts a fresh worker on the same workspace; the ticket stays open. '
+  + '<strong>stop</strong> ends the ticket, and that is final: the stop withdraws its mandate, so a later comment on its thread, '
+  + 'a reopened issue, and the queue all refuse it, and new work needs a fresh accept. For a worker that hung, use retry.</p>' : ''}
 ${m.judge.stalled === true ? `<div class="ask"><strong>The judge has decided nothing for ${Math.round(Number(m.judge.lastDecisionAgeSec ?? 0) / 60)} minutes</strong> while ${esc(m.judge.unanswered ?? m.judge.deliveriesSinceDecision)} eval(s) await its answer.<div class="muted">oldest unanswered ${esc(m.judge.unansweredAgeSec ?? 0)}s · session ${esc(m.judge.session)} · ready=${esc(m.judge.ready)} · wedged=${esc(m.judge.wedged)} · prompts ${esc(m.judge.prompts)} · runs ${esc(m.judge.runs)} · settled ${esc(m.judge.settled)} · queued ${esc(m.judge.queued)} · last decision ${esc(m.judge.lastDecisionAt)}</div></div>` : ''}
 <ul class="count">${quiet(m.load.running, 'workers on a run')}${quiet(m.load.parked, 'workers parked between runs')}${quiet(m.load.starved ?? 0, `labelled asks waiting for a slot${m.load.oldestStarvedH ? `, oldest ${m.load.oldestStarvedH}h` : ''}`)}${quiet(m.load.unanswered ?? 0, 'labelled asks with nobody on them')}${quiet(m.load.declined ?? 0, 'asks the judge has refused, counted apart from the queue (agent-inbox#1428)')}${quiet(m.load.swept ?? 0, 'ready issues the sweep asked the judge about today')}${quiet(m.counts.evaluating, 'evals in progress')}${quiet(m.counts.filtered24h, 'triggers filtered in 24 h')}${disk(m)}${m.paused ? '<li><strong>processing is paused</strong></li>' : ''}</ul></section>
 <section id="source"><h2>Source <span class="count">(${m.source.repo ? `GitHub issues: ${esc(m.source.repo)}` : 'no source configured'})</span></h2>
@@ -163,7 +170,7 @@ ${m.judge.stalled === true ? `<div class="ask"><strong>The judge has decided not
 <p class="count">Waiting on a judgement: ${m.waitingAssessment.length}</p></section>
 <section id="eval"><h2>Eval <span class="count">(${m.counts.decisions24h} in 24 h)</span></h2>${rows(m.recentDecisions, ['at', 'kind', 'reason', 'rules', 'ticket'])}</section>
 <section id="workers"><h2>Workers <span class="count">(${m.workers.length} with a tab: ${m.load.running} on a run, ${m.load.parked} parked)</span></h2>
-${rows(m.workers.map(w => ({ thread: w.ticketId.slice(0, 8), title: w.workspace.split('/').pop() ?? w.workspace, state: w.busy === false ? 'parked' : 'running', screen: `/worker?ticket=${encodeURIComponent(w.ticketId)}`, detail: `${w.watch || w.workspace} · ${w.events} events · quiet ${w.quietSeconds}s` })), ['thread', 'title', 'state', 'detail', 'screen'])}</section>
+${rows(m.workers.map(w => ({ thread: w.ticketId.slice(0, 8), title: w.workspace.split('/').pop() ?? w.workspace, state: w.leased ? 'leased (slot freed)' : w.busy === false ? 'parked' : 'running', screen: `/worker?ticket=${encodeURIComponent(w.ticketId)}`, detail: `${w.watch || w.workspace} · ${w.events} events · quiet ${w.quietSeconds}s` })), ['thread', 'title', 'state', 'detail', 'screen'])}</section>
 <section id="execution"><h2>Execution <span class="count">(${m.open.length} open, ${m.load.running}/${m.load.maxWorkers} working, ${m.load.parked} parked, ${m.load.queued} queued)</span></h2>
 ${rows(m.open, ['thread', 'title', 'state', 'wonSlot', 'waitsFor', 'worker', 'screen', 'stop'])}
 ${m.readyFront.length ? `<h2>Ready front <span class="count">(${m.readyFront.filter(e => e.ready).length} of ${m.readyFront.length} can go now)</span></h2>
@@ -175,15 +182,21 @@ ${rows(m.readyFront.map(e => ({ ticket: e.ticketId.slice(0, 8), title: e.title, 
 <section id="settings"><h2>Settings</h2><p class="count">policy ${esc(m.policy.version)} · paused=${m.paused} · state ${esc(process.env.PI_SUPERAGENT_STATE ?? '')}</p>
 <p class="muted">Settings live in config.env in the state directory; restart to apply them. POST /api/executor/pause pauses processing.</p></section>
 <script>
-document.addEventListener('click', async function (e) {
-  var b = e.target.closest && e.target.closest('button.stop'); if (!b) return
-  if (!window.confirm('Stop this ticket? Its worker is released and the ticket ends.')) return
-  var r = await fetch('/api/tickets/' + encodeURIComponent(b.dataset.ticket) + '/stop', {
+async function leverCall(b, verb, confirmText, reason) {
+  if (!window.confirm(confirmText)) return
+  var r = await fetch('/api/tickets/' + encodeURIComponent(b.dataset.ticket) + '/' + verb, {
     method: 'POST', credentials: 'include',
     headers: { 'x-superagent-request': '1', 'content-type': 'application/json' },
-    body: JSON.stringify({ reason: 'stopped from the panel' }),
+    body: JSON.stringify({ reason: reason }),
   })
-  b.textContent = r.ok ? 'stopped' : 'refused ' + r.status
+  b.textContent = r.ok ? verb + 'ed' : 'refused ' + r.status
+}
+document.addEventListener('click', async function (e) {
+  var b = e.target.closest && e.target.closest('button.stop, button.retry'); if (!b) return
+  if (b.classList.contains('retry')) {
+    return leverCall(b, 'retry', 'Retry this ticket? Its stalled assignment ends and a fresh worker starts on the SAME workspace; the ticket stays open. (The other lever, stop, ends the ticket and is final: a stopped ticket takes no new work, not even a comment on its thread.)', 'retried from the panel')
+  }
+  leverCall(b, 'stop', 'Stop this ticket? This one is final. The ticket ends, its worker is released, and its mandate is withdrawn: a comment on its thread, a reopened issue, and the queue all refuse a stopped ticket, so reviving the work needs a fresh accept. To restart a hung worker on the same workspace, use retry instead.', 'stopped from the panel')
 })
 </script>`)
 }
@@ -299,6 +312,27 @@ export function createPanelServer(src: PanelSource): { server: Server; url(port:
         try {
           src.engine.stopTicket(id, reason)
           json(res, 200, { stopped: id, reason })
+        } catch (error) {
+          json(res, 409, { error: String(error instanceof Error ? error.message : error) })
+        }
+      })
+      return
+    }
+    // The lever for a worker that hung, or stalled on a blocked report: end the stalled assignment, start a fresh
+    // worker on the same workspace, keep the ticket. `stop` is the irreversible one — it withdraws the mandate, so
+    // intake skips the thread and `wake` refuses — and until now it was the only lever the panel offered
+    // (pi-superagent#234), which meant the sanctioned answer to a hung worker destroyed the ticket.
+    const retrying = /^\/api\/tickets\/([^/]+)\/retry$/.exec(url.pathname)
+    if (retrying && req.method === 'POST') {
+      const id = decodeURIComponent(retrying[1]!)
+      if (!src.repos.tickets.get(id)) return json(res, 404, { error: 'no such ticket' })
+      void readBody(req).then(raw => {
+        let reason = 'retried from the panel'
+        try { reason = String(JSON.parse(raw || '{}').reason || reason).slice(0, 400) } catch { /* the default stands */ }
+        try {
+          const ticket = src.engine.retryTicket(id)
+          src.log('info', 'panel.ticket_retried', { ticket: id, assignment: ticket.assignments.at(-1)?.id ?? '', reason })
+          json(res, 200, { retried: id, reason, assignment: ticket.assignments.at(-1)?.id ?? '' })
         } catch (error) {
           json(res, 409, { error: String(error instanceof Error ? error.message : error) })
         }
