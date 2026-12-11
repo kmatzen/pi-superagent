@@ -325,7 +325,7 @@ export type TicketEndBy = 'executor' | 'human' | 'router'
  * (`Tickets.wake`). Measured 2026-11-10: with only `human` to record, the closure stop shut every door the
  * notices promised, and a reopened issue with a fresh reply in it answered nothing.
  */
-export type TicketStopKind = 'operator' | 'loop' | 'conversation'
+export type TicketStopKind = 'operator' | 'loop' | 'conversation' | 'duplicate'
 /** How a ticket ended: with its result, with its pull request merged or closed unmerged, with nothing to do, or stopped by a person. */
 export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'stopped'
 /** A question for a person; `triggerId` is the human message that raised it, whose conversation it goes back to. */
@@ -376,16 +376,12 @@ export interface Execution { name: string; directory: string; assignment: string
 
 /** Whether a ticket is open: it has not ended. */
 export const liveTicket = (ticket: Pick<Ticket, 'ended'>): boolean => !ticket.ended
-/**
- * Whether this ended ticket was stopped by an act that withdrew the Mandate: any stop but the conversation one,
- * which ended the thread, not the work (a person's message there resumes the ticket). One predicate is every
- * door — intake's resume rule, `wake`, `attachable`, and the owner rule that keeps a reached message out of
- * Eval — and it reads the same facts the formal model's I1 does (`state = "stopped" /\
- * stopKind # "conversation"`): the `by` field records whose act it was, never whether the door is open. Stops
- * recorded before `kind` existed carry no kind and read as withdrawn, which is what they were.
- */
+export const stoppedAsDuplicate = (ticket: Pick<Ticket, 'ended'>): boolean =>
+  ticket.ended?.outcome === 'stopped' && (ticket.ended.kind === 'duplicate' || Boolean(ticket.ended.reason?.startsWith('duplicate live ticket on the same thread')))
 export const mandateWithdrawn = (ticket: Pick<Ticket, 'ended'>): boolean =>
   ticket.ended?.outcome === 'stopped' && ticket.ended.kind !== 'conversation'
+export const threadMandateWithdrawn = (ticket: Pick<Ticket, 'ended'>): boolean =>
+  mandateWithdrawn(ticket) && !stoppedAsDuplicate(ticket)
 /** How a ticket ended. */
 export const ticketOutcome = (ticket: Pick<Ticket, 'ended'>): TicketOutcome | undefined => ticket.ended?.outcome
 export const runningAssignment = (ticket: Ticket): Assignment | undefined => ticket.assignments.find(assignment => assignment.state === 'running')

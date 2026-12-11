@@ -659,15 +659,14 @@ describe('the router extension', () => {
   it('an ask whose ticket finished is not waiting for a slot, though its open issue still waits on a person', async () => {
     // 2026-11-12: a merged ask and a completed one, both left open, read as "waiting for a slot" with every slot free.
     const at = new Date(Date.now() - 3.6e6).toISOString()
-    // `waiting-on-human` is what this issue is: its work is reported done and a person has to read it. The label
-    // is also what keeps the ready sweep off it, so the sweep's ask cannot become the accept this test decides.
     const issues: IssueState[] = [{ issue: 467, title: 'Bump the base image', body: 'Bump it to the new one.',
       author: 'octocat', association: 'OWNER', createdAt: at, updatedAt: at, labels: [HUMAN_LABEL] }]
     const githubApi: GithubApi = { comments: async () => [] as IssueComment[], issues: async () => [...issues], postComment: async () => {} }
     const f = fixture(true, undefined, undefined, undefined, { githubApi })
     await f.running.tick()
     await settle()
-    f.decide('accept')
+    const evalId = /Assess eval (\S+)/.exec(f.judge.prompts.at(-1) ?? '')?.[1]!
+    invoke0(f.pi, 'ticket_decide', { evalId, kind: 'accept', title: 'Bump the base image', scope: 'bump it', reason: 'the operator asked', acknowledgement: 'on it', rules: ['swept-ready-ask'] })
     await f.running.tick()
     await until(() => f.workers.length === 1)
     f.workers[0]!.report!({ state: 'ready', summary: 'Bumped the base image; nothing left to merge.' })
@@ -3360,14 +3359,17 @@ describe('the ready sweep: a free slot asks about a quiet issue', () => {
     expect(f.running.load().unanswered, 'and the board stops counting the ask unanswered').toBe(0)
   })
 
-  it('leaves an issue the board parked under waiting-on-human, and the priority label wins the slot', async () => {
+  it('does not skip an issue labeled waiting-on-human: the judge decides, and the priority label still ranks first', async () => {
     let now = Date.parse('2026-11-05T12:00:00Z')
     const f = fixture(true, undefined, undefined, undefined,
       { clock: () => now, issues: [idle(21, 300, ['waiting-on-human']), idle(30, 200), idle(22, 100, ['priority:high'])] })
     await f.running.tick()
     await settle()
-    expect(asked(f, 22), 'the label ranks ahead of age').toBe(true)
-    expect(asked(f, 21), 'a parked issue’s next move is a human’s').toBe(false)
+    expect(asked(f, 22), 'the priority label ranks ahead of age').toBe(true)
+    f.decide('ignore')
+    await f.running.tick()
+    await settle()
+    expect(asked(f, 21), 'waiting-on-human no longer parks an issue out of the judge').toBe(true)
   })
 
   // Measured on the box 2026-11-28: zero `sweep.emitted` lines with 43 open asks and 3 free slots, and the reasons
@@ -3376,18 +3378,51 @@ describe('the ready sweep: a free slot asks about a quiet issue', () => {
     const f = fixture(true, undefined, undefined, undefined,
       { clock: () => now, issues: [idle(21, 300, ['waiting-on-human']), idle(30, 200)] })
     const log = () => readFileSync(join(f.dir, 'engine.log'), 'utf8')
-    // An Eval the judge never answers makes the next pass `eval-busy`, so every pass has to answer for the row below.
     const answer = async (passes: number) => {
       for (let i = 0; i < passes; i++) { await f.running.tick(); await settle(); f.decide('ignore') }
     }
     await f.running.tick()
     await settle()
-    expect(log()).toMatch(/sweep\.emitted thread=github:#30 day=2026-11-05 passed=1/)
+    expect(log()).toMatch(/sweep\.emitted thread=github:#21 day=2026-11-05 passed=0/)
     f.decide('ignore')
     await answer(5)
     expect(log(), 'both asks named by the gate they went by, in the sweep rank order')
-      .toMatch(/sweep\.passed day=2026-11-05 skipped=no-eligible-issue passed=2 reasons=\{"waitingOnHuman":1,"sweptToday":1\}/)
-    expect(log().match(/sweep\.emitted/g), 'the lane emitted once, and this pass emitted nothing').toHaveLength(1)
+      .toMatch(/sweep\.passed day=2026-11-05 skipped=no-eligible-issue passed=2 reasons=\{"sweptToday":2\}/)
+  })
+
+  it('periodically reevaluates a quiet blocked ticket through the judge and resumes it when the judge accepts', async () => {
+    let now = Date.parse('2026-11-05T12:00:00Z')
+    const f = fixture(true, undefined, undefined, undefined, { clock: () => now, issues: [idle(21, 300)], tickMs: 3_600_000 })
+    const stores = new SqliteRepositories(`${f.dir}/tickets.db`)
+    f.addComment('21', 'octocat', 'Rotate the staging keys.')
+    await f.running.tick(); await settle(); f.decide('accept'); await f.running.tick()
+    expect(f.workers).toHaveLength(1)
+    const ticket = stores.tickets.list().find(t => t.channels[0]?.thread === '#21')!
+    f.workers[0]!.report!({ state: 'blocked', summary: 'Waiting on xformers wheel restore.', question: 'Is xformers back?' })
+    await settle()
+    now += 61 * 60_000
+    await f.running.tick(); await settle()
+    expect(asked(f, 21), 'after the reevaluation interval, the judge is asked again even though the ticket reported blocked').toBe(true)
+    expect(f.judge.prompts.at(-1)).toContain('periodic reevaluation')
+    acceptAsk(f)
+    await f.running.tick(); await settle()
+    expect(f.workers, 'accepting the reevaluation resumes the existing open ticket with a fresh worker').toHaveLength(2)
+    expect(stores.tickets.open().filter(t => t.channels[0]?.thread === '#21'), 'no duplicate ticket created').toHaveLength(1)
+  })
+
+  it('periodically reevaluates a previously ignored open issue after the reevaluation interval', async () => {
+    let now = Date.parse('2026-11-05T12:00:00Z')
+    const f = fixture(true, undefined, undefined, undefined, { clock: () => now, issues: [idle(21, 300)], tickMs: 3_600_000 })
+    const answer = async (passes: number) => {
+      for (let i = 0; i < passes; i++) { await f.running.tick(); await settle(); f.decide('ignore') }
+    }
+    await answer(4)
+    expect(asks(f)).toBe(1)
+    await answer(2)
+    expect(asks(f), 'does not re-ask before the interval elapses').toBe(1)
+    now += 61 * 60_000
+    await answer(2)
+    expect(asks(f), 're-asks the judge once the interval elapses, without waiting for tomorrow').toBe(2)
   })
 
   it('says so for a board with nothing on it, with an empty histogram rather than a missing one', async () => {
