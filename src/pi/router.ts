@@ -173,6 +173,8 @@ export interface RouterConfig {
   regrantJudgeBacklog?: number
   /** Evaluations in flight before the ready sweep stands down. `PI_SUPERAGENT_SWEEP_EVAL_BOUND`, default 2. */
   sweepEvalBound?: number
+  /** Minutes between judge reevaluations of quiet open issues (including blocked or previously ignored ones). `PI_SUPERAGENT_SWEEP_REEVAL_MINUTES`, default 60; 0 disables periodic reevaluation. */
+  sweepReevalMinutes?: number
   /** What one day of paid delegations adds to. `PI_SUPERAGENT_PAID_MODEL_LIMIT_USD`, default 5. */
   paidModelLimitUsd?: number
 }

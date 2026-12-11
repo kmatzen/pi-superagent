@@ -1,7 +1,7 @@
 /** Trigger ingestion, thread correlation, subscription fan-out, evaluation queuing, and the ready sweep. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { askSignature, isoTime, liveTicket, mandateWithdrawn, parkedWaiting, payloadSignature, threadKey } from './model.ts'
+import { askSignature, isoTime, liveTicket, mandateWithdrawn, parkedWaiting, payloadSignature, stoppedAsDuplicate, threadKey, threadMandateWithdrawn, waitsForPerson } from './model.ts'
 import { CASCADE_BOUND, cascadeRecord } from './coverage.ts'
 import type { ActorRef, CascadeRecord, ChannelRef, ThreadRef, Ticket, Trigger } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
@@ -53,6 +53,10 @@ export interface SweepPass {
   spendRearm?: (thread: string, day: string) => void
   /** The per-issue re-arm bound for the day; `SWEEP_REARM_BOUND` when absent. */
   rearmBound?: number
+  reevalMs?: number
+  lastSweptAt?: (thread: string) => string | undefined
+  markSwept?: (thread: string, at: string) => void
+  contextFor?: (candidate: SweepCandidate) => string | undefined
 }
 
 /** What one sweep pass did: `passed` answers why a free slot stayed free, the question the panel gets asked. */
@@ -120,7 +124,7 @@ export class Intake extends EnginePart {
     // queue's own failure, which clears the cover in `Evals.record`), and so does the next day's, which is the lane's
     // contract. `lastAt` stays put: a copy is no activity.
     const answered = this.thread(trigger.threads[0]!).decided
-    if (answered?.at.slice(0, 10) === this.now().slice(0, 10) && answered.signatures.includes(askSignature(trigger))) {
+    if (trigger.meta?.reeval !== true && answered?.at.slice(0, 10) === this.now().slice(0, 10) && answered.signatures.includes(askSignature(trigger))) {
       this.repo.triggers.saveDisposition(trigger.id, { fanout: [], at, repeat: { of: answered.decisionId, kind: answered.kind } })
       this.emit('trigger.repeat', { triggerId: trigger.id, threadKey: threadKey(trigger.threads[0]!),
         decisionId: answered.decisionId, kind: answered.kind })
@@ -206,6 +210,19 @@ export class Intake extends EnginePart {
     let parked = false
     // The thread swept had only ended tickets on it: work nobody is on, which the sweep exists to get moving.
     let rearmed = false
+    const nowIso = this.now()
+    const nowMs = Date.parse(nowIso)
+    const reevalWindowMs = pass.reevalMs && pass.reevalMs > 0 ? pass.reevalMs : undefined
+    const reevalDue = (thread: string, storedLastAt?: string): boolean => {
+      if (!reevalWindowMs) return false
+      const prev = pass.lastSweptAt?.(thread) ?? storedLastAt
+      return !prev || (nowMs - Date.parse(prev)) >= reevalWindowMs
+    }
+    const sweptRecently = (thread: string): boolean => {
+      if (!reevalWindowMs) return pass.cooled?.(thread, pass.day) === true
+      const prev = pass.lastSweptAt?.(thread)
+      return !!prev && (nowMs - Date.parse(prev)) < reevalWindowMs
+    }
     for (const candidate of sweepRank(pass.board)) {
       const thread = threadKey(candidate.thread)
       // A public board lists strangers' issues, and the write-access scope is what keeps one from reaching a judge,
@@ -213,7 +230,6 @@ export class Intake extends EnginePart {
       if (!this.options.scope.scope({ source: candidate.thread.source, meta: { ...candidate.meta, via: 'sweep', sweep: true } }).listened) {
         passed.push({ thread, reason: 'outOfScope' }); continue
       }
-      if (candidate.waitingOnHuman) { passed.push({ thread, reason: 'waitingOnHuman' }); continue }
       const stored = this.repo.threads.get(thread)
       // Newer than the sweep cursor is live conversation: the comment and review paths already heard it.
       if (stored?.lastAt && stored.lastAt > pass.cursor) { passed.push({ thread, reason: 'liveActivity' }); continue }
@@ -223,61 +239,76 @@ export class Intake extends EnginePart {
         passed.push({ thread, reason: 'evalInFlight' }); continue
       }
       const onThread = stored ? this.ticketsOnThread(stored) : []
-      // A person's stop withdrew the Mandate, so the thread is decided: no slot is free for it, however quiet it is.
-      if (onThread.some(ticket => mandateWithdrawn(ticket))) { passed.push({ thread, reason: 'ticketStopped' }); continue }
-      // A worker that parked itself `waiting` for a trigger, past the wake it asked for, is idle work like an issue
-      // nobody has been on: measured 2026-11-30, 19 threads sat in that state 13 to 58 h with free slots. Anything
-      // else on the thread — a worker running, work reported finished, a standing question — is not the sweep's to
-      // re-ask, and a `blocked` end is a person's to answer.
-      if (onThread.length && onThread.every(parkedWaiting)) {
+      if (onThread.some(ticket => threadMandateWithdrawn(ticket))) { passed.push({ thread, reason: 'ticketStopped' }); continue }
+      const relevant = onThread.filter(ticket => !stoppedAsDuplicate(ticket))
+      let reeval = false
+      if (relevant.length && relevant.every(parkedWaiting)) {
         if (!pass.wakePassed?.(thread)) { passed.push({ thread, reason: 'wakePending' }); continue }
-        if (pass.cooled?.(thread, pass.day)) { passed.push({ thread, reason: 'sweptToday' }); continue }
+        if (sweptRecently(thread)) { passed.push({ thread, reason: 'sweptToday' }); continue }
         // The ticket is still open, so its worker is the one to ask: a judge accept on a thread that already has an
         // open ticket is overruled, so the ask would spend the day and start nobody. The router calls it back on its
         // own account, which is what a free slot buys this thread.
-        const open = onThread.find(liveTicket)
+        const open = relevant.find(liveTicket)
         if (open) {
           if (!this.tickets.recall(open.id)) { passed.push({ thread, reason: 'parkedRefused' }); continue }
           pass.spend?.(thread, pass.day)
+          pass.markSwept?.(thread, nowIso)
           return { reasked: thread, ticketId: open.id, parked: true, passed }
         }
         // Ended with that last word: the thread is unowned work again, and the judge decides what it deserves.
         parked = true
-      } else if (onThread.some(ticket => liveTicket(ticket))) { passed.push({ thread, reason: 'liveTicket' }); continue }
-      // Every ticket on the thread has ENDED and none withdrew the Mandate: the worker finished, stalled, or died, and
-      // the issue is open and agent-ready with nobody on it. Skipped forever, that is the box's 7 `ticketEnded` rows
-      // against 13 free slots, so it is eligible now — a live worker, a pending wake, and a person's turn are all
-      // checked above and stay skipped, and the day's re-arms are bounded here so a hard issue cannot loop.
-      else if (onThread.length) {
+      } else if (relevant.some(ticket => liveTicket(ticket))) {
+        const open = relevant.find(liveTicket)!
+        const latest = open.assignments.at(-1)
+        const parkedOnPerson = latest?.state === 'ended' && latest.endedReason === 'released' && waitsForPerson(open)
+        if (!parkedOnPerson || !reevalWindowMs) { passed.push({ thread, reason: 'liveTicket' }); continue }
+        if (!reevalDue(thread, latest.report?.at ?? open.updatedAt)) { passed.push({ thread, reason: 'sweptToday' }); continue }
+        reeval = true
+      }
+      else if (relevant.length) {
         // A wake still ahead of it is somebody watching: `schedulesWake` keeps that appointment alive across the end,
         // so the wake lane, not the sweep, owns the thread until its time passes.
         if (pass.wakePassed?.(thread) === false) { passed.push({ thread, reason: 'wakePending' }); continue }
-        const bound = pass.rearmBound ?? SWEEP_REARM_BOUND
-        if ((pass.rearmUsed?.(thread, pass.day) ?? 0) >= bound) { passed.push({ thread, reason: 'rearmExhausted' }); continue }
-        rearmed = true
+        if (reevalWindowMs) {
+          if (sweptRecently(thread)) { passed.push({ thread, reason: 'sweptToday' }); continue }
+          reeval = true
+        } else {
+          const bound = pass.rearmBound ?? SWEEP_REARM_BOUND
+          if ((pass.rearmUsed?.(thread, pass.day) ?? 0) >= bound) { passed.push({ thread, reason: 'rearmExhausted' }); continue }
+          rearmed = true
+        }
       }
-      // The re-arm lane is bounded by its own counter, not the day's one ask, so it does not also spend that one.
-      if (!rearmed && pass.cooled?.(thread, pass.day)) { passed.push({ thread, reason: 'sweptToday' }); continue }
+      if (!rearmed && !reeval) {
+        if (sweptRecently(thread)) { passed.push({ thread, reason: 'sweptToday' }); continue }
+        if (reevalWindowMs && stored?.decided) {
+          if (!reevalDue(thread, stored.decided.at)) { passed.push({ thread, reason: 'sweptToday' }); continue }
+          reeval = true
+        }
+      }
+      const extraContext = pass.contextFor?.(candidate)
+      const text = extraContext ? `${candidate.text}\n\n${extraContext}` : candidate.text
+      const bucket = reevalWindowMs ? Math.floor(nowMs / reevalWindowMs) : undefined
       const trigger: Trigger = {
-        // One per issue per day, and stable across a replay of the same pass: the engine dedups ids forever. A re-arm
-        // is the day's second, third, … ask, so its id carries the attempt the engine would otherwise dedup away.
         id: rearmed
           ? `sweep:${thread}:${pass.day}:rearm:${pass.rearmUsed?.(thread, pass.day) ?? 0}`
-          : `sweep:${thread}:${pass.day}`,
+          : bucket !== undefined
+            ? `sweep:${thread}:reeval:${bucket}`
+            : `sweep:${thread}:${pass.day}`,
         source: candidate.thread.source,
         threads: [candidate.thread],
         actor: candidate.actor,
         // Pinned: a sweep trigger is the router asking, never a person speaking.
         human: false,
         at: candidate.updatedAt,
-        text: candidate.text,
+        text,
         ...(candidate.channel ? { channel: candidate.channel } : {}),
-        meta: { ...candidate.meta, via: 'sweep', sweep: true },
+        meta: { ...candidate.meta, via: 'sweep', sweep: true, ...(reeval ? { reeval: true } : {}) },
       }
       this.receive(trigger)
       if (rearmed) pass.spendRearm?.(thread, pass.day)
       else pass.spend?.(thread, pass.day)
-      this.emit('trigger.swept', { triggerId: trigger.id, threadKey: thread, passed, ...(rearmed ? { rearmed: true } : {}) })
+      pass.markSwept?.(thread, nowIso)
+      this.emit('trigger.swept', { triggerId: trigger.id, threadKey: thread, passed, ...(rearmed ? { rearmed: true } : {}), ...(reeval ? { reeval: true } : {}) })
       return { swept: thread, ...(parked ? { parked: true } : {}), ...(rearmed ? { rearmed: true } : {}), passed }
     }
     return { skipped: 'no-eligible-issue', passed }

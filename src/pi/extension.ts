@@ -122,7 +122,11 @@ export const REGRANT_KEY = 'router:regrant'
 export const SWEEP_KEY = 'router:sweep'
 /** The sweep's read position: the moment its last pass read the board up to (see `Intake.sweep`'s cursor rule). */
 export const SWEEP_CURSOR_KEY = 'router:sweep:cursor'
-/** One sweep per issue per day. The sweep is a liveness lane, not a launcher: the judge's answer is not a promise. */
+/** Per-thread timestamp of the last sweep reevaluation, so quiet open issues cycle back through the judge. */
+export const SWEEP_REEVAL_KEY = 'router:sweep:reeval'
+/** Default cadence (minutes) for periodic judge reevaluation of quiet open issues. `PI_SUPERAGENT_SWEEP_REEVAL_MINUTES`; 0 disables. */
+export const SWEEP_REEVAL_DEFAULT_MINUTES = 60
+/** One sweep per issue per day when periodic reevaluation is disabled. */
 export const SWEEP_CAP = 1
 /**
  * Re-arms per issue per day, for an issue whose tickets have all ENDED (agent-inbox board rule, 2026-12-04: "if
@@ -513,12 +517,23 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     const day = at.slice(0, 10)
     const counters = repos.kv.get<RegrantCounters>(SWEEP_KEY)
     const rearmCounters = repos.kv.get<RegrantCounters>(SWEEP_REARM_KEY)
+    const reevalAt = repos.kv.get<Record<string, string>>(SWEEP_REEVAL_KEY) ?? {}
+    const reevalMinutes = cfg.sweepReevalMinutes ?? SWEEP_REEVAL_DEFAULT_MINUTES
+    const reevalMs = reevalMinutes > 0 ? reevalMinutes * 60_000 : undefined
     const out = engine.sweepReady({
       slots: executor.capacity - executor.running,
       cursor: repos.kv.get<string>(SWEEP_CURSOR_KEY) ?? at,
       day,
       board: github.sweepBoard(),
       cooled: (thread, day) => regrantUsed(counters, thread, day) >= SWEEP_CAP,
+      ...(reevalMs ? {
+        reevalMs,
+        lastSweptAt: thread => reevalAt[thread],
+        markSwept: (thread, when) => {
+          const next = { ...reevalAt, [thread]: when }
+          repos.kv.set(SWEEP_REEVAL_KEY, next)
+        },
+      } : {}),
       // A worker parked `waiting` with a wake still ahead of it is watched; one whose wake has passed, or that never
       // got one, is idle work the pass may ask about again (agent-inbox#1127). The wake rides on its ticket, ended
       // or not — the merge that ends the ticket does not cancel the check the wake is for (#387).
@@ -1826,10 +1841,30 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       // One open ticket per thread: its messages belong to its worker. The judge once accepted a second
       // ticket on a thread whose first ticket was right there in its prompt.
       const thread = assessor.threadOf(a.evalId)
+      const candidate = assessor.candidateOf(a.evalId)
       const owner = a.kind === 'accept' && thread
         ? repos.tickets.open().find(t => t.channels.some(c => `${c.source}:${c.thread}` === thread))
         : undefined
       if (owner) {
+        const isReeval = candidate?.triggers.some(t => t.meta?.reeval === true) === true
+        const latest = owner.assignments.at(-1)
+        const parked = latest?.state === 'ended' && latest.endedReason === 'released'
+          && !executor.workers().some(w => w.ticketId === owner.id)
+        if (isReeval && parked) {
+          freshness.disturb(owner.id)
+          engine.note(owner.id, `Judge reevaluation resumed this parked ticket: ${(a.reason ?? a.note ?? 'work can proceed now').slice(0, 600)}`)
+          try { engine.retryTicket(owner.id) }
+          catch (error) {
+            log.line('warn', 'eval.reeval_resume_refused', { eval: a.evalId, thread, ticket: owner.id, error: String(error).slice(0, 200) })
+            assessor.decide(a.evalId, { kind: 'ignore', reason: { code: 'routed', values: { ticket: owner.id } } })
+            ackRefusals.delete(a.evalId)
+            return text(`ignored: ${owner.id} is not retryable`)
+          }
+          log.line('info', 'eval.reeval_resumed', { eval: a.evalId, thread, ticket: owner.id, reason: (a.reason ?? '').slice(0, 300) })
+          assessor.decide(a.evalId, { kind: 'ignore', reason: { code: 'routed', values: { ticket: owner.id } } })
+          ackRefusals.delete(a.evalId)
+          return text(`resumed ${owner.id}`)
+        }
         log.line('warn', 'eval.accept_overruled', { eval: a.evalId, thread, ticket: owner.id })
         a.kind = 'ignore' as AssessmentOutcome['kind']
         a.reason = `${thread} already has open ticket ${owner.id}; its worker gets this thread's messages`
@@ -2041,7 +2076,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     }
     for (const id of duplicateLiveTickets(repos.tickets.open(), executor.workers())) {
       log.line('warn', 'ticket.duplicate_swept', { ticket: id })
-      try { engine.stopTicket(id, 'duplicate live ticket on the same thread; the older ticket keeps the job') } catch {
+      try { engine.stopTicket(id, 'duplicate live ticket on the same thread; the older ticket keeps the job', 'duplicate') } catch {
         // A ticket that refuses to stop (already ended between the scan and here) is the outcome we wanted.
       }
     }
@@ -3650,6 +3685,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const freshnessHours = positiveNumber('PI_SUPERAGENT_FRESHNESS_REDISPATCH_HOURS', env.PI_SUPERAGENT_FRESHNESS_REDISPATCH_HOURS)
   const regrantCap = positiveNumber('PI_SUPERAGENT_REGRANT_CAP', env.PI_SUPERAGENT_REGRANT_CAP)
   const sweepEvalBound = positiveNumber('PI_SUPERAGENT_SWEEP_EVAL_BOUND', env.PI_SUPERAGENT_SWEEP_EVAL_BOUND)
+  const sweepReevalMinutes = zeroableNumber('PI_SUPERAGENT_SWEEP_REEVAL_MINUTES', env.PI_SUPERAGENT_SWEEP_REEVAL_MINUTES)
   const priorityRegrantCap = positiveNumber('PI_SUPERAGENT_PRIORITY_REGRANT_CAP', env.PI_SUPERAGENT_PRIORITY_REGRANT_CAP)
   const regrantJudgeBacklog = positiveNumber('PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG', env.PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG)
   const workerMemoryGb = positiveNumber('PI_SUPERAGENT_WORKER_MEMORY_GB', env.PI_SUPERAGENT_WORKER_MEMORY_GB)
@@ -3699,6 +3735,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(reportCap === undefined ? {} : { reportCap: Math.floor(reportCap) }),
     ...(regrantCap === undefined ? {} : { regrantCap: Math.floor(regrantCap) }),
     ...(sweepEvalBound === undefined ? {} : { sweepEvalBound: Math.floor(sweepEvalBound) }),
+    ...(sweepReevalMinutes === undefined ? {} : { sweepReevalMinutes }),
     ...(priorityRegrantCap === undefined ? {} : { priorityRegrantCap: Math.floor(priorityRegrantCap) }),
     ...(regrantJudgeBacklog === undefined ? {} : { regrantJudgeBacklog: Math.floor(regrantJudgeBacklog) }),
     workerLimits: {

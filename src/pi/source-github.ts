@@ -23,13 +23,13 @@ export interface IssueState {
   association: string
   createdAt: string
   updatedAt: string
-  /** Labels as GitHub spells them. Two are read: `PRIORITY_LABEL` ranks a slot, `HUMAN_LABEL` parks an issue. */
+  /** Labels as GitHub spells them. `PRIORITY_LABEL` ranks a slot and `paid-model=` caps a paid delegation; no label parks or gates an issue out of the judge. */
   labels?: string[]
 }
 
 /** The one label the router obeys: the operator put this issue in the next free worker slot. */
 export const PRIORITY_LABEL = 'priority:high'
-/** The board's park-on-a-person label, read by the ready sweep alone: a parked issue's next move is a human's. */
+/** Retired park label name, kept exported for callers/tests only: the sweep no longer skips issues carrying it. */
 export const HUMAN_LABEL = 'waiting-on-human'
 /** One priority launch per pass: 38 pending tickets share 4 slots, and a priority lane that takes them all is a new starvation. */
 export const PRIORITY_GRANTS_PER_POLL = 1
@@ -182,7 +182,6 @@ export class GithubSource {
       thread: { source: 'github', id: `#${issue.issue}` },
       updatedAt: issue.updatedAt,
       priority: priorityOf(issue),
-      waitingOnHuman: !!issue.labels?.includes(HUMAN_LABEL),
       actor: { source: 'github', id: issue.author },
       // Masked like every other ingest surface: a swept body is stored as the Trigger's text and reaches a worker.
       text: `${this.mask(issue.title, 'issue')}${issue.body ? `\n\n${this.mask(issue.body, 'issue').slice(0, 4000)}` : ''}`,
