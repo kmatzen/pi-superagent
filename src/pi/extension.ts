@@ -31,6 +31,7 @@ import { herdrCli, type Herdr } from './herdr.ts'
 import { HerdrWorkers } from './herdr-workers.ts'
 import { cpus, totalmem } from 'node:os'
 import { capWorkerGroup, groupLimits, installShim, limitsBrief, limitsFor, scopesWork, type GroupLimits } from './worker-limits.ts'
+import { ageOf, networkChildOfWorker, type NetworkChildProbe } from './worker-stall.ts'
 import { reportTool, type ReportOrigin } from './report-tool.ts'
 import { chainRebaseLockTool } from './stack-tool.ts'
 import { LINKS_KEY, RebaseLocks, wakeStackAbove } from './stack.ts'
@@ -250,6 +251,8 @@ export interface ExtensionDeps {
   pullTiming?: { everyMs?: number }
   /** Tests replace the copy of a patch the worker's credential could not push; production writes a git bundle. */
   patchArchive?: (request: { ticketId: string; branch: string; workspace: string }) => Promise<SavedPatch | PatchFailure>
+  /** Tests hand the blocked-turn rule a child of their own; production reads the worker's own process tree. */
+  networkChildOf?: NetworkChildProbe
 }
 
 export interface RunningRouter {
@@ -1815,6 +1818,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     },
     ...(cfg.maxConcurrent ? { maxConcurrent: cfg.maxConcurrent } : {}),
     launchBlocked: () => diskCritical,
+    networkChildOf: deps.networkChildOf ?? networkChildOfWorker,
     // The label is the operator saying "this one next", and it rides the poll's own board read: no new GitHub request.
     priorityOf: ticket => github?.isPriority(ticket.channels[0]?.thread ?? '') === true,
     priorityPerTick: PRIORITY_GRANTS_PER_POLL,
@@ -2191,12 +2195,38 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       if (executor.workers().some(w => w.ticketId === stopped.id)) continue
       engine.wake(stopped.id)
     }
+    // A turn silent while the worker's own tree sits on an `ssh` is blocked on a connection whose far side will
+    // never answer, not work: agent-inbox#1688 measured one `ssh` alive 3 h 32 m after its command answered.
+    const stalled = new Map(executor.blockedOnChild(cfg.workerStallMinutes ?? cfg.workerQuietMinutes ?? 15,
+      cfg.workerStallReportMinutes ?? 60).map(s => [s.ticketId, s]))
+    for (const [ticketId, run] of stalled) {
+      log.line('info', 'worker.stalled', {
+        ticket: ticketId, session: run.sessionId, child: run.child.comm, command: run.child.command,
+        childPid: run.child.pid, childAgeSeconds: run.child.ageSeconds,
+        quietSeconds: run.quietSeconds, stallReports: run.stallReports, said: run.due,
+      })
+      const assignment = latestAssignmentOf(ticketId)
+      if (!assignment || !run.due) continue
+      engine.report(ticketId, {
+        state: 'blocked',
+        summary: `the worker has been inside \`${run.child.command}\` for ${ageOf(run.child.ageSeconds)} with no output from it`,
+        question: 'reply here, or stop it on the panel; the work it launched on the far side is unaffected',
+      } as never)
+      sayOnThread(ticketId, `stall:${assignment.id}:${run.stallReports}`,
+        `Blocked: this ticket's worker has been inside \`${run.child.command}\` for ${ageOf(run.child.ageSeconds)} `
+        + 'with no output. A connection in that state has usually printed its result already and is holding a '
+        + 'pipe the far side will never close, so the command it launched runs on untouched. '
+        + 'Nothing is stopped: its session, tab and workspace are kept, and a report it files later still lands. '
+        + 'Reply here to steer it. On the panel, retry starts a fresh worker on the same workspace; stop ends the ticket for good.')
+    }
     // Quiet for 15 minutes: a question on the panel AND on the thread, and the worker stays bound. Silence is a long
     // command as often as a hang, and a released worker's late report is never read (2026-11-11: 6 of 10 traced
     // releases lost one, 4 `ready`). It reached the panel only until 2026-12-09: pi-superagent#234.
     for (const quiet of executor.quiet(cfg.workerQuietMinutes ?? 15)) {
       const assignment = latestAssignmentOf(quiet.ticketId)
       if (!assignment) continue
+      // `quiet()` has already spent this silent stretch, so skipping here is what stops a second comment.
+      if (stalled.has(quiet.ticketId)) continue
       const summary = `the worker sent no event for ${Math.round(quiet.quietSeconds / 60)} minutes in ${quiet.workspace}`
       engine.report(quiet.ticketId, {
         state: 'blocked', summary,
@@ -2214,6 +2244,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     for (const late of executor.overdue(cfg.workerDeadlineHours ?? 6, cfg.workerDeadlineRepeatMinutes ?? 60)) {
       const assignment = latestAssignmentOf(late.ticketId)
       if (!assignment) continue
+      // The blocked rule speaks for this run, and the deadline resumes the moment its child goes away.
+      if (stalled.has(late.ticketId)) continue
       engine.report(late.ticketId, {
         state: 'blocked',
         summary: `the worker has run ${Math.round(late.ageSeconds / 3600)} hours in ${late.workspace} without finishing`,
@@ -3678,6 +3710,8 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const workerLeaseMinutes = zeroableNumber('PI_SUPERAGENT_WORKER_LEASE_MINUTES', env.PI_SUPERAGENT_WORKER_LEASE_MINUTES)
   const deadlineHours = positiveNumber('PI_SUPERAGENT_WORKER_DEADLINE_HOURS', env.PI_SUPERAGENT_WORKER_DEADLINE_HOURS)
   const deadlineRepeatMinutes = positiveNumber('PI_SUPERAGENT_WORKER_DEADLINE_REPEAT_MINUTES', env.PI_SUPERAGENT_WORKER_DEADLINE_REPEAT_MINUTES)
+  const stallMinutes = zeroableNumber('PI_SUPERAGENT_WORKER_STALL_MINUTES', env.PI_SUPERAGENT_WORKER_STALL_MINUTES)
+  const stallReportMinutes = positiveNumber('PI_SUPERAGENT_WORKER_STALL_REPORT_MINUTES', env.PI_SUPERAGENT_WORKER_STALL_REPORT_MINUTES)
   const idleParkMinutes = positiveNumber('PI_SUPERAGENT_WORKER_IDLE_PARK_MINUTES', env.PI_SUPERAGENT_WORKER_IDLE_PARK_MINUTES)
   const wakeDefaultHours = positiveNumber('PI_SUPERAGENT_WAKE_DEFAULT_HOURS', env.PI_SUPERAGENT_WAKE_DEFAULT_HOURS)
   const spinTurns = positiveNumber('PI_SUPERAGENT_WORKER_SPIN_TURNS', env.PI_SUPERAGENT_WORKER_SPIN_TURNS)
@@ -3729,6 +3763,8 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(workerLeaseMinutes === undefined ? {} : { workerLeaseMinutes }),
     ...(deadlineHours === undefined ? {} : { workerDeadlineHours: deadlineHours }),
     ...(deadlineRepeatMinutes === undefined ? {} : { workerDeadlineRepeatMinutes: deadlineRepeatMinutes }),
+    ...(stallMinutes === undefined ? {} : { workerStallMinutes: stallMinutes }),
+    ...(stallReportMinutes === undefined ? {} : { workerStallReportMinutes: stallReportMinutes }),
     ...(idleParkMinutes === undefined ? {} : { workerIdleParkMinutes: idleParkMinutes }),
     ...(wakeDefaultHours === undefined ? {} : { wakeDefaultHours }),
     ...(spinTurns === undefined ? {} : { workerSpinTurns: Math.floor(spinTurns) }),

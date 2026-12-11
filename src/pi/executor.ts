@@ -4,6 +4,7 @@
  */
 import type { Assignment, EngineForExecutor, Ticket, TicketInput } from '../core/index.ts'
 import type { Reporter, ReportOrigin, ReportOutcome } from './report-tool.ts'
+import type { NetworkChild, NetworkChildProbe } from './worker-stall.ts'
 
 export interface WorkerSession {
   readonly sessionId: string
@@ -86,6 +87,10 @@ export interface ExecutorOptions {
   priorityPerTick?: number
   /** Which lane a launch left the queue on, said as it takes the slot, so the deployment can log why that thread won it. */
   laneWon?(ticket: Ticket, assignment: Assignment, lane: 'priority' | 'queue'): void
+  /** The network child (an `ssh` to a compute pod, a `kubectl exec`) a quiet run sits on, at least
+   *  `minAgeSeconds` old. The deployment reads the tree and the executor only asks, so a host with no tree
+   *  to read (macOS, an in-process test session) answers nothing and the ladder stays as it was. */
+  networkChildOf?: NetworkChildProbe
 }
 
 interface Launch {
@@ -110,6 +115,9 @@ interface Live {
   deadlineReportedAt: number
   /** How many times the deadline rule has spoken: the ticket notice is keyed to it, so a repeat posts. */
   deadlineReports: number
+  /** When the blocked-turn rule last spoke (0: never) and how often — the same pair `deadlineReportedAt` carries. */
+  stallReportedAt: number
+  stallReports: number
   /** When the lease took this worker's slot back (0: it never lost one). The session keeps running. */
   leasedAt: number
   /** How many times this run has been leased: the ticket notice is keyed to it, so a second lease posts. */
@@ -292,7 +300,8 @@ export class PiExecutor {
     const live: Live = {
       session, unsubscribe: () => {}, pendingRead: [], busy,
       startedAt: born, lastEventAt: born, events: 0, workspace: session.workspace ?? this.options.worktreeFor(ticket),
-      quietReported: false, deadlineReportedAt: 0, deadlineReports: 0, leasedAt: 0, leases: 0,
+      quietReported: false, deadlineReportedAt: 0, deadlineReports: 0, stallReportedAt: 0, stallReports: 0,
+      leasedAt: 0, leases: 0,
       // A worker this process adopted already has a report on the record, and a crash must not erase it: after a
       // restart the router's memory of what a worker finished lives in that record, not in this map.
       lastState: assignment.report?.state ?? '', assignmentId: assignment.id,
@@ -457,6 +466,28 @@ export class PiExecutor {
       live.leases += 1
     }
     return due.map(w => ({ ...w, leases: this.live.get(w.ticketId)?.leases ?? 0 }))
+  }
+
+  /**
+   * Runs quiet for `minutes` whose own process tree holds a network child (an `ssh` to a compute pod) at
+   * least that old: the hang of agent-inbox#1688, where one `ssh` lived 3 h 32 m after its command answered
+   * and the board said Overdue. `due` is this rule's own repeat window, for the reason `overdue` documents.
+   */
+  blockedOnChild (minutes: number, repeatMinutes = 60): Array<WorkerView & { child: NetworkChild; stallReports: number; due: boolean }> {
+    if (minutes <= 0) return []
+    const everyMs = Math.max(0, repeatMinutes) * 60_000
+    const now = Date.now()
+    const hits = this.workers()
+      .filter(w => (w.busy || w.leased) && w.quietSeconds >= minutes * 60)
+      .map(w => ({ w, child: this.options.networkChildOf?.(w.sessionId, minutes * 60) }))
+      .filter((h): h is { w: WorkerView; child: NetworkChild } => h.child !== undefined)
+    return hits.map(({ w, child }) => {
+      const live = this.live.get(w.ticketId)
+      const at = live?.stallReportedAt ?? 0
+      const due = at === 0 || now - at >= everyMs
+      if (live && due) { live.stallReportedAt = now; live.stallReports += 1 }
+      return { ...w, child, stallReports: live?.stallReports ?? 0, due }
+    })
   }
 
   /**

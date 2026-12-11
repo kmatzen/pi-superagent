@@ -65,6 +65,10 @@ export interface RouterConfig {
    * silence (pi-superagent#234). Must be positive — every beat would post on the thread.
    */
   workerDeadlineRepeatMinutes?: number
+  /** A run silent this long with a network child (an `ssh` to a compute pod) at least that old in its tree is reported blocked on it, and Overdue stands down; 0 disables. */
+  workerStallMinutes?: number
+  /** How often that blocked report repeats while the same child is still there. Default 60 min. */
+  workerStallReportMinutes?: number
   /**
    * Park a worker whose session is settled (not on a run) and quiet this long: its slot goes back to the
    * queue, its tab closes, its ticket gets a comment. Default 20 min. (agent-inbox#1085)
