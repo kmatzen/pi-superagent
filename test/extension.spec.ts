@@ -3636,7 +3636,7 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     await until(() => /judge\.stall_cleared/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')))
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/judge\.stall_cleared/)
     expect(f.running.judgeState().stalled).toBe(false)
-  })
+  }, 30000) // Its own budget: a 3 s poll plus a beat-to-beat clear does not fit the 5 s default, and the box is busy.
 
   it('a quiet board is not a stalled judge: no deliveries, no alarm', async () => {
     const f = fixture(true, undefined, undefined, undefined, { judgeStallMs: 60 })
