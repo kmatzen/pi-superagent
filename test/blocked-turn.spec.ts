@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { chmodSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -195,9 +195,9 @@ describe('the probe that reads the tree', () => {
   const linux = process.platform === 'linux'
   it.skipIf(!linux)('reads a real child that produces no output, and skips one that is not a connection', async () => {
     const dir = tmp()
-    // `/proc/<pid>/comm` is the executable's own name, so the fake ssh is a copy of sleep, not a symlink to it.
-    cpSync('/bin/sleep', join(dir, 'ssh')); chmodSync(join(dir, 'ssh'), 0o755)
-    cpSync('/bin/sleep', join(dir, 'sleepy')); chmodSync(join(dir, 'sleepy'), 0o755)
+    // `/proc/<pid>/comm` is the executable's own name, so the fake ssh is a copy of sleep (which keeps its mode), not a symlink.
+    cpSync('/bin/sleep', join(dir, 'ssh'))
+    cpSync('/bin/sleep', join(dir, 'sleepy'))
     const stuck = spawn(join(dir, 'ssh'), ['60'], { stdio: 'ignore' })
     const busy = spawn(join(dir, 'sleepy'), ['60'], { stdio: 'ignore' })
     children.push(stuck, busy)
