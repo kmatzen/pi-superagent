@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -194,14 +194,20 @@ describe('the probe that reads the tree', () => {
 
   const linux = process.platform === 'linux'
   it.skipIf(!linux)('reads a real child that produces no output, and skips one that is not a connection', async () => {
-    const dir = tmp()
+    // Under the checkout, not the temp dir: on the CI box the exec there failed and the probe read an empty cmdline.
+    const root = join(process.cwd(), 'node_modules', '.cache', 'worker-stall-tests')
+    mkdirSync(root, { recursive: true })
+    const dir = mkdtempSync(join(root, 'exec-')); dirs.push(dir)
     // `/proc/<pid>/comm` is the executable's own name, so the fake ssh is a copy of sleep (which keeps its mode), not a symlink.
     cpSync('/bin/sleep', join(dir, 'ssh'))
     cpSync('/bin/sleep', join(dir, 'sleepy'))
+    const failures: string[] = []
     const stuck = spawn(join(dir, 'ssh'), ['60'], { stdio: 'ignore' })
     const busy = spawn(join(dir, 'sleepy'), ['60'], { stdio: 'ignore' })
+    stuck.on('error', e => failures.push(String(e.message)))
     children.push(stuck, busy)
     await until(() => existsSync(join('/proc', String(stuck.pid), 'stat')))
+    expect(failures, 'the fake ssh has to be executable where it is written').toEqual([])
     const pids = [stuck.pid, busy.pid].filter((p): p is number => p !== undefined)
     const hit = networkChildrenOf(pids, 0)
     expect(hit?.comm).toBe('ssh')
