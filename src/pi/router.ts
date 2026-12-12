@@ -193,7 +193,11 @@ export interface SdkSurface {
   }>
   SessionManager: { inMemory(cwd: string): unknown }
   /** pi's documented way to add an inline extension to a session or leave discovered resources out. */
-  DefaultResourceLoader: new (options: Record<string, unknown>) => { reload(): Promise<void> }
+  DefaultResourceLoader: new (options: Record<string, unknown>) => {
+    reload(): Promise<void>
+    /** pi's own verdict on the load: `extensions` is what it took, `errors` why the rest is missing. */
+    getExtensions?(): { extensions: unknown[], errors?: Array<{ path: string, error: string }> }
+  }
   getAgentDir(): string
 }
 

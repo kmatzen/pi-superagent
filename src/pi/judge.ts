@@ -51,6 +51,9 @@ export async function openJudge(sdk: SdkSurface, options: JudgeOptions): Promise
     ...(extensionPaths.length ? { additionalExtensionPaths: extensionPaths } : {}),
   })
   await within('the judge resource loader', limit, resourceLoader.reload())
+  // Count what pi loaded, not what we named: an unloadable path still opens the session, with no provider (measured 2026-12-12).
+  const loaded = extensionPaths.length ? resourceLoader.getExtensions?.() : undefined
+  const loadedCount = loaded ? loaded.extensions.length : extensionPaths.length
   const { session } = await within('createAgentSession', limit, sdk.createAgentSession({
     cwd: options.cwd,
     sessionManager: sdk.SessionManager.inMemory(options.cwd),
@@ -59,8 +62,13 @@ export async function openJudge(sdk: SdkSurface, options: JudgeOptions): Promise
     tools: ['ticket_decide'],
     thinkingLevel: (options.thinking ?? 'low') as never,
   }))
-  options.log.line('info', 'judge.opened', { session: session.sessionId, ms: Date.now() - started, extensions: extensionPaths.length })
-  if (extensionPaths.length) options.log.line('info', 'judge.extensions', { paths: extensionPaths.join(' ') })
+  options.log.line('info', 'judge.opened', { session: session.sessionId, ms: Date.now() - started, extensions: loadedCount })
+  if (extensionPaths.length) {
+    options.log.line('info', 'judge.extensions', { paths: extensionPaths.join(' '), loaded: loadedCount })
+    for (const failure of loaded?.errors ?? []) {
+      options.log.line('error', 'judge.extension_failed', { path: failure.path, error: failure.error })
+    }
+  }
   let run: number | null = null
   let ready = false
   let wedged = false
