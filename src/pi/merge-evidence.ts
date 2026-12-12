@@ -11,6 +11,9 @@
  * puts in the pull request body, the checks at the head the merge would land, and the arming the API reports
  * back — and the report gate refuses a `ready` that cannot cite them. Every fact is a read, not a quote from
  * the worker, so the claim and the readback cannot disagree silently.
+ *
+ * No checks at the head is proven by the runner receipt when the repository's trunk has none either: 38 of the
+ * 83 repositories the bot reaches run no build (agent-inbox#1641, operator ruling 2026-12-11), unread trunk = no.
  */
 import { spawn } from 'node:child_process'
 import { parsePull } from './pulls.ts'
@@ -31,6 +34,8 @@ export interface PullEvidence {
   mergeState?: string
   /** GitHub's rollup of the head: `success`, `failure`, `pending`, or unknown when it says nothing. */
   ci: string
+  /** Whether the repository runs a build at all, read off its default branch: proof of a build's absence only. */
+  trunkCi?: 'none' | 'checks' | 'unknown'
   /** The arming, read back: the standing orders' "must be non-null", as a value. */
   autoMergeArmed: boolean
   /** The body `gh pr create` wrote: where the fleet's `Test: <command> -> <last line>` line lives. */
@@ -79,6 +84,21 @@ export async function checksState(repo: string, sha: string,
     .catch(() => undefined) as { data?: { repository?: { object?: { statusCheckRollup?: { state?: string } | null } } } } | undefined
   if (!out) return 'unknown'
   return CI_STATE[rollup(out.data?.repository?.object?.statusCheckRollup?.state)]!
+}
+
+const TRUNK_QUERY = 'query($owner:String!,$name:String!){ repository(owner:$owner,name:$name){ defaultBranchRef{ '
+  + 'target{ ... on Commit { history(first:6){ nodes { statusCheckRollup { state } } } } } } } }'
+
+/** Read the trunk, not the head: `none` at the head means both "no build here" and "not reported on it yet". */
+export async function trunkChecksState(repo: string,
+  json: (args: string[]) => Promise<unknown>): Promise<'none' | 'checks' | 'unknown'> {
+  const [owner, name] = repo.split('/')
+  const out = await json(['api', 'graphql', '-f', `query=${TRUNK_QUERY}`, `-f=owner=${owner}`, `-f=name=${name}`])
+    .catch(() => undefined) as { data?: { repository?: { defaultBranchRef?: { target?: {
+      history?: { nodes?: { statusCheckRollup?: { state?: string } | null }[] } | null } | null } | null } } | null } | undefined
+  const nodes = out?.data?.repository?.defaultBranchRef?.target?.history?.nodes
+  if (!nodes?.length) return 'unknown'
+  return nodes.some(node => node?.statusCheckRollup) ? 'checks' : 'none'
 }
 
 export interface PullEvidenceReaderOptions {
@@ -131,6 +151,10 @@ export interface EvidenceProblem {
   missing: string[]
 }
 
+/** Where the runner receipt replaces green checks (ruling 2026-12-11, agent-inbox#1641): a receipt is still required. */
+export const receiptIsTheProof = (evidence: PullEvidence, test?: { result?: string }): boolean =>
+  evidence.ci === CI_STATE.none && evidence.trunkCi === 'none' && Boolean(test?.result)
+
 /** The three facts a merge claim must cite, all of them read: a test that ran, CI green at that head, and the merge armed. */
 export function evidenceProblems(evidence: PullEvidence | undefined, url: string): EvidenceProblem | undefined {
   if (!evidence) {
@@ -147,8 +171,11 @@ export function evidenceProblems(evidence: PullEvidence | undefined, url: string
   if (evidence.mergeable === false) {
     missing.push(`GitHub says it is not mergeable (${evidence.mergeState ?? 'mergeable: false'}) — rebase it on its base`)
   }
-  if (evidence.ci !== 'success') {
-    missing.push(`its checks at head ${evidence.checksSha.slice(0, 7)} are ${evidence.ci}, not green`)
+  if (evidence.ci !== 'success' && !receiptIsTheProof(evidence, test)) {
+    missing.push(evidence.ci === CI_STATE.none
+      ? `its checks at head ${evidence.checksSha.slice(0, 7)} are ${evidence.ci} and its trunk reads \`${evidence.trunkCi ?? 'unknown'}\`: `
+        + 'where the repository runs a build the merge has to show it green — a `Test:` line proves a run, not a build'
+      : `its checks at head ${evidence.checksSha.slice(0, 7)} are ${evidence.ci}, not green`)
   }
   if (!evidence.merged && !evidence.autoMergeArmed) {
     missing.push('auto-merge is not armed and it is not merged: `gh pr merge <n> --repo <repo> --auto --squash`, '
@@ -159,7 +186,8 @@ export function evidenceProblems(evidence: PullEvidence | undefined, url: string
 
 export const MERGE_SURFACE_REFUSED = (problems: readonly EvidenceProblem[]): string =>
   `report blocked with the merge surface: this ticket's work merges, and a ready report has to cite the merge `
-  + `as GitHub reads it — a test that ran, checks green at the head, and the merge armed. Read back:\n`
+  + `as GitHub reads it — a test that ran, checks green at the head (in a repository that runs no build at all, `
+  + `the runner receipt stands in for the build), and the merge armed. Read back:\n`
   + problems.map(p => `- ${p.url}: ${p.missing.join('; ')}`).join('\n')
   + '\nNothing was reported; fix it, read it back, and call ticket_report again.'
 
@@ -191,9 +219,13 @@ export async function mergeSurfaceProblems(
 /** How the tool says what it read: the three facts, each with the read that produced it. */
 export function evidenceLines(e: PullEvidence): string[] {
   const test = testLine(e.body)
+  const proven = receiptIsTheProof(e, test)
   return [
     `test: ${test ? `${test.command}${test.result ? ` -> ${test.result}` : ''} (its body)` : 'NONE — its body has no `Test: <command> -> <last line>` line'}`,
-    `CI: ${e.ci} at head ${e.checksSha.slice(0, 7)}${e.checksSha !== e.headSha ? ` (its head has moved to ${e.headSha.slice(0, 7)} since)` : ''}`,
+    `CI: ${e.ci} at head ${e.checksSha.slice(0, 7)}${e.checksSha !== e.headSha ? ` (its head has moved to ${e.headSha.slice(0, 7)} since)` : ''}`
+      + (proven ? `, and none on the recent commits of its default branch: this repository runs no build, so the `
+        + 'test line above is the proof (operator ruling 2026-12-11, agent-inbox#1641)'
+        : e.ci === CI_STATE.none ? `, and its trunk checks read ${e.trunkCi ?? 'unknown'}` : ''),
     `merge: ${e.merged ? 'merged' : e.autoMergeArmed ? 'auto-merge armed' : 'NOT ARMED'}${e.draft ? ', draft' : ''}`
       + `${e.mergeable === undefined ? '' : `, mergeable: ${e.mergeable}${e.mergeState ? ` (${e.mergeState})` : ''}`}`,
   ]

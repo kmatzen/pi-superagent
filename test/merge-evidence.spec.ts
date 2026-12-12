@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { evidenceProblems, evidenceLines, mergeSurfaceProblems, mergeEvidenceTool, testLine, type PullEvidence } from '../src/pi/merge-evidence.ts'
+import { CI_STATE, evidenceProblems, evidenceLines, mergeSurfaceProblems, mergeEvidenceTool, testLine, trunkChecksState, type PullEvidence } from '../src/pi/merge-evidence.ts'
 
 /** A pull request as GitHub answers for it, with every field a read. */
 const pr = (over: Partial<PullEvidence> = {}): PullEvidence => ({
@@ -84,5 +84,48 @@ describe('the merge surface a ready report has to cite', () => {
   it('shows the head the checks belong to, so a green read cannot name a commit that has moved', () => {
     expect(evidenceLines(pr({ headSha: 'deadbeef99999999', checksSha: 'c0ffee1234567890' })).join('\n'))
       .toMatch(/CI: success at head c0ffee1[\s\S]*head has moved to deadbee/)
+  })
+
+  // 38 of the 83 repositories the fleet reaches report no checks at all, so green checks ask for a fact they lack (agent-inbox#1641).
+  describe('a repository that runs no build', () => {
+    const buildless = (over: Partial<PullEvidence> = {}) => pr({ ci: CI_STATE.none, trunkCi: 'none', ...over })
+
+    it('is proven by the runner receipt, and the readback says why', () => {
+      expect(evidenceProblems(buildless(), 'u'), 'no build anywhere, and a suite receipt that ran').toBeUndefined()
+      expect(evidenceLines(buildless()).join('\n'))
+        .toMatch(/CI: nowhere to be found at head c0ffee1[\s\S]*runs no build[\s\S]*agent-inbox#1641/)
+    })
+
+    it('still has to show a receipt, because the rule widens what proves and never drops the proof', () => {
+      expect(evidenceProblems(buildless({ body: 'Fix the router wake.' }), 'u')!.missing.join('; '))
+        .toMatch(/no `Test: <command> -> <last output line>` line/)
+      expect(evidenceProblems(buildless({ body: 'Test: npm test' }), 'u')!.missing.join('; '))
+        .toMatch(/names a command and no result/)
+    })
+
+    it('is not the receipt\'s case where the trunk runs a build, where the trunk is unread, or where a build is running', () => {
+      expect(evidenceProblems(buildless({ trunkCi: 'checks' }), 'u')!.missing.join('; '))
+        .toMatch(/are nowhere to be found[\s\S]*trunk reads `checks`[\s\S]*proves a run, not a build/)
+      expect(evidenceProblems(buildless({ trunkCi: 'unknown' }), 'u')!.missing.join('; '))
+        .toMatch(/trunk reads `unknown`/)
+      expect(evidenceProblems(buildless({ ci: CI_STATE.pending }), 'u')!.missing.join('; '))
+        .toMatch(/are still running, not green/)
+    })
+
+    it('names the trunk read it made, so the readback shows the proof and not a bare nowhere', () => {
+      expect(evidenceLines(buildless({ trunkCi: 'checks' })).join('\n'))
+        .toMatch(/nowhere to be found[\s\S]*trunk checks read checks/)
+    })
+  })
+
+  it('reads the trunk for a build, and calls an unreadable one unknown rather than absent', async () => {
+    const trunk = (nodes: unknown) => async () =>
+      ({ data: { repository: { defaultBranchRef: { target: { history: { nodes } } } } } } as unknown)
+    const roll = (state: string | null) => ({ statusCheckRollup: state ? { state } : null })
+    expect(await trunkChecksState('o/r', trunk([roll(null), roll(null)]))).toBe('none')
+    expect(await trunkChecksState('o/r', trunk([roll(null), roll('SUCCESS')]))).toBe('checks')
+    expect(await trunkChecksState('o/r', trunk([])), 'an empty history says nothing about a build').toBe('unknown')
+    expect(await trunkChecksState('o/r', async () => { throw new Error('gh: HTTP 404') })).toBe('unknown')
+    expect(await trunkChecksState('o/r', async () => null)).toBe('unknown')
   })
 })
