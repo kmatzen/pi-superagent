@@ -92,6 +92,8 @@ export interface RouterConfig {
    * open; past it the session is wedged, so its evals go back for a retry and its tab is reaped.
    */
   judgeReadyMs?: number
+  /** Extension paths the judge loads by name — the fleet's model-lane provider, or the judge speaks to the ingress wall. */
+  judgeExtensions?: string[]
   /** An eval the judge owes an answer to, unanswered this long, is a stalled judge (default 15 min). */
   judgeStallMs?: number
   /** How often one judge stall is repeated into the log and the board. Default 5 min. */

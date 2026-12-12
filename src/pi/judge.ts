@@ -25,6 +25,8 @@ export interface JudgeOptions {
   /** The probe failed: a prompt, and no run within `readyTimeoutMs`. */
   onUnready?: (reason: string) => void
   onActivity?: (what: 'prompt' | 'run_end' | 'settled') => void
+  /** Named paths load even under `noExtensions`, and the model lane's segment-splicing provider must be one: without it every judge turn dies at a 120.10 s ingress 504 (measured 2026-12-11). */
+  extensionPaths?: string[]
 }
 
 /** One bounded await: a promise that answers nothing must not own the judge's life. */
@@ -41,10 +43,12 @@ const within = <T>(what: string, ms: number, work: Promise<T>): Promise<T> =>
 export async function openJudge(sdk: SdkSurface, options: JudgeOptions): Promise<Judge> {
   const started = Date.now()
   const limit = options.readyTimeoutMs ?? 120_000
-  // The candidate is the whole input; discovered extensions would load this package into the judge again.
+  // Named paths load even with `noExtensions` set — the only way the judge gets the model lane's provider.
+  const extensionPaths = options.extensionPaths ?? []
   const resourceLoader = new sdk.DefaultResourceLoader({
     cwd: options.cwd, agentDir: sdk.getAgentDir(),
     noExtensions: true, noSkills: true, noContextFiles: true, noPromptTemplates: true,
+    ...(extensionPaths.length ? { additionalExtensionPaths: extensionPaths } : {}),
   })
   await within('the judge resource loader', limit, resourceLoader.reload())
   const { session } = await within('createAgentSession', limit, sdk.createAgentSession({
@@ -55,7 +59,8 @@ export async function openJudge(sdk: SdkSurface, options: JudgeOptions): Promise
     tools: ['ticket_decide'],
     thinkingLevel: (options.thinking ?? 'low') as never,
   }))
-  options.log.line('info', 'judge.opened', { session: session.sessionId, ms: Date.now() - started })
+  options.log.line('info', 'judge.opened', { session: session.sessionId, ms: Date.now() - started, extensions: extensionPaths.length })
+  if (extensionPaths.length) options.log.line('info', 'judge.extensions', { paths: extensionPaths.join(' ') })
   let run: number | null = null
   let ready = false
   let wedged = false
