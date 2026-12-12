@@ -201,7 +201,7 @@ describe('the extensions the judge speaks the model lane through', () => {
     expect(log, 'the opened line counts what loaded, not what was named').toMatch(/judge\.opened[^\n]*extensions=0/)
     expect(log).toMatch(/judge\.extensions[^\n]*loaded=0/)
     expect(log, 'the refusal is an error line naming the path, not a detail under the info line').toMatch(
-      /error[^\n]*judge\.extension_failed[^\n]*path=\S*\/opt\/relay\/relay-ext\.js[^\n]*Extension path does not exist/)
+      /ERROR[^\n]*judge\.extension_failed[^\n]*path=\S*\/opt\/relay\/relay-ext\.js[^\n]*Extension path does not exist/)
     judge.dispose()
   })
 })
