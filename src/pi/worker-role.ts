@@ -7,7 +7,7 @@ import { reportTool, type AsyncReportTool } from './report-tool.ts'
 import { chainRebaseLockTool } from './stack-tool.ts'
 import {
   checksState, mergeEvidenceTool, mergeSurfaceProblems, MERGE_SURFACE_READING, MERGE_SURFACE_REFUSED,
-  MERGE_SURFACE_UNREADABLE, pullEvidenceReader, type EvidenceProblem, type GhPull,
+  MERGE_SURFACE_UNREADABLE, pullEvidenceReader, trunkChecksState, CI_STATE, type EvidenceProblem, type GhPull,
 } from './merge-evidence.ts'
 import { openRebaseLocks } from './stack.ts'
 import { guardExtension, type ToolCallPolicy } from './workspace.ts'
@@ -233,11 +233,14 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
       const pr = await ghJson(['api', `repos/${repo}/pulls/${number}`]) as GhPull | null
       if (!pr || typeof pr.number !== 'number') return undefined
       const sha = pr.head?.sha ?? ''
+      const ci = await checksState(repo, sha, ghJson)
       return {
         repo, number, headSha: sha, checksSha: sha, merged: pr.merged === true, draft: pr.draft === true,
         ...(pr.mergeable !== undefined && pr.mergeable !== null ? { mergeable: pr.mergeable } : {}),
         ...(pr.mergeable_state ? { mergeState: pr.mergeable_state } : {}),
-        ci: await checksState(repo, sha, ghJson),
+        ci,
+        // Read the trunk only where its answer decides the verdict: a head with checks needs no second read.
+        ...(ci === CI_STATE.none ? { trunkCi: await trunkChecksState(repo, ghJson) } : {}),
         autoMergeArmed: pr.auto_merge !== undefined && pr.auto_merge !== null, body: pr.body ?? '',
       }
     },

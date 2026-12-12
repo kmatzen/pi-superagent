@@ -266,11 +266,15 @@ describe('the worker role', () => {
     body: 'Fix the router wake.\n\nTest: npm test -> 1485 passed (1485)\n', ...over,
   })
   const ROLLED = { data: { repository: { object: { statusCheckRollup: { state: 'SUCCESS' } } } } }
+  // The trunk read of a repository that runs no build: the recent commits of its default branch carry no checks.
+  const NO_BUILD = { data: { repository: { defaultBranchRef: { target: { history: {
+    nodes: [{ statusCheckRollup: null }, { statusCheckRollup: null }] } } } } } }
   const mergePane = (dir: string, pr: Record<string, unknown>, checks: unknown = ROLLED,
-    said: string[] = []) => {
+    said: string[] = [], trunk: unknown = NO_BUILD) => {
     const f = fakePi()
     const gh = async (args: string[]) => {
       if (args[0] === 'pr') { said.push(args.join(' ')); return 'auto-merge set to squash' }
+      if ((args.join(' ')).includes('defaultBranchRef')) return JSON.stringify(trunk)
       return JSON.stringify((args[1] ?? '').startsWith('repos/o/r/pulls/') ? pr : checks)
     }
     workerRole(f.pi, {
@@ -323,6 +327,27 @@ describe('the worker role', () => {
       state: 'ready', summary: 'The wake fix is in review and armed to land.', pullRequests: ['https://github.com/o/r/pull/12'],
     })
     expect(lines(join(dir, 'reports.jsonl')).at(-1)).toMatchObject({ state: 'ready' })
+  })
+
+  it('reports a merged change in a repository that runs no build, on its runner receipt', async () => {
+    const dir = tmp()
+    const f = mergePane(dir, prRow({ merged: true, auto_merge: null }))
+    const verdicts = await reportGate(f, ['https://github.com/o/r/pull/12'])
+    expect(verdicts.filter(v => v), 'no build exists to show, and the receipt records the suite that ran').toEqual([])
+    f.tools.find(t => t.name === 'ticket_report')!.execute('c1', {
+      state: 'ready', summary: 'The lane change is merged.', pullRequests: ['https://github.com/o/r/pull/12'],
+    })
+    expect(lines(join(dir, 'reports.jsonl')).at(-1)).toMatchObject({ state: 'ready' })
+  })
+
+  it('refuses the same link where its trunk runs a build, because a receipt is not a green build', async () => {
+    const TRUNK_BUILDS = { data: { repository: { defaultBranchRef: { target: { history: {
+      nodes: [{ statusCheckRollup: { state: 'SUCCESS' } }] } } } } } }
+    const blocked = await reportGate(mergePane(tmp(), prRow({ merged: true, auto_merge: null }),
+      { data: { repository: { object: { statusCheckRollup: null } } } }, [], TRUNK_BUILDS), ['https://github.com/o/r/pull/12'])
+    const block = blocked.find(v => (v as { block?: boolean } | undefined)?.block) as { reason: string } | undefined
+    expect(block, 'a repository that builds has to show it green').toBeTruthy()
+    expect(block!.reason).toMatch(/trunk reads `checks`[\s\S]*proves a run, not a build/)
   })
 
   it('asks nothing of a report that names no pull request, a ticket that does not merge, or a worker with no GitHub', async () => {
