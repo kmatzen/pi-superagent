@@ -19,8 +19,9 @@ interface FakeSession {
 }
 
 /** A judge session that answers what it is told to: `starts` = prompts that become runs (a number = a session that goes deaf). */
-function fakeSdk(over: { starts?: boolean | number; hangs?: boolean } = {}) {
+function fakeSdk(over: { starts?: boolean | number; hangs?: boolean; refusesExtensions?: boolean } = {}) {
   const sessions: FakeSession[] = []
+  const loaders: Array<Record<string, unknown>> = []
   const runs = typeof over.starts === 'number' ? over.starts : over.starts ? Number.POSITIVE_INFINITY : 0
   const sdk = {
     createAgentSession: async () => {
@@ -41,10 +42,23 @@ function fakeSdk(over: { starts?: boolean | number; hangs?: boolean } = {}) {
       return { session: session as never }
     },
     SessionManager: { inMemory: () => ({}) },
-    DefaultResourceLoader: class { async reload() {} },
+    // The fake reports pi's own verdict shape: a named path it cannot take is in `errors`, and the session opens anyway.
+    DefaultResourceLoader: class {
+      private named: string[] = []
+      constructor(options: Record<string, unknown>) {
+        loaders.push(options)
+        this.named = (options.additionalExtensionPaths as string[] | undefined) ?? []
+      }
+      async reload() {}
+      getExtensions() {
+        return over.refusesExtensions
+          ? { extensions: [], errors: this.named.map(path => ({ path, error: `Extension path does not exist: ${path}` })) }
+          : { extensions: this.named.map(path => ({ path })), errors: [] }
+      }
+    },
     getAgentDir: () => '/tmp',
   } as unknown as SdkSurface
-  return { sdk, sessions }
+  return { sdk, sessions, loaders }
 }
 
 const settle = () => new Promise<void>(resolve => setTimeout(resolve, 20))
@@ -139,5 +153,55 @@ describe('the judge readiness probe', () => {
     await new Promise(resolve => setTimeout(resolve, 60))
     expect(sessions[0]!.disposed).toBe(true)
     expect(unready, 'the probe died with the session it was watching').toEqual([])
+  })
+})
+
+describe('the extensions the judge speaks the model lane through', () => {
+  // Measured 2026-12-11: for 6h03m every judge turn died at a 120.10 s ingress 504 that workers passed, because `noExtensions` excludes the extension that splices the relay's resumable segments.
+  it('loads a named extension path while keeping discovered extensions out', async () => {
+    const dir = tmp()
+    const { sdk, loaders } = fakeSdk({ starts: true })
+    const relay = '/opt/relay/relay-ext.js'
+    const judge = await openJudge(sdk, { cwd: dir, tools: [], log: openLog(dir), extensionPaths: [relay] })
+    expect(loaders).toHaveLength(1)
+    expect(loaders[0]!.noExtensions, 'the settings set stays out, so this package never loads into its own judge').toBe(true)
+    expect(loaders[0]!.additionalExtensionPaths, 'the named path reaches the loader pi actually resolves').toEqual([relay])
+    expect(judge.ready).toBe(false)
+    judge.dispose()
+  })
+
+  it('names nothing when the operator configures nothing, and says so in the log', async () => {
+    const dir = tmp()
+    const { sdk, loaders } = fakeSdk({ starts: true })
+    const judge = await openJudge(sdk, { cwd: dir, tools: [], log: openLog(dir) })
+    expect(loaders[0]!).not.toHaveProperty('additionalExtensionPaths')
+    expect(logOf(dir), 'the opened line counts what the judge loaded').toMatch(/judge\.opened[^\n]*extensions=0/)
+    expect(logOf(dir)).not.toMatch(/judge\.extensions/)
+    judge.dispose()
+  })
+
+  it('logs every path it loaded, so a reader can tell which model lane the judge answers on', async () => {
+    const dir = tmp()
+    const { sdk } = fakeSdk({ starts: true })
+    const judge = await openJudge(sdk, { cwd: dir, tools: [], log: openLog(dir), extensionPaths: ['/opt/relay/relay-ext.js', '/opt/extra/other.js'] })
+    expect(logOf(dir)).toMatch(/judge\.extensions[^\n]*\/opt\/relay\/relay-ext.js \/opt\/extra\/other.js/)
+    expect(logOf(dir), 'the count is pi\'s, so `loaded=2` means two providers are in the session').toMatch(/judge\.extensions[^\n]*loaded=2/)
+    judge.dispose()
+  })
+
+  it('calls a named path pi refused a failure, in the log, at the level a reader alarms on', async () => {
+    // Measured against the installed sdk 2026-12-12: a path that does not exist, and one that throws on import,
+    // both come back as `getExtensions().errors` with the session opening anyway. A judge that logs the paths it
+    // was handed would advertise the model lane it is not on, which is how 6h03m of no decisions read as healthy.
+    const dir = tmp()
+    const { sdk } = fakeSdk({ starts: true, refusesExtensions: true })
+    const relay = '/opt/relay/relay-ext.js'
+    const judge = await openJudge(sdk, { cwd: dir, tools: [], log: openLog(dir), extensionPaths: [relay] })
+    const log = logOf(dir)
+    expect(log, 'the opened line counts what loaded, not what was named').toMatch(/judge\.opened[^\n]*extensions=0/)
+    expect(log).toMatch(/judge\.extensions[^\n]*loaded=0/)
+    expect(log, 'the refusal is an error line naming the path, not a detail under the info line').toMatch(
+      /ERROR[^\n]*judge\.extension_failed[^\n]*path=\S*\/opt\/relay\/relay-ext\.js[^\n]*Extension path does not exist/)
+    judge.dispose()
   })
 })
