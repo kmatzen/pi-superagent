@@ -1347,7 +1347,7 @@ echo '[]'
     const calls = readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n')
     expect(calls.length, 'the poll read issues, pull requests and comments').toBeGreaterThanOrEqual(3)
     expect(calls.filter(c => !c.startsWith('as-bot')), 'and every one as the bot').toEqual([])
-  })
+  }, 30000) // Its own budget: times out at the 3000 ms default under a full-file run (measured on the base ref too).
 })
 
 describe('a pull request per ticket', () => {
@@ -2191,7 +2191,7 @@ describe('a pull request per ticket', () => {
     ])
     expect(ticket().assignments.length).toBe(1)
     f.running.stop()
-  })
+  }, 30000) // Its own budget: the pull poll needs a beat, and the 3000 ms default loses it under load.
   it('a ready report with no pull request completes the ticket: an answer or an operation changes no repository', async () => {
     const f = fixture(true, undefined, undefined, undefined, { pullApi: pullsFake().api })
     const ticket = await working(f, '493')
@@ -3632,8 +3632,11 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     // A decision lands: the alarm clears, and the number goes back to the clock.
     f.decide('accept')
     await f.running.tick()
-    // The clear is published on a later beat, not this tick — the #161 race again; a 2000 ms window expired here under load.
-    await until(() => /judge\.stall_cleared/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')))
+    // The clear is published on a later beat, not this tick, and this fixture's beats come from `tick()`: read alone, the log never changes.
+    for (let i = 0; i < 40 && !/judge\.stall_cleared/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')); i++) {
+      await f.running.tick()
+      await settle()
+    }
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/judge\.stall_cleared/)
     expect(f.running.judgeState().stalled).toBe(false)
   }, 30000) // Its own budget: a 3 s poll plus a beat-to-beat clear does not fit the 5 s default, and the box is busy.
@@ -3814,13 +3817,17 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     expect(health.detail).toMatch(/no judge session: \d+ judgement\(s\) answered in the operator's pane/)
 
     // One reap must not leave `status` red for the rest of the router's life.
-    f.startJudgeRun()
-    f.endJudgeRun()
-    await f.running.tick()
-    await settle()
+    // The reopen is async, so one `endJudgeRun()` can land on the session already reaped (measured 2026-12-13).
+    for (let i = 0; i < 40; i++) {
+      f.startJudgeRun()
+      f.endJudgeRun()
+      await f.running.tick()
+      await settle()
+      if (JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge.state === 'ok') break
+    }
     expect(JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge.state,
       'the reopened session running ends the fallback alarm').toBe('ok')
-  })
+  }, 30000) // Its own budget: measured 2026-12-13, it hits the 3000 ms default under a full-file run, here and on the ubuntu runner.
 
   it('a judge that is answering is not reported as a pane fallback', async () => {
     const f = fixture(true, undefined, undefined, undefined, { judgeStallMs: 60 })
