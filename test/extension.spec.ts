@@ -3632,8 +3632,8 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     // A decision lands: the alarm clears, and the number goes back to the clock.
     f.decide('accept')
     await f.running.tick()
-    // The clear is published on a later beat, not this tick — the #161 race again; a 2000 ms window expired here under load.
-    await until(() => /judge\.stall_cleared/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')))
+    // Published on a later beat, not this tick (#161). The 5 s default expired on the 4-core CI runner twice on 2026-12-13 (49067819433 here, 49049790137 on `main`): its engine.log stops at tick 168, 1.2 s after router.start, so the 5 ms beat starved ~15 s and the clear's beat never arrived in the window.
+    await until(() => /judge\.stall_cleared/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')), 20_000)
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/judge\.stall_cleared/)
     expect(f.running.judgeState().stalled).toBe(false)
   }, 30000) // Its own budget: a 3 s poll plus a beat-to-beat clear does not fit the 5 s default, and the box is busy.
