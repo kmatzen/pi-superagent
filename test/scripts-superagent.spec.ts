@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createServer, type AddressInfo } from 'node:net'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { installPilot } from './pilot.js'
 
 const dirs: string[] = []
 const SCRIPT = join(import.meta.dirname, '..', 'scripts', 'superagent')
@@ -36,8 +37,7 @@ let state: string, herdrDir: string
 // Pilot: a copy of the shell at a path named `pi`, the process the engine probe names; without it every `started()`
 // is a tab with no engine (code 2). Not /bin/sleep: ubuntu-latest's is the multi-call uutils binary, dead at `pi 600`.
 const pilotDir = mkdtempSync(join(tmpdir(), 'pi-sa-pilot-'))
-const PILOT = join(pilotDir, 'pi')
-copyFileSync('/bin/bash', PILOT)
+const PILOT = installPilot(join(pilotDir, 'pi'))
 // Every run of this file takes its env through here, so a case that needs its own setting says so in one
 // place — and so the guard's cases can run the same command from a binary of their choosing.
 const envFor = (extra: Record<string, string> = {}) => ({
