@@ -3638,6 +3638,70 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     expect(f.running.judgeState().stalled).toBe(false)
   }, 30000) // Its own budget: a 3 s poll plus a beat-to-beat clear does not fit the 5 s default, and the box is busy.
 
+  // Measured 2026-12-11: 294 runs ended with no decision and 0 decisions in 6h03m, health read `ok`, because a turn the gateway kills still fires agent_end.
+  it('a run that ends with no decision is a failure, and three of them reap the judge', async () => {
+    const f = fixture(true)
+    f.addComment('950', 'octocat', 'rotate the staging keys tonight')
+    await f.running.tick()
+    await settle()
+    f.startJudgeRun(); f.endJudgeRun()
+    await settle()
+    expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/judge\.run_without_decision consecutive=1/)
+    expect(f.running.judgeState(), 'the counters a person reads without ssh').toMatchObject({ noDecision: 1, consecutiveNoDecision: 1 })
+    f.startJudgeRun(); f.endJudgeRun(); await settle()
+    f.startJudgeRun(); f.endJudgeRun(); await settle()
+    expect(readFileSync(join(f.dir, 'engine.log'), 'utf8'))
+      .toMatch(/judge\.reaped.*reason="3 consecutive runs ended with no decision"/)
+    expect(f.judge.disposed, 'the session that answers and decides nothing is closed, not fed').toBe(true)
+    const g = fixture(true)
+    g.addComment('953', 'octocat', 'rotate the other staging keys')
+    await g.running.tick()
+    await settle()
+    g.startJudgeRun()
+    g.decide('accept')
+    g.endJudgeRun()
+    await settle()
+    expect(g.running.judgeState().consecutiveNoDecision, 'a deciding run is not counted').toBe(0)
+    expect(readFileSync(join(g.dir, 'engine.log'), 'utf8')).not.toMatch(/judge\.run_without_decision/)
+  })
+
+  it('runs that end with no decision are counted, reaped, and named in the alarm', async () => {
+    const f = fixture(true, undefined, undefined, undefined, { judgeStallMs: 250, judgeStallReportMs: 200 })
+    f.addComment('951', 'octocat', 'rotate the staging keys tonight')
+    await f.running.tick()
+    await settle()
+    for (let i = 0; i < 3; i++) { f.startJudgeRun(); f.endJudgeRun(); await settle() }
+    await until(() => /judge\.stalled/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')), 3000)
+    const health = JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge
+    expect(health.state, 'a lane that runs and decides nothing is not ok').toBe('error')
+    expect(health.noDecision).toBeGreaterThanOrEqual(3)
+    expect(health.wedged, 'a killed turn leaves no wedge behind, which is why the old signals slept').toBe(false)
+    expect(f.created[0]!.body, 'the alert names the runs that are not proof').toMatch(/Runs that ended with no decision: \d+, \d+ in a row/)
+    expect(/judge\.stalled[^\n]*noDecision=\d+ consecutiveNoDecision=\d+ streakSec=\d+/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')),
+      'the stalled line carries the streak, not only the runs')
+      .toBe(true)
+  }, 30000)
+
+  it('the decision clock comes from the store, so a restart cannot report a fresh decision', async () => {
+    const f = fixture(true)
+    f.addComment('952', 'octocat', 'rotate the staging keys tonight')
+    await f.running.tick()
+    await settle()
+    f.decide('accept')
+    const kv = new SqliteRepositories(`${f.dir}/tickets.db`).kv
+    expect(kv.get<{ at: string; kind: string }>('router:judge-last-decision')?.kind, 'the decision is recorded to outlive the process').toBe('accept')
+    kv.set('router:judge-last-decision', { at: '2026-12-11T18:12:06.000Z', kind: 'accept' })
+    f.running.stop()
+    // The 20:43Z scheduled restart of 2026-12-11 published `lastDecisionAgeSec: 90` beside a four-hour drought.
+    const g = fixture(true, undefined, f.dir, undefined, { panelPort: 0 })
+    await g.running.tick()
+    await settle()
+    expect(g.running.judgeState().decisionClockCarried).toBe(true)
+    expect(Date.parse(String(g.running.judgeState().lastDecisionAt)), 'the age is the store\'s, not the process\'s')
+      .toBe(Date.parse('2026-12-11T18:12:06.000Z'))
+    g.running.stop()
+  })
+
   it('a quiet board is not a stalled judge: no deliveries, no alarm', async () => {
     const f = fixture(true, undefined, undefined, undefined, { judgeStallMs: 60 })
     await f.running.tick()
