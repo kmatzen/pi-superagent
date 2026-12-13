@@ -205,6 +205,15 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
       return error instanceof Error ? error.message : String(error)
     }
   }
+  /** Answer one named eval, by id: `decide` answers the last-delivered prompt, which is not every eval owed. */
+  const decideEval = (evalId: string, kind: 'accept' | 'ignore' = 'accept') => {
+    try {
+      invoke0(pi, 'ticket_decide', { evalId, kind, reason: 'the operator asked', title: 'Ship tonight', scope: 'the named change', acknowledgement: 'on it' })
+      return ''
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error)
+    }
+  }
   const settleJudge = () => { for (const l of judgeListeners) l({ type: 'agent_settled' }) }
   /** The probe's answer: this session takes a prompt and turns it into a run. */
   const startJudgeRun = () => { for (const l of judgeListeners) l({ type: 'agent_start' }) }
@@ -212,7 +221,7 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
   const endJudgeRun = () => { for (const l of judgeListeners) l({ type: 'agent_end' }) }
   // The Session's own events, so a test can die one: the pane closes, the process exits, a restart adopts a ticket whose session is gone.
   const events = (i = 0) => workers[i]!.events
-  return { dir, feed, addComment, receipts, config, pi, running, workers, judge, judgeSessions, events, loaders, settleJudge, startJudgeRun, endJudgeRun, sdk, accept, decide, closes, calls, trackers, created }
+  return { dir, feed, addComment, receipts, config, pi, running, workers, judge, judgeSessions, events, loaders, settleJudge, startJudgeRun, endJudgeRun, sdk, accept, decide, decideEval, closes, calls, trackers, created }
 }
 
 describe('the router extension', () => {
@@ -3632,8 +3641,11 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     // A decision lands: the alarm clears, and the number goes back to the clock.
     f.decide('accept')
     await f.running.tick()
-    // The clear is published on a later beat, not this tick, and this fixture's beats come from `tick()`: read alone, the log never changes.
+    // Two comments are two evals, and the alarm clears when both are answered: one `decide` covers the last-delivered
+    // prompt, and `tick()` is this fixture's only beat, so the clear needs both, not a longer poll of the same file.
     for (let i = 0; i < 40 && !/judge\.stall_cleared/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')); i++) {
+      const owed = f.running.assessor.inFlightEval
+      if (owed) f.decideEval(owed)
       await f.running.tick()
       await settle()
     }
