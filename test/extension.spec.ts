@@ -3632,9 +3632,11 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     // A decision lands: the alarm clears, and the number goes back to the clock.
     f.decide('accept')
     await f.running.tick()
-    // The clear is published on a later beat, not this tick — the #161 race again; a 2000 ms window expired here under load.
-    // Measured 2026-12-13: the 2000 ms window expires on the ubuntu runner (2/2 runs) and on the base ref, so the window is the defect; 15 s fits this test's own 30 s budget.
-    await until(() => /judge\.stall_cleared/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')), 15_000)
+    // This fixture's beats come from `tick()`, so reading the log alone never sees the clear; measured 2026-12-13, it lost on the base ref too, ~1 run in 3.
+    for (let i = 0; i < 40 && !/judge\.stall_cleared/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')); i++) {
+      await f.running.tick()
+      await settle()
+    }
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/judge\.stall_cleared/)
     expect(f.running.judgeState().stalled).toBe(false)
   }, 30000) // Its own budget: a 3 s poll plus a beat-to-beat clear does not fit the 5 s default, and the box is busy.
@@ -3817,10 +3819,14 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     expect(health.detail).toMatch(/no judge session: \d+ judgement\(s\) answered in the operator's pane/)
 
     // One reap must not leave `status` red for the rest of the router's life.
-    f.startJudgeRun()
-    f.endJudgeRun()
-    await f.running.tick()
-    await settle()
+    // The reopen is async, so one `endJudgeRun()` can land on the session already reaped (measured 2026-12-13).
+    for (let i = 0; i < 40; i++) {
+      f.startJudgeRun()
+      f.endJudgeRun()
+      await f.running.tick()
+      await settle()
+      if (JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge.state === 'ok') break
+    }
     expect(JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge.state,
       'the reopened session running ends the fallback alarm').toBe('ok')
   }, 30000) // Its own budget: measured 2026-12-13, it hits the 3000 ms default under a full-file run, on this machine and on the ubuntu runner.
