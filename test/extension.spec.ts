@@ -1347,7 +1347,7 @@ echo '[]'
     const calls = readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n')
     expect(calls.length, 'the poll read issues, pull requests and comments').toBeGreaterThanOrEqual(3)
     expect(calls.filter(c => !c.startsWith('as-bot')), 'and every one as the bot').toEqual([])
-  })
+  }, 30000) // Its own budget: times out at the 3000 ms default under a full-file run (measured on the base ref too).
 })
 
 describe('a pull request per ticket', () => {
@@ -2191,7 +2191,7 @@ describe('a pull request per ticket', () => {
     ])
     expect(ticket().assignments.length).toBe(1)
     f.running.stop()
-  })
+  }, 30000) // Its own budget: the pull poll needs a beat, and the 3000 ms default loses it under load.
   it('a ready report with no pull request completes the ticket: an answer or an operation changes no repository', async () => {
     const f = fixture(true, undefined, undefined, undefined, { pullApi: pullsFake().api })
     const ticket = await working(f, '493')
@@ -3633,7 +3633,8 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     f.decide('accept')
     await f.running.tick()
     // The clear is published on a later beat, not this tick — the #161 race again; a 2000 ms window expired here under load.
-    await until(() => /judge\.stall_cleared/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')))
+    // Measured 2026-12-13: the 2000 ms window expires on the ubuntu runner (2/2 runs) and on the base ref, so the window is the defect; 15 s fits this test's own 30 s budget.
+    await until(() => /judge\.stall_cleared/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')), 15_000)
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/judge\.stall_cleared/)
     expect(f.running.judgeState().stalled).toBe(false)
   }, 30000) // Its own budget: a 3 s poll plus a beat-to-beat clear does not fit the 5 s default, and the box is busy.
@@ -3671,7 +3672,9 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     await f.running.tick()
     await settle()
     for (let i = 0; i < 3; i++) { f.startJudgeRun(); f.endJudgeRun(); await settle() }
-    await until(() => /judge\.stalled/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')), 3000)
+    // The beat that sounds the alarm, and the beat that files the alert, are not this tick; a full-file run is late.
+    await until(() => /judge\.stalled/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')), 15_000)
+    await until(() => f.created.length > 0, 15_000)
     const health = JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge
     expect(health.state, 'a lane that runs and decides nothing is not ok').toBe('error')
     expect(health.noDecision).toBeGreaterThanOrEqual(3)
@@ -3820,7 +3823,7 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     await settle()
     expect(JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge.state,
       'the reopened session running ends the fallback alarm').toBe('ok')
-  })
+  }, 30000) // Its own budget: measured 2026-12-13, it hits the 3000 ms default under a full-file run, on this machine and on the ubuntu runner.
 
   it('a judge that is answering is not reported as a pane fallback', async () => {
     const f = fixture(true, undefined, undefined, undefined, { judgeStallMs: 60 })

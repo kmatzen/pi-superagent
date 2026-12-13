@@ -2739,7 +2739,10 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     // since — alarmed in the tick a quiet board's first new eval arrived, 44 s before the judge answered it.
     // The streak is the other half, and immune to that: on 2026-12-11 every eval was released by its own deadline, so `unansweredMs` sat at 0 and this slept 6h03m.
     const streakMs = noDecisionStreakSince ? now - noDecisionStreakSince : 0
-    const stalled = !paused && (unansweredMs > judgeStallMs || streakMs > judgeStallMs)
+    // The streak alarms only past the bound that proves the lane is deaf (the reap's own count), so one slow turn
+    // cannot sound it: on 2026-12-11 the count was 267, and #1281's fresh eval is one.
+    const stalled = !paused && (unansweredMs > judgeStallMs
+      || (consecutiveNoDecision >= JUDGE_REOPENS && streakMs > judgeStallMs))
     if (!stalled) {
       if (judgeStallAt) log.line('info', 'judge.stall_cleared', { afterMs: now - judgeStallAt, kind: lastDecisionKind })
       judgeStallAt = 0
