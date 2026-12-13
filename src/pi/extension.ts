@@ -598,17 +598,25 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   const evalThreadOf = (body: string): string => /\nThread (\S+)/.exec(body)?.[1] ?? ''
   // The numbers the 47-minute wedge on 2026-11-25 was read from by hand afterwards (agent-inbox#1022): 182
   // prompts, 80 runs, 69 settles, and no line in the trail that said "nothing has decided for 47 minutes".
-  const judgeStats = { prompts: 0, runs: 0, settled: 0, noDecision: 0 }
-  /** Runs that ended with no decision, in a row, and when the streak began: 2026-12-11's 6h03m drought was 294 of these against 0 decisions. */
+  // `turnsFailed` is the verdict on a turn; `noDecision` is the same count under the name health.json published first.
+  const judgeStats = { prompts: 0, absorbed: 0, runs: 0, settled: 0, turnsFailed: 0, noDecision: 0 }
+  /** pi's event names are not the counter names: this is the one mapping, so a new event cannot be silently uncounted. */
+  const ACTIVITY_KEY = { prompt: 'prompts', absorbed: 'absorbed', run_end: 'runs', settled: 'settled' } as const
+  /** Turns that ended with no decision, in a row, and when the streak began: 2026-12-11's 6h03m drought was 294 of these against 0 decisions. */
   let consecutiveNoDecision = 0
   let noDecisionStreakSince = 0
-  let decisionsSeen = 0
-  let decisionsAtPrompt = 0
-  /** Persisted because the 2026-12-11 20:43Z restart reset the clock to boot, and health read `lastDecisionAgeSec: 90` beside a 4h drought. */
+  /** The last decision the engine recorded, and the evals delivered since. Together they are the stall. */
+  // Persisted because the 2026-12-11 20:43Z restart reset the clock to boot, and health read `lastDecisionAgeSec: 90` beside a 4h drought.
   const DECISION_CLOCK_KEY = 'router:judge-last-decision'
   const carriedDecision = repos.kv.get<{ at: string; kind: string }>(DECISION_CLOCK_KEY)
   let lastDecisionAt = carriedDecision ? (Date.parse(carriedDecision.at) || Date.now()) : Date.now()
   let lastDecisionKind = carriedDecision?.kind ?? ''
+  /** The last judgement the judge ANSWERED, persisted, so a restart does not restart its age. */
+  const LAST_DECISION_KEY = 'router:last-decision'
+  // An eval closed `unavailable` is the engine tidying a row, not triage answering: it stamped the clock through the 6h03m silence while health read `ok`.
+  const storedDecision = repos.kv.get<{ at: string; kind: string }>(LAST_DECISION_KEY)
+  let lastAnswerAt = storedDecision ? Date.parse(storedDecision.at) : 0
+  let lastAnswerKind = storedDecision?.kind ?? ''
   let deliveriesSinceDecision = 0
   /** Judgements the operator's pane answered with no judge open, and when that began. A pane decides in a minute,
    *  so it leaves no eval owed for `judgeStallMs` — the only condition that reopened a judge (agent-inbox#1390). */
@@ -640,25 +648,29 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         cwd: cfg.dataDir, tools: [decideTool], ...(cfg.judgeThinking ? { thinking: cfg.judgeThinking } : {}), log,
         ...(cfg.judgeReadyMs ? { readyTimeoutMs: cfg.judgeReadyMs } : {}),
         ...(cfg.judgeExtensions?.length ? { extensionPaths: cfg.judgeExtensions } : {}),
-        // A session that takes a prompt and starts no run answers nothing: feed it nothing, hand its evals back,
-        // and let the next judge be asked. This is the wedge of 2026-11-25, which nothing noticed for 47 minutes.
+        ...(cfg.judgeRetries === undefined ? {} : { maxRetries: cfg.judgeRetries }),
+        ...(cfg.judgeRetryDelayMs === undefined ? {} : { retryDelayMs: cfg.judgeRetryDelayMs }),
+        ...(cfg.judgeSettleGraceMs === undefined ? {} : { settleGraceMs: cfg.judgeSettleGraceMs }),
+        // A session that takes a prompt and starts no run answers nothing: feed it nothing, hand its evals back (#1022).
         onUnready: reason => reapJudge(reason),
-        onActivity: what => {
-          judgeStats[what === 'prompt' ? 'prompts' : what === 'run_end' ? 'runs' : 'settled'] += 1
-          if (what === 'prompt') decisionsAtPrompt = decisionsSeen
-          if (what !== 'run_end') return
-          // Any run proves a session is answering, which is what the pane-fallback alarm is about.
-          paneFallbackSince = 0
-          // Only a run that decided refills the allowance: on 2026-12-11 it stayed whole for 6h03m while the lane answered nothing.
-          if (decisionsSeen > decisionsAtPrompt) {
-            judgeReopens = 0; reopenSaid = false
+        onActivity: what => { judgeStats[ACTIVITY_KEY[what]] += 1 },
+        // `agent_end` was the proof the judge works, and a turn the gateway cuts fires `agent_end` and never settles: proof is a turn that settled and decided (#239).
+        onTurn: turn => {
+          if (turn.decided && turn.settled) {
+            // Only a turn that decided refills the allowance: on 2026-12-11 it stayed whole for 6h03m while the lane answered nothing.
+            judgeReopens = 0; reopenSaid = false; paneFallbackSince = 0
             consecutiveNoDecision = 0; noDecisionStreakSince = 0
             return
           }
-          judgeStats.noDecision += 1
+          judgeStats.turnsFailed += 1; judgeStats.noDecision += 1
           consecutiveNoDecision += 1
           noDecisionStreakSince ||= Date.now() // measured from the streak's first failure, so set once
-          log.line('warn', 'judge.run_without_decision', { consecutive: consecutiveNoDecision, runs: judgeStats.runs, eval: assessor.inFlightEval ?? '' })
+          log.line('warn', 'judge.turn_failed', {
+            ms: turn.ms, settled: turn.settled, code: turn.failure?.code ?? '',
+            reason: !turn.settled ? 'no agent_settled' : 'no ticket_decide',
+            turnsFailed: judgeStats.turnsFailed, consecutive: consecutiveNoDecision,
+            eval: assessor.inFlightEval ?? '', judgeReopens,
+          })
           // The reap is the release path: it hands the in-flight eval and the queue back, and the deadline requeues them.
           if (consecutiveNoDecision >= JUDGE_REOPENS) reapJudge(`${consecutiveNoDecision} consecutive runs ended with no decision`)
         },
@@ -726,11 +738,15 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     lastDecisionAt = Date.now()
     lastDecisionKind = kind
     deliveriesSinceDecision = 0
-    decisionsSeen += 1
     // The streak measures the absence of decisions, so any decision ends it, whoever answered.
     consecutiveNoDecision = 0
     noDecisionStreakSince = 0
     repos.kv.set(DECISION_CLOCK_KEY, { at: new Date(lastDecisionAt).toISOString(), kind })
+    if (kind === 'unavailable') return
+    lastAnswerAt = Date.now()
+    lastAnswerKind = kind
+    // Persisted: a restart reset the age to zero, and the first stall window after every restart was blind.
+    repos.kv.set(LAST_DECISION_KEY, { at: new Date(lastAnswerAt).toISOString(), kind })
   }
   /** The Evals the engine still waits on, and the age of the oldest: the clock a judge stall belongs on. */
   const unansweredEvals = (now: number): { ageMs: number; count: number } => {
@@ -751,7 +767,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     session: judge?.sessionId ?? '',
     ready: judge?.ready === true,
     wedged: judge?.wedged === true,
-    prompts: judgeStats.prompts, runs: judgeStats.runs, settled: judgeStats.settled, noDecision: judgeStats.noDecision,
+    prompts: judgeStats.prompts, absorbed: judgeStats.absorbed, runs: judgeStats.runs, settled: judgeStats.settled,
+    noDecision: judgeStats.noDecision,
     consecutiveNoDecision,
     noDecisionAgeSec: noDecisionStreakSince ? Math.max(0, Math.round((Date.now() - noDecisionStreakSince) / 1000)) : 0,
     decisionClockCarried: !!carriedDecision,
@@ -760,6 +777,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     paneFallbackAgeSec: paneFallbackSince ? Math.max(0, Math.round((Date.now() - paneFallbackSince) / 1000)) : 0,
     lastDecisionAt: new Date(lastDecisionAt).toISOString(),
     lastDecisionAgeSec: Math.max(0, Math.round((Date.now() - lastDecisionAt) / 1000)),
+    lastAnswerAt: lastAnswerAt ? new Date(lastAnswerAt).toISOString() : '',
+    lastAnswerKind,
     deliveriesSinceDecision,
     ...unansweredFields(),
     stalled: judgeStallAt > 0,
@@ -2695,9 +2714,13 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   /** The clock the engine stamps its Evals with, which is the only one their ages can be measured against. */
   const engineNowMs = (): number => Date.parse(deps.now ? deps.now() : new Date().toISOString())
   /** The same measurement the alarm reads, published to the panel, `/api/state` and health.json. */
-  const unansweredFields = (): { unanswered: number; unansweredAgeSec: number } => {
+  const unansweredFields = (): { unanswered: number; unansweredAgeSec: number; lastAnswerAgeSec: number; turnsFailed: number } => {
     const { ageMs, count } = unansweredEvals(engineNowMs())
-    return { unanswered: count, unansweredAgeSec: Math.max(0, Math.round(ageMs / 1000)) }
+    return {
+      unanswered: count, unansweredAgeSec: Math.max(0, Math.round(ageMs / 1000)),
+      lastAnswerAgeSec: lastAnswerAt ? Math.max(0, Math.round((Date.now() - lastAnswerAt) / 1000)) : -1,
+      turnsFailed: judgeStats.turnsFailed,
+    }
   }
   /** When the current stall began, 0 while the judge is deciding. */
   let judgeStallAt = 0
@@ -2715,6 +2738,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       `**The judge has decided nothing for ${Math.round(ageSec / 60)} minutes**, and ${s.unanswered} eval(s) are still waiting for its answer.`,
       '',
       `- Last decision: \`${s.lastDecisionAt}\` (${lastDecisionKind || 'none since boot'}), ${s.lastDecisionAgeSec}s ago.`,
+      `- Last judgement the judge ANSWERED: \`${s.lastAnswerAt || 'none'}\` (${lastAnswerKind || 'none'}), ${s.lastAnswerAgeSec}s ago.`,
       `- Prompts fed to the judge: ${s.prompts}, runs that ended: ${s.runs}, turns that settled: ${s.settled}, queued: ${s.queued}.`,
       `- Runs that ended with no decision: ${s.noDecision}, ${s.consecutiveNoDecision} in a row, ${s.noDecisionAgeSec}s since the streak began. A turn the model lane kills still answers run_end, which is why the runs above are not proof.`,
       `- Judge session \`${s.session || 'none'}\`: ready=${s.ready}, wedged=${s.wedged}.`,
@@ -2737,9 +2761,13 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     const { ageMs: unansweredMs, count: unanswered } = unansweredEvals(engineNowMs())
     // Measured 2026-11-30 (#1281): the old rule — last decision older than the threshold, and something delivered
     // since — alarmed in the tick a quiet board's first new eval arrived, 44 s before the judge answered it.
-    // The streak is the other half, and immune to that: on 2026-12-11 every eval was released by its own deadline, so `unansweredMs` sat at 0 and this slept 6h03m.
+    // The streak is the second clock, and immune to that: on 2026-12-11 every eval was released by its own deadline, so `unansweredMs` sat at 0 and this slept 6h03m.
     const streakMs = noDecisionStreakSince ? now - noDecisionStreakSince : 0
-    const stalled = !paused && (unansweredMs > judgeStallMs || streakMs > judgeStallMs)
+    // The third is the age of the last judgement ANSWERED. The answered clock grants the eval its readiness grace first: the age of the last answer alone is the #1281 false alarm.
+    const answerMs = lastAnswerAt ? now - lastAnswerAt : 0
+    const owed = cfg.judgeReadyMs ?? 120_000
+    const stalled = !paused && (unansweredMs > judgeStallMs || streakMs > judgeStallMs
+      || (unanswered > 0 && answerMs > judgeStallMs && unansweredMs > owed))
     if (!stalled) {
       if (judgeStallAt) log.line('info', 'judge.stall_cleared', { afterMs: now - judgeStallAt, kind: lastDecisionKind })
       judgeStallAt = 0
@@ -2763,12 +2791,17 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       alertStall(Math.max(ageSec, Math.round(streakMs / 1000)))
     } else if (now - lastJudgeReport < judgeStallReportMs) return
     const s = judgeState()
-    const detail = streakMs > unansweredMs
-      ? `${s.consecutiveNoDecision} run(s) ended with no decision for ${Math.round(streakMs / 60_000)} min`
-      : `no answer for ${Math.round(unansweredMs / 60_000)} min on ${unanswered} eval(s) the judge owes`
+    const alarmByStreak = streakMs > unansweredMs
+    const alarmByAnswer = unansweredMs <= judgeStallMs && !alarmByStreak
+    const detail = unansweredMs > judgeStallMs
+      ? `no answer for ${Math.round(unansweredMs / 60_000)} min on ${unanswered} eval(s) the judge owes`
+      : alarmByStreak
+        ? `${s.consecutiveNoDecision} run(s) ended with no decision for ${Math.round(streakMs / 60_000)} min`
+        : `no judgement answered for ${Math.round(answerMs / 60_000)} min (last one ${lastAnswerKind}), on ${unanswered} eval(s) the judge owes`
     log.line('error', 'judge.stalled', {
       ageSec, thresholdSec: Math.round(judgeStallMs / 1000), detail,
       unansweredSec: Math.round(unansweredMs / 1000), unanswered,
+      lastAnswerSec: Math.round(answerMs / 1000), lastAnswerKind,
       prompts: s.prompts, runs: s.runs, settled: s.settled, queued: s.queued,
       noDecision: s.noDecision, consecutiveNoDecision, streakSec: Math.round(streakMs / 1000),
       session: s.session, ready: s.ready, wedged: s.wedged,
@@ -2780,7 +2813,10 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       noDecision: s.noDecision, consecutiveNoDecision, paneFallbacks, ...unansweredFields() }
     // Recover before waking a person: the reaped session's evals go back, and a session that answers is opened.
     if (first) {
-      if (judge) reapJudge(`no answer for ${Math.round(unansweredMs / 60_000)} min on ${unanswered} eval(s)`)
+      const reason = alarmByAnswer
+        ? `no judgement answered for ${Math.round(answerMs / 60_000)} min on ${unanswered} eval(s)`
+        : `no answer for ${Math.round(unansweredMs / 60_000)} min on ${unanswered} eval(s)`
+      if (judge) reapJudge(reason)
       reopenJudge(detail)
     }
   }
@@ -3761,6 +3797,9 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const workerMemoryGb = positiveNumber('PI_SUPERAGENT_WORKER_MEMORY_GB', env.PI_SUPERAGENT_WORKER_MEMORY_GB)
   const judgeReadyMs = positiveNumber('PI_SUPERAGENT_JUDGE_READY_MS', env.PI_SUPERAGENT_JUDGE_READY_MS)
   const judgeExtensions = (env.PI_SUPERAGENT_JUDGE_EXTENSIONS ?? '').split(',').map(s => s.trim()).filter(Boolean)
+  const judgeRetries = zeroableNumber('PI_SUPERAGENT_JUDGE_RETRIES', env.PI_SUPERAGENT_JUDGE_RETRIES)
+  const judgeSettleGraceMs = positiveNumber('PI_SUPERAGENT_JUDGE_SETTLE_GRACE_MS', env.PI_SUPERAGENT_JUDGE_SETTLE_GRACE_MS)
+  const judgeRetryDelayMs = positiveNumber('PI_SUPERAGENT_JUDGE_RETRY_DELAY_MS', env.PI_SUPERAGENT_JUDGE_RETRY_DELAY_MS)
   const judgeStallMs = positiveNumber('PI_SUPERAGENT_JUDGE_STALL_MS', env.PI_SUPERAGENT_JUDGE_STALL_MS)
   const judgeStallReportMs = positiveNumber('PI_SUPERAGENT_JUDGE_STALL_REPORT_MS', env.PI_SUPERAGENT_JUDGE_STALL_REPORT_MS)
   const alertIssue = positiveNumber('PI_SUPERAGENT_ALERT_ISSUE', env.PI_SUPERAGENT_ALERT_ISSUE)
@@ -3793,6 +3832,9 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(claimsFile ? { claimsFile } : {}),
     ...(workerStartMs ? { workerStartMs } : {}),
     ...(judgeReadyMs === undefined ? {} : { judgeReadyMs }),
+    ...(judgeRetries === undefined ? {} : { judgeRetries }),
+    ...(judgeSettleGraceMs === undefined ? {} : { judgeSettleGraceMs }),
+    ...(judgeRetryDelayMs === undefined ? {} : { judgeRetryDelayMs }),
     ...(judgeStallMs === undefined ? {} : { judgeStallMs }),
     ...(judgeStallReportMs === undefined ? {} : { judgeStallReportMs }),
     ...(alertIssue === undefined ? {} : { alertIssue: Math.floor(alertIssue) }),

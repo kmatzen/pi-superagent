@@ -98,6 +98,12 @@ export interface RouterConfig {
   judgeReadyMs?: number
   /** Extension paths the judge loads by name — the fleet's model-lane provider, or the judge speaks to the ingress wall. */
   judgeExtensions?: string[]
+  /** Times one ask is re-sent after a 504 gateway cut or a 429 relay-busy. Default 2; 0 turns the retry off. */
+  judgeRetries?: number
+  /** The wait before re-sending a request the gateway cut, when the failure names no `retryAfter`. Default 2000 ms. */
+  judgeRetryDelayMs?: number
+  /** How long to wait for pi's `agent_settled` after its `agent_end` before calling the turn cut. Default 5000 ms; pi's real gap is 1-6 ms. */
+  judgeSettleGraceMs?: number
   /** An eval the judge owes an answer to, unanswered this long, is a stalled judge (default 15 min). */
   judgeStallMs?: number
   /** How often one judge stall is repeated into the log and the board. Default 5 min. */
