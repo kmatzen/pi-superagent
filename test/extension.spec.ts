@@ -82,6 +82,9 @@ function memoryHerdr() {
 const live: Array<{ stop(): void }> = []
 afterEach(() => { for (const r of live.splice(0)) r.stop() })
 
+/** The turn pi records when a model answer called the decide tool — what a turn's verdict is read off. */
+const DECIDED = [{ role: 'assistant', content: [{ type: 'toolCall', name: 'ticket_decide', arguments: {} }] }]
+
 function fixture(accept = true, before?: (dir: string) => void, reuse?: string, herdr?: Herdr,
                  options: { githubApi?: GithubApi; issues?: IssueState[]; prepare?: string; tickMs?: number;
                    workerTiming?: { pollMs?: number; livenessMs?: number }; panelPort?: number | string;
@@ -91,6 +94,7 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
                    maxConcurrent?: number; launchDrainMs?: number; tickStallMs?: number; tickStallReportMs?: number; tickAbandonMs?: number;
                    workerStartMs?: number; closeRecheckMs?: number; scopesWork?: boolean; groupCap?: boolean; clock?: () => number; sizeOf?: (dir: string) => Promise<number>;
                    judgeReadyMs?: number; judgeStallMs?: number; judgeStallReportMs?: number; alertIssue?: number;
+                   judgeSettleGraceMs?: number;
                    allowDelegation?: boolean;
                    patchArchive?: (req: { ticketId: string; branch: string; workspace: string }) => Promise<SavedPatch | PatchFailure> } = {}) {
   const dir = reuse ?? tmp()
@@ -151,6 +155,9 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
     ...(options.workerStartMs ? { workerStartMs: options.workerStartMs } : {}),
     ...(options.closeRecheckMs === undefined ? {} : { closeRecheckMs: options.closeRecheckMs }),
     ...(options.judgeReadyMs === undefined ? {} : { judgeReadyMs: options.judgeReadyMs }),
+    // The router calls a turn cut when pi's `agent_settled` misses this window, and these tests drive the events by
+    // hand: pi's real gap is 1-6 ms, and the production 5 s grace would be every judge test's whole budget.
+    judgeSettleGraceMs: options.judgeSettleGraceMs ?? 25,
     ...(options.judgeStallMs === undefined ? {} : { judgeStallMs: options.judgeStallMs }),
     ...(options.judgeStallReportMs === undefined ? {} : { judgeStallReportMs: options.judgeStallReportMs }),
     ...(options.alertIssue === undefined ? {} : { alertIssue: options.alertIssue }),
@@ -160,7 +167,7 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
   const judge: Spy = { prompts: [], report: undefined, disposed: false, events: [] }
   const judgeSessions: string[] = []
   const loaders: Array<Record<string, unknown>> = []
-  const judgeListeners: Array<(event: { type: string }) => void> = []
+  const judgeListeners: Array<(event: { type: string; messages?: readonly unknown[] }) => void> = []
   const judgeFails = options.judgeFails === true
   const sdk: SdkSurface = {
     createAgentSession: async (options) => {
@@ -208,8 +215,8 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
   const settleJudge = () => { for (const l of judgeListeners) l({ type: 'agent_settled' }) }
   /** The probe's answer: this session takes a prompt and turns it into a run. */
   const startJudgeRun = () => { for (const l of judgeListeners) l({ type: 'agent_start' }) }
-  /** `agent_end`, not `agent_settled`, is what the router reads as proof the session decides. */
-  const endJudgeRun = () => { for (const l of judgeListeners) l({ type: 'agent_end' }) }
+  /** The run's end. pi carries the turn's messages on it, and the turn's verdict is read from them (#1700). */
+  const endJudgeRun = (messages: readonly unknown[] = []) => { for (const l of judgeListeners) l({ type: 'agent_end', messages }) }
   // The Session's own events, so a test can die one: the pane closes, the process exits, a restart adopts a ticket whose session is gone.
   const events = (i = 0) => workers[i]!.events
   return { dir, feed, addComment, receipts, config, pi, running, workers, judge, judgeSessions, events, loaders, settleJudge, startJudgeRun, endJudgeRun, sdk, accept, decide, closes, calls, trackers, created }
@@ -3749,13 +3756,22 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     expect(health.state, 'a judge session that has been gone past the stall threshold is not ok').toBe('error')
     expect(health.detail).toMatch(/no judge session: \d+ judgement\(s\) answered in the operator's pane/)
 
-    // One reap must not leave `status` red for the rest of the router's life.
+    // A reap must not leave `status` red for the router's life, and the turn has to earn the clear (agent-inbox#1700).
     f.startJudgeRun()
     f.endJudgeRun()
+    await until(() => /judge\.turn_failed/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')))
+    const cut = /judge\.turn_failed.*$/m.exec(readFileSync(join(f.dir, 'engine.log'), 'utf8'))![0]
+    expect(cut, 'the cut turn is named as one, and it restores nothing').toMatch(/settled=false.*reason="no agent_settled" turnsFailed=1/)
+    expect(JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge.state,
+      'a run that decided nothing does not end the fallback alarm').toBe('error')
+    f.startJudgeRun()
+    f.decide('accept')
+    f.endJudgeRun(DECIDED)
+    f.settleJudge()
     await f.running.tick()
     await settle()
     expect(JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge.state,
-      'the reopened session running ends the fallback alarm').toBe('ok')
+      'a turn that answered, and settled, does').toBe('ok')
   })
 
   it('a judge that is answering is not reported as a pane fallback', async () => {
@@ -3765,11 +3781,68 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     await until(() => f.judge.prompts.length > 0)
     f.startJudgeRun()
     f.decide('accept')
+    f.endJudgeRun(DECIDED)
+    f.settleJudge()
     await f.running.tick()
     const health = JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge
     expect(health.state, 'the health block a scheduled check reads stays ok').toBe('ok')
     expect(health.paneFallbacks).toBe(0)
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).not.toMatch(/judge\.reopen/)
+  })
+
+  it('a run that ends with no decision is a failure, and is counted as one (agent-inbox#1700)', async () => {
+    const f = fixture(true, undefined, undefined, undefined, { judgeStallMs: 60 })
+    f.addComment('1702', 'octocat', 'rotate the staging keys tonight')
+    await f.running.tick()
+    await until(() => f.judge.prompts.length > 0)
+    f.startJudgeRun()
+    f.endJudgeRun()
+    await until(() => /judge\.turn_failed/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')))
+    const log = readFileSync(join(f.dir, 'engine.log'), 'utf8')
+    expect(log, 'the failure is a warn line naming which half of the proof is missing').toMatch(
+      /WARN[^\n]*judge\.turn_failed ms=\d+ settled=false code= reason="no agent_settled" turnsFailed=1/)
+    expect(f.running.judgeState().turnsFailed, 'and the panel counts it').toBe(1)
+    f.startJudgeRun()
+    f.decide('accept')
+    f.endJudgeRun(DECIDED)
+    f.settleJudge()
+    await settle()
+    expect(f.running.judgeState().turnsFailed, 'a turn that answered and settled is not a failure').toBe(1)
+    expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).not.toMatch(/judge\.turn_failed[^\n]*turnsFailed=2/)
+  })
+
+  it('the answered-decision clock survives a router restart, and alarms on its own (agent-inbox#1700)', async () => {
+    // The panel at 05:24Z: 632 s since the last decision, 2 evals owed — every eval was being closed `unavailable` on its own deadline, which ages nothing.
+    const dir = tmp()
+    const store = new SqliteRepositories(join(dir, 'tickets.db'))
+    store.kv.set('router:last-decision', { at: new Date(Date.now() - 20 * 60_000).toISOString(), kind: 'ignore' })
+    store.close()
+    const f = fixture(true, undefined, dir, undefined, { judgeStallMs: 60_000, judgeStallReportMs: 10_000, judgeReadyMs: 150 })
+    expect(f.running.judgeState().lastAnswerAgeSec, 'the age the last router measured, not the age since boot').toBeGreaterThanOrEqual(1190)
+    f.addComment('1703', 'octocat', 'rotate the production keys too')
+    await f.running.tick()
+    await f.running.tick()
+    await until(() => /judge\.stalled/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')), 3000)
+    const line = /judge\.stalled.*$/m.exec(readFileSync(join(f.dir, 'engine.log'), 'utf8'))![0]
+    expect(line, 'the alarm is the answered clock’s, and it says so').toMatch(/no judgement answered for 20 min \(last one ignore\)/)
+    expect(line).toMatch(/unanswered=1[^\n]*lastAnswerSec=12\d\d/)
+    const health = JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge
+    expect(health.state).toBe('error')
+    expect(health.lastAnswerAgeSec, 'and health.json carries the number a scheduled check can threshold').toBeGreaterThanOrEqual(1190)
+  })
+
+  it('a judge that answers is not alarmed on by the answered clock, and the clock is stored for the next router', async () => {
+    const f = fixture(true, undefined, undefined, undefined, { judgeStallMs: 60_000 })
+    f.addComment('1704', 'octocat', 'rotate the staging keys tonight')
+    await f.running.tick()
+    await until(() => f.judge.prompts.length > 0)
+    f.decide('ignore')
+    await f.running.tick()
+    await settle()
+    expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).not.toMatch(/judge\.stalled/)
+    const stored = new SqliteRepositories(join(f.dir, 'tickets.db')).kv.get<{ at: string; kind: string }>('router:last-decision')
+    expect(stored?.kind, 'the clock a restart reads').toBe('ignore')
+    expect(Date.parse(stored!.at), 'stamped now').toBeGreaterThan(Date.now() - 60_000)
   })
 })
 
