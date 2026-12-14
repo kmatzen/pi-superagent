@@ -12,7 +12,7 @@ const SCRIPT = join(import.meta.dirname, '..', 'scripts', 'superagent')
 const FAKE = join(import.meta.dirname, 'fixtures', 'fake-herdr')
 chmodSync(FAKE, 0o755)
 
-// One panel port for this run, from a band only this file asks for, because the kernel re-issues a probe's freed port to the suite that asks next.
+// One panel port for this run, from the kernel's own free-port answer, kept bound until the peer suite registers one, because the kernel re-issues a freed probe port to the suite that asks next.
 const PANEL_PORT = await pickPanelPort(2)
 // Who holds the panel's port right now, for a failing start to name: "pid 4242 is holding it" reads as a
 // second run on this box, where exit code 1 alone reads as "the commit broke the start script".
