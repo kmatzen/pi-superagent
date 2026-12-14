@@ -377,7 +377,7 @@ describe('the router extension', () => {
     // A runner that refuses the `gh` CLI widens the gap between the stop and the launch sweep, so wait (issue 161).
     await until(() => /worker\.launch_skipped .*why="ticket ended"/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')), 2000)
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/worker\.launch_skipped .*why="ticket ended"/)
-  })
+  }, 30000) // Its own budget: 1084 ms on a box pinned to four cores, within the headroom CI's runner spends elsewhere.
 
   it('a reply GitHub kept while the answer was lost on the way back is not posted twice', async () => {
     const issues: IssueState[] = []
@@ -494,7 +494,7 @@ describe('the router extension', () => {
     appendFileSync(join(bridge, 'reports.jsonl'), '{"state":"ready","summary":"keys rotated"}\n')
     await until(() => f.receipts('460').includes('keys rotated'))
     expect(f.receipts('460')).toContain('ready: keys rotated')
-  })
+  }, 30000) // Its own budget: 1055 ms on a box pinned to four cores, within the headroom CI's runner spends elsewhere.
 
   it('a review that arrived as several comments reaches the worker as one message', async () => {
     // Operator report 2026-11-09: pull-request feedback lands as a run of comments, and delivery pushed one
@@ -856,7 +856,7 @@ describe('the router extension', () => {
     expect(health().launch, 'a launch in flight is not an alarm').toBeUndefined()
     for (let n = 0; n < 80 && !health().launch; n++) { await new Promise(resolve => setTimeout(resolve, 25)); await f.running.tick() }
     expect(health().launch).toMatchObject({ state: 'error', detail: expect.stringMatching(/1 launch\(es\) waiting with \d+ free slot\(s\)/) })
-  })
+  }, 30000) // Its own budget: 1380 ms on a box pinned to four cores, within the headroom CI's runner spends elsewhere.
 
   it('after a router restart the herdr worker is taken over, not started a second time', async () => {
     const h = memoryHerdr()
@@ -881,7 +881,7 @@ describe('the router extension', () => {
     appendFileSync(join(bridge, 'reports.jsonl'), '{"state":"ready","summary":"image bumped"}\n')
     await until(() => b.receipts('470').includes('image bumped'))
     expect(b.receipts('470')).toContain('ready: image bumped')
-  })
+  }, 30000) // Its own budget: 1064 ms on a box pinned to four cores, within the headroom CI's runner spends elsewhere.
 
   it('a restart with more surviving workers than slots adopts the cap, retires the surplus, and relaunches its ticket', async () => {
     // #811: the cap guarded the launch path only, so takeover adopted every survivor a restart left behind.
@@ -1870,7 +1870,7 @@ describe('a pull request per ticket', () => {
     expect(ended).toContain('https://github.com/x/y/pull/12 closed without merging, so this ticket ends')
     expect(ended, 'the question the close made moot stays on the thread').toContain('**The question that was open when it ended:** Rename it back, yes or no?')
     expect(f.calls, 'the watched repository has an issue 12 of its own, and this closes nothing of it').not.toContain('close:12')
-  })
+  }, 30000) // Its own budget: CI's 4-core runner timed it at the 5 s default (run 265, 2026-12-14) on a 48 ms case.
 
   it('an ask its merged pull requests made moot ends on the next pass, question quoted', async () => {
     // Measured 2026-11-24 on the live board: inbox#855 asked "keep this watch running?" over four pull
@@ -2174,7 +2174,7 @@ describe('a pull request per ticket', () => {
     expect(log()).toMatch(/wake\.fired ticket=/)
     expect(log(), 'an appointment is a dispatch, not a withheld pass').not.toMatch(/dispatch\.stale/)
     f.running.stop()
-  })
+  }, 30000) // Its own budget: 4062 ms on a box pinned to four cores, and CI's runner is the slower one.
 
   it('a settled ticket whose pull request is unchanged is read on the pull poll, not once per pass (#311)', async () => {
     // Measured on the live router 2026-11-09: #213 ran seven workers in 15 hours and #289 thirteen, every one of
@@ -2421,7 +2421,7 @@ describe('a pull request per ticket', () => {
     await until(() => f.receipts('496').includes('ready: done'))
     expect(f.receipts('496'), 'nothing waited on #77, so the ticket completes').toContain('ready: done')
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/pull\.unreadable .*ref=#77/)
-  })
+  }, 30000) // Its own budget: 1065 ms on a box pinned to four cores, within the headroom CI's runner spends elsewhere.
 
   it("a person's comment on the pull request in another repository reaches the worker; a stranger's does not", async () => {
     const pulls = pullsFake()
@@ -3494,7 +3494,7 @@ describe('the first post on a thread (agent-inbox#1005)', () => {
     expect(ack, 'the first post keeps its blank lines, heading-free prose and list').toBe(GOOD_ACK)
     expect(ack.split('\n\n').length, 'blocks, not one line').toBeGreaterThan(2)
     expect(ack).toContain('\n- Keep every newline from the writer to GitHub\n')
-  })
+  }, 30000) // Its own budget: CI's 4-core runner timed it at the 5 s default (run 265, 2026-12-14) on a 155 ms case.
 
   it('writes the first post from the accept fields when the judge will not satisfy the gate, so the accept lands', async () => {
     const f = fixture()
@@ -3904,7 +3904,7 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     await settle()
     expect(f.running.judgeState().turnsFailed, 'a turn that answered and settled is not a failure').toBe(1)
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).not.toMatch(/judge\.turn_failed[^\n]*turnsFailed=2/)
-  })
+  }, 30000) // Its own budget: CI's 4-core runner timed it at the 5 s default (run 265 attempt 1, 2026-12-14) on a 58 ms case.
 
   it('the answered-decision clock survives a router restart, and alarms on its own (agent-inbox#1700)', async () => {
     // The panel at 05:24Z: 632 s since the last decision, 2 evals owed — every eval was being closed `unavailable` on its own deadline, which ages nothing.
