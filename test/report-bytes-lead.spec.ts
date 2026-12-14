@@ -11,6 +11,7 @@ const LEADS = [
   'I freed 9 GB, the box is back above its 22 GB launch floor, and all 19 new janitor checks pass.',
   'Jobs that were stuck can start again, and the janitor now catches the files that filled the box.',
   'The box is at 78/96 GB used after I cleared 9 GB, so the jobs that were queueing can start again.',
+  'The box is at 78/96 GB used after I cleared 9 GB, so jobs can start again.',
   'I freed 9 GB and the box is above its launch floor: 19 checks pass.',
   "47 saved work bundles need an owner's call, and the jobs that were queueing can run again now that the disk has room.",
 ]
@@ -21,14 +22,13 @@ const PAGE = {
   comments: [],
 }
 
-// A fake URL on purpose: the tree publishes from a personal account, and no-internal-identifiers reddens a real org.
 const body = (lead: string): string => `${lead}
 
 - The cleaner now catches the three file types that filled it, on a schedule.
 - The floor holds: the check that opens a worker refuses below it.
 
 Details (skippable):
-- Pull request: https://github.com/example/kit/pull/256
+- Pull request: https://github.com/widget-labs/deployer/pull/256
 - The new checks run in the repository's own suite.`
 
 const OPAQUE = `Patched src/core/janitor.ts at 4a9581b in the worktree, the jsonl poller gate is idempotent now, 19/19 pass.
@@ -59,7 +59,7 @@ describe('a report whose subject is a measurement (agent-inbox#1721)', () => {
     const seen: string[] = []
     const tool = reportTool((state, summary) => { seen.push(`${state}:${summary.slice(0, 24)}`); return 'recorded' })
     const answer = tool.execute('1', { state: 'ready', summary: body(LEADS[3]!),
-      pullRequests: ['https://github.com/example/kit/pull/256'] })
+      pullRequests: ['https://github.com/widget-labs/deployer/pull/256'] })
     expect(answer.isError).toBeUndefined()
     expect(answer.content[0]!.text).toContain('reported')
     expect(answer.content[0]!.text).not.toMatch(/technical detail|shape hints/i)
@@ -77,6 +77,8 @@ describe('a report whose subject is a measurement (agent-inbox#1721)', () => {
   it('still refuses a bare test score, which names no actor and no change', () => {
     expect(refusedFor('78 passed 0 failed')).toMatch(/a test count \(78 passed\)/)
     expect(refusedFor('The suite is green: 19/19.')).toMatch(/a test score \(19\/19\)/)
+    expect(refusedFor('The run is done: 19 checks pass.')).toMatch(/a test count \(19 checks\)/)
+    expect(refusedFor('Disk use is at 78/96.')).toMatch(/a test score \(78\/96\)/)
   })
 
   it('teaches the blocking judge that a measurement is the news, not a gap', () => {
