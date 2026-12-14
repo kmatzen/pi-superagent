@@ -5,28 +5,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { installPilot } from './pilot.js'
+import { pickPanelPort } from './support/panel-port.js'
 
 // The engine is a process and the tab is a terminal; the measured fault (2026-11-23 19:15) is the two disagreeing.
 const dirs: string[] = []
 const pids: number[] = []
 const SCRIPT = join(import.meta.dirname, '..', 'scripts', 'superagent')
 const FAKE = join(import.meta.dirname, 'fixtures', 'fake-herdr')
-// A fixed port makes this suite collide with anything a person already runs. Measured 2026-12-13 on the
-// laptop: a five-day-old dev server held 8899, and every spec in this file reddened behind one refusal,
-// `port 8899 belongs to a process that is not this router`, because the engine the suite starts never got
-// to start. Ask the kernel for a free port instead, and keep the suite's only real requirement: a port
-// nothing else owns at that moment.
-const PANEL_PORT = await freePanelPort()
-function freePanelPort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createServer()
-    srv.once('error', reject)
-    srv.listen(0, '127.0.0.1', () => {
-      const port = (srv.address() as { port: number }).port
-      srv.close(() => resolve(port))
-    })
-  })
-}
+// Ask for a port on a band only this file uses. 8899 was a fixed constant, and a five-day-old dev server
+// held it, so every spec here reddened behind one refusal; the band keeps the suite clear of the other one.
+const PANEL_PORT = await pickPanelPort(46000, 4000)
 chmodSync(FAKE, 0o755)
 
 let state: string, herdrDir: string
