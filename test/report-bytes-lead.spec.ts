@@ -21,13 +21,14 @@ const PAGE = {
   comments: [],
 }
 
+// A fake URL on purpose: the tree publishes from a personal account, and no-internal-identifiers reddens a real org.
 const body = (lead: string): string => `${lead}
 
 - The cleaner now catches the three file types that filled it, on a schedule.
 - The floor holds: the check that opens a worker refuses below it.
 
 Details (skippable):
-- Pull request: https://github.com/matzen_adobe/fleet-infra/pull/256
+- Pull request: https://github.com/example/kit/pull/256
 - The new checks run in the repository's own suite.`
 
 const OPAQUE = `Patched src/core/janitor.ts at 4a9581b in the worktree, the jsonl poller gate is idempotent now, 19/19 pass.
@@ -58,7 +59,7 @@ describe('a report whose subject is a measurement (agent-inbox#1721)', () => {
     const seen: string[] = []
     const tool = reportTool((state, summary) => { seen.push(`${state}:${summary.slice(0, 24)}`); return 'recorded' })
     const answer = tool.execute('1', { state: 'ready', summary: body(LEADS[3]!),
-      pullRequests: ['https://github.com/matzen_adobe/fleet-infra/pull/256'] })
+      pullRequests: ['https://github.com/example/kit/pull/256'] })
     expect(answer.isError).toBeUndefined()
     expect(answer.content[0]!.text).toContain('reported')
     expect(answer.content[0]!.text).not.toMatch(/technical detail|shape hints/i)
