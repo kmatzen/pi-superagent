@@ -13,7 +13,7 @@ const FAKE = join(import.meta.dirname, 'fixtures', 'fake-herdr')
 chmodSync(FAKE, 0o755)
 
 // One panel port for this run, from a band only this file asks for, because the kernel re-issues a probe's freed port to the suite that asks next.
-const PANEL_PORT = await pickPanelPort(41000, 4000)
+const PANEL_PORT = await pickPanelPort(2)
 // Who holds the panel's port right now, for a failing start to name: "pid 4242 is holding it" reads as a
 // second run on this box, where exit code 1 alone reads as "the commit broke the start script".
 const portHolders = () => spawnSync('lsof', ['-nP', '-ti', `tcp:${PANEL_PORT}`], { encoding: 'utf8' }).stdout.trim().replace(/\s+/g, ' ') || 'nobody'
@@ -89,6 +89,13 @@ const started = async (extra: Record<string, string> = {}) => {
   expect(r.status, `${portHint()}\n${r.stderr}`).toBe(0)
   return r
 }
+// The engine's identity is a /proc read on Linux and `panel.pid`'s live pid everywhere else (engine_pids in
+// scripts/superagent), so off Linux a case that hands the panel to a non-engine process meets "an engine for
+// $STATE is already running" before it reaches the proof it exercises. These cases run on Linux, in CI.
+const itLinux = it.skipIf(process.platform !== 'linux')
+const pidAlive = (pid: number) => {
+  try { process.kill(pid, 0); return true } catch { return false }
+}
 const routerTab = () => readFileSync(join(herdrDir, 'tab.1.args'), 'utf8')
 const routerStart = () => readFileSync(join(herdrDir, 'start.superagent.args'), 'utf8')
 
@@ -155,7 +162,7 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     }
   })
 
-  it('frees the panel port when the router recorded that pid as its own panel', async () => {
+  itLinux('frees the panel port when the router recorded that pid as its own panel', async () => {
     // The refusal above is right about a stranger and fatal about us: our router rewrites its process title, so
     // `ps` shows no environment, the guard saw a squatter, and `restart` (stop, then refuse) left the fleet on
     // the old build. The pid the router recorded when it bound the panel is the second proof, and it is the
@@ -187,6 +194,26 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
       squatter.kill()
       await reaped(squatter)
       await portFree()
+    }
+  })
+
+  it.skipIf(process.platform === 'linux')('off Linux the recorded panel pid is the engine, so a start over it refuses', async () => {
+    // The case above runs on Linux; this is the same water off Linux, where `engine_pids` has no /proc to read
+    // and takes the live pid in `panel.pid` as the engine. A start over that pid must refuse and name the
+    // remedy, not free the port: on this platform the recorded pid is the only engine fingerprint there is.
+    const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+    const holderPid = holder.pid
+    if (!holderPid) throw new Error('the holder did not start, so the recorded pid has no subject')
+    try {
+      await vi.waitFor(() => expect(pidAlive(holderPid), 'the holder is live').toBe(true), { timeout: 5000 })
+      writeFileSync(join(state, 'panel.pid'), `${holderPid}\n`)
+      const out = await run(['start'])
+      expect(out.status, 'a start over the recorded engine refuses').toBe(1)
+      expect(out.stderr, 'and names the engine it found').toMatch(/an engine for .* is already running \(pid .*/)
+      expect(out.stderr, 'and names the remedy').toMatch(/restart/)
+    } finally {
+      holder.kill()
+      await reaped(holder)
     }
   })
 
@@ -311,7 +338,7 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect((await run(['status'])).status).toBe(3)
   })
 
-  it('a start closes the engine tabs a dead pi left behind (agent-inbox#1022)', async () => {
+  itLinux('a start closes the engine tabs a dead pi left behind (agent-inbox#1022)', async () => {
     // Measured 2026-11-25: 10 tabs labelled `engine` with `agent_status=unknown` were still standing after the
     // `superagent restart` that fixed the stall, and 26 tabs were there after a boot. Each `start` opens one;
     // nothing had ever closed one. `unknown` is herdr's own word for a tab with no pi in it.
