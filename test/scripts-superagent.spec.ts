@@ -63,6 +63,12 @@ const callScript = (bin: string, args: string[], env: Record<string, string>): P
   })
 }
 const run = (args: string[], extra: Record<string, string> = {}) => callScript(SCRIPT, args, envFor(extra))
+/** A kernel that answers `uname` the way macOS does, so CI's Linux runner can reach the no-`/proc` branch. */
+const NO_PROC_TABLE = join(import.meta.dirname, 'fixtures', 'no-proc-table')
+chmodSync(join(NO_PROC_TABLE, 'uname'), 0o755) // a checkout that lost the bit, the way FAKE above needed
+const onNoProcTable = (extra: Record<string, string> = {}) => ({
+  PATH: `${NO_PROC_TABLE}:${process.env.PATH ?? ''}`, ...extra,
+})
 /** The same command from a binary of the test's choosing: the guard must hold when `superagent` is a symlink. */
 const runFrom = (bin: string, args: string[], extra: Record<string, string> = {}) => callScript(bin, args, envFor(extra))
 // Real SQLite through python3, the way `backup` in scripts/superagent makes its copy: the sqlite3 CLI is a second
@@ -92,10 +98,8 @@ const started = async (extra: Record<string, string> = {}) => {
 // The engine's identity is a /proc read on Linux and `panel.pid`'s live pid everywhere else (engine_pids in
 // scripts/superagent), so off Linux a case that hands the panel to a non-engine process meets "an engine for
 // $STATE is already running" before it reaches the proof it exercises. These cases run on Linux, in CI.
+// The engine's identity is a /proc read (engine_pids in scripts/superagent), so these two run on Linux; the rule for a kernel that records nothing is the fixture cases below.
 const itLinux = it.skipIf(process.platform !== 'linux')
-const pidAlive = (pid: number) => {
-  try { process.kill(pid, 0); return true } catch { return false }
-}
 const routerTab = () => readFileSync(join(herdrDir, 'tab.1.args'), 'utf8')
 const routerStart = () => readFileSync(join(herdrDir, 'start.superagent.args'), 'utf8')
 
@@ -197,24 +201,50 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     }
   })
 
-  it.skipIf(process.platform === 'linux')('off Linux the recorded panel pid is the engine, so a start over it refuses', async () => {
-    // The case above runs on Linux; this is the same water off Linux, where `engine_pids` has no /proc to read
-    // and takes the live pid in `panel.pid` as the engine. A start over that pid must refuse and name the
-    // remedy, not free the port: on this platform the recorded pid is the only engine fingerprint there is.
-    const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
-    const holderPid = holder.pid
-    if (!holderPid) throw new Error('the holder did not start, so the recorded pid has no subject')
+  // #255 merged the assertion this launcher change retires: off Linux the recorded pid was the engine,
+  // so a start over it refused. It is replaced by the pair below, which runs on every kernel because the
+  // no-proc-table fixture answers `uname` the way the laptop's does, so the rule is asserted, not skipped.
+  it('a box with no process table takes the panel from the pid its router recorded', async () => {
+    // Measured on the laptop 2026-12-14, and by this fixture's `uname`: the record read as an engine, so start refused.
+    const selfPid = join(state, 'squatter.pid')
+    const panel = spawn(process.execPath,
+      ['-e', `require('fs').writeFileSync(process.argv[1], String(process.pid));`
+        + `require('http').createServer((_q,r)=>r.end('mine')).listen(${PANEL_PORT},'127.0.0.1'); setInterval(()=>{},1000)`,
+        selfPid], { stdio: 'ignore' })
     try {
-      await vi.waitFor(() => expect(pidAlive(holderPid), 'the holder is live').toBe(true), { timeout: 5000 })
-      writeFileSync(join(state, 'panel.pid'), `${holderPid}\n`)
-      const out = await run(['start'])
-      expect(out.status, 'a start over the recorded engine refuses').toBe(1)
-      expect(out.stderr, 'and names the engine it found').toMatch(/an engine for .* is already running \(pid .*/)
-      expect(out.stderr, 'and names the remedy').toMatch(/restart/)
+      await vi.waitFor(async () => {
+        const r = await fetch(`http://127.0.0.1:${PANEL_PORT}`).catch(() => null)
+        expect(r?.status, 'the panel is listening').toBe(200)
+      }, { timeout: 5000 })
+      await vi.waitFor(() => expect(existsSync(selfPid), 'the panel recorded its pid').toBe(true), { timeout: 5000 })
+      const holder = readFileSync(selfPid, 'utf8').trim()
+      expect(holder, 'the port owner knows its own pid').toMatch(/^\d+$/)
+      writeFileSync(join(state, 'panel.pid'), `${holder}\n`) // what the router wrote when its panel bound
+      await vi.waitFor(() => expect(portHolders(), portHint()).toBe(holder), { timeout: 10_000 })
+      const out = await run(['start'], onNoProcTable())
+      expect(out.status, `${portHint()}\n${out.stderr}`).toBe(0)
+      expect(out.stdout, 'the start names the pid it cleared the panel from')
+        .toMatch(new RegExp(`panel port ${PANEL_PORT}.*pid ${holder}\\b`))
+      expect(routerTab(), 'the new router binds the port the old one held').toContain(`PI_SUPERAGENT_PANEL_PORT=${PANEL_PORT}`)
+      await vi.waitFor(() => expect(portHolders(), 'the recorded panel was freed for the new one').not.toContain(holder),
+        { timeout: 10_000 })
     } finally {
-      holder.kill()
-      await reaped(holder)
+      panel.kill()
+      await reaped(panel)
+      await portFree()
     }
+  })
+
+  it('a box with no process table starts again when its router outlived its tab: the record names a panel, not an engine', async () => {
+    // The same refusal with the panel's port quiet: the router lives, its tab does not, the record is all there is.
+    await started()
+    const pilot = readFileSync(join(herdrDir, 'engine.pid'), 'utf8').trim()
+    rmSync(join(herdrDir, 'agent.superagent'), { force: true }) // the tab went; the process did not
+    rmSync(join(herdrDir, 'agent.superagent.meta'), { force: true })
+    const out = await run(['start'], onNoProcTable())
+    expect(out.status, out.stderr).toBe(0)
+    expect(out.stdout, 'the line names the pid it cleared').toMatch(new RegExp(`pid ${pilot}\\b`))
+    expect(existsSync(join(herdrDir, 'agent.superagent')), 'and a router is running again').toBe(true)
   })
 
   it('every case starts on a port this run took, so two runs of this file cannot collide on one box', async () => {
