@@ -5,24 +5,15 @@ import { dirname, join } from 'node:path'
 import { createServer, type AddressInfo } from 'node:net'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { installPilot } from './pilot.js'
+import { pickPanelPort } from './support/panel-port.js'
 
 const dirs: string[] = []
 const SCRIPT = join(import.meta.dirname, '..', 'scripts', 'superagent')
 const FAKE = join(import.meta.dirname, 'fixtures', 'fake-herdr')
 chmodSync(FAKE, 0o755)
 
-// One panel port for this run of the file, taken from the ephemeral range the way scripts/check-packed takes
-// its own. 8799 was a box-wide constant, so every case wanted the same port: a second run of this file on the
-// box — a gate and a worker, which is the normal case here — collided with the squatter case, which owns the
-// port for its whole duration by design, and the loser's start cases failed the refuse-to-start path in ~200 ms.
-// A green commit read red, and no reader could tell that from a broken start script.
-const PANEL_PORT = await new Promise<number>(resolve => {
-  const probe = createServer()
-  probe.listen(0, '127.0.0.1', () => {
-    const port = (probe.address() as AddressInfo).port
-    probe.close(() => resolve(port))
-  })
-})
+// One panel port for this run, from a band only this file asks for, because the kernel re-issues a probe's freed port to the suite that asks next.
+const PANEL_PORT = await pickPanelPort(41000, 4000)
 // Who holds the panel's port right now, for a failing start to name: "pid 4242 is holding it" reads as a
 // second run on this box, where exit code 1 alone reads as "the commit broke the start script".
 const portHolders = () => spawnSync('lsof', ['-nP', '-ti', `tcp:${PANEL_PORT}`], { encoding: 'utf8' }).stdout.trim().replace(/\s+/g, ' ') || 'nobody'
@@ -183,6 +174,9 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
       const holder = readFileSync(selfPid, 'utf8').trim()
       expect(holder, 'the port owner knows its own pid').toMatch(/^\d+$/)
       writeFileSync(join(state, 'panel.pid'), `${holder}\n`) // what the router wrote when it bound this port
+      // `start` is judged on the recorded-pid path, so the port has to show exactly one holder first: the
+      // previous case's router releases it asynchronously, and a stranger in `lsof` is the refuse-to-start path.
+      await vi.waitFor(() => expect(portHolders(), portHint()).toBe(holder), { timeout: 10_000 })
       const out = await run(['start'])
       expect(out.status, `${portHint()}\n${out.stderr}`).toBe(0)
       expect(routerTab(), 'the new router starts on the port the old one held').toContain(`PI_SUPERAGENT_PANEL_PORT=${PANEL_PORT}`)
@@ -324,6 +318,8 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     for (let i = 2; i <= 11; i++) writeFileSync(join(herdrDir, `tab.${i}.args`), '--label engine --workspace w1\n')
     writeFileSync(join(herdrDir, 'tab.12.args'), '--label worker-12 --workspace w1\n')
     await started()
+    // The closes are the child's work: `start` writes the file after it asks, so the read needs the beat.
+    await vi.waitFor(() => expect(existsSync(join(herdrDir, 'closed')), 'the tab closes were recorded').toBe(true), { timeout: 10_000 })
     const closed = readFileSync(join(herdrDir, 'closed'), 'utf8').trim().split('\n').sort()
     expect(closed, 'all ten, in the same start that fixed the stall').toEqual(
       Array.from({ length: 10 }, (_, i) => `w1:t${i + 2}`).sort())
