@@ -5,24 +5,15 @@ import { dirname, join } from 'node:path'
 import { createServer, type AddressInfo } from 'node:net'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { installPilot } from './pilot.js'
+import { pickPanelPort } from './support/panel-port.js'
 
 const dirs: string[] = []
 const SCRIPT = join(import.meta.dirname, '..', 'scripts', 'superagent')
 const FAKE = join(import.meta.dirname, 'fixtures', 'fake-herdr')
 chmodSync(FAKE, 0o755)
 
-// One panel port for this run of the file, taken from the ephemeral range the way scripts/check-packed takes
-// its own. 8799 was a box-wide constant, so every case wanted the same port: a second run of this file on the
-// box — a gate and a worker, which is the normal case here — collided with the squatter case, which owns the
-// port for its whole duration by design, and the loser's start cases failed the refuse-to-start path in ~200 ms.
-// A green commit read red, and no reader could tell that from a broken start script.
-const PANEL_PORT = await new Promise<number>(resolve => {
-  const probe = createServer()
-  probe.listen(0, '127.0.0.1', () => {
-    const port = (probe.address() as AddressInfo).port
-    probe.close(() => resolve(port))
-  })
-})
+// One panel port for this run, from a band only this file asks for, because the kernel re-issues a probe's freed port to the suite that asks next.
+const PANEL_PORT = await pickPanelPort(2)
 // Who holds the panel's port right now, for a failing start to name: "pid 4242 is holding it" reads as a
 // second run on this box, where exit code 1 alone reads as "the commit broke the start script".
 const portHolders = () => spawnSync('lsof', ['-nP', '-ti', `tcp:${PANEL_PORT}`], { encoding: 'utf8' }).stdout.trim().replace(/\s+/g, ' ') || 'nobody'
@@ -98,6 +89,13 @@ const started = async (extra: Record<string, string> = {}) => {
   expect(r.status, `${portHint()}\n${r.stderr}`).toBe(0)
   return r
 }
+// The engine's identity is a /proc read on Linux and `panel.pid`'s live pid everywhere else (engine_pids in
+// scripts/superagent), so off Linux a case that hands the panel to a non-engine process meets "an engine for
+// $STATE is already running" before it reaches the proof it exercises. These cases run on Linux, in CI.
+const itLinux = it.skipIf(process.platform !== 'linux')
+const pidAlive = (pid: number) => {
+  try { process.kill(pid, 0); return true } catch { return false }
+}
 const routerTab = () => readFileSync(join(herdrDir, 'tab.1.args'), 'utf8')
 const routerStart = () => readFileSync(join(herdrDir, 'start.superagent.args'), 'utf8')
 
@@ -164,7 +162,7 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     }
   })
 
-  it('frees the panel port when the router recorded that pid as its own panel', async () => {
+  itLinux('frees the panel port when the router recorded that pid as its own panel', async () => {
     // The refusal above is right about a stranger and fatal about us: our router rewrites its process title, so
     // `ps` shows no environment, the guard saw a squatter, and `restart` (stop, then refuse) left the fleet on
     // the old build. The pid the router recorded when it bound the panel is the second proof, and it is the
@@ -183,6 +181,9 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
       const holder = readFileSync(selfPid, 'utf8').trim()
       expect(holder, 'the port owner knows its own pid').toMatch(/^\d+$/)
       writeFileSync(join(state, 'panel.pid'), `${holder}\n`) // what the router wrote when it bound this port
+      // `start` is judged on the recorded-pid path, so the port has to show exactly one holder first: the
+      // previous case's router releases it asynchronously, and a stranger in `lsof` is the refuse-to-start path.
+      await vi.waitFor(() => expect(portHolders(), portHint()).toBe(holder), { timeout: 10_000 })
       const out = await run(['start'])
       expect(out.status, `${portHint()}\n${out.stderr}`).toBe(0)
       expect(routerTab(), 'the new router starts on the port the old one held').toContain(`PI_SUPERAGENT_PANEL_PORT=${PANEL_PORT}`)
@@ -193,6 +194,26 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
       squatter.kill()
       await reaped(squatter)
       await portFree()
+    }
+  })
+
+  it.skipIf(process.platform === 'linux')('off Linux the recorded panel pid is the engine, so a start over it refuses', async () => {
+    // The case above runs on Linux; this is the same water off Linux, where `engine_pids` has no /proc to read
+    // and takes the live pid in `panel.pid` as the engine. A start over that pid must refuse and name the
+    // remedy, not free the port: on this platform the recorded pid is the only engine fingerprint there is.
+    const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+    const holderPid = holder.pid
+    if (!holderPid) throw new Error('the holder did not start, so the recorded pid has no subject')
+    try {
+      await vi.waitFor(() => expect(pidAlive(holderPid), 'the holder is live').toBe(true), { timeout: 5000 })
+      writeFileSync(join(state, 'panel.pid'), `${holderPid}\n`)
+      const out = await run(['start'])
+      expect(out.status, 'a start over the recorded engine refuses').toBe(1)
+      expect(out.stderr, 'and names the engine it found').toMatch(/an engine for .* is already running \(pid .*/)
+      expect(out.stderr, 'and names the remedy').toMatch(/restart/)
+    } finally {
+      holder.kill()
+      await reaped(holder)
     }
   })
 
@@ -317,13 +338,15 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect((await run(['status'])).status).toBe(3)
   })
 
-  it('a start closes the engine tabs a dead pi left behind (agent-inbox#1022)', async () => {
+  itLinux('a start closes the engine tabs a dead pi left behind (agent-inbox#1022)', async () => {
     // Measured 2026-11-25: 10 tabs labelled `engine` with `agent_status=unknown` were still standing after the
     // `superagent restart` that fixed the stall, and 26 tabs were there after a boot. Each `start` opens one;
     // nothing had ever closed one. `unknown` is herdr's own word for a tab with no pi in it.
     for (let i = 2; i <= 11; i++) writeFileSync(join(herdrDir, `tab.${i}.args`), '--label engine --workspace w1\n')
     writeFileSync(join(herdrDir, 'tab.12.args'), '--label worker-12 --workspace w1\n')
     await started()
+    // The closes are the child's work: `start` writes the file after it asks, so the read needs the beat.
+    await vi.waitFor(() => expect(existsSync(join(herdrDir, 'closed')), 'the tab closes were recorded').toBe(true), { timeout: 10_000 })
     const closed = readFileSync(join(herdrDir, 'closed'), 'utf8').trim().split('\n').sort()
     expect(closed, 'all ten, in the same start that fixed the stall').toEqual(
       Array.from({ length: 10 }, (_, i) => `w1:t${i + 2}`).sort())

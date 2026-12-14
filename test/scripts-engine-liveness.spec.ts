@@ -5,13 +5,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { installPilot } from './pilot.js'
+import { pickPanelPort } from './support/panel-port.js'
 
 // The engine is a process and the tab is a terminal; the measured fault (2026-11-23 19:15) is the two disagreeing.
 const dirs: string[] = []
 const pids: number[] = []
 const SCRIPT = join(import.meta.dirname, '..', 'scripts', 'superagent')
 const FAKE = join(import.meta.dirname, 'fixtures', 'fake-herdr')
-const PANEL_PORT = 8899
+// Ask for a port on a band only this file uses. 8899 was a fixed constant, and a five-day-old dev server
+// held it, so every spec here reddened behind one refusal; the band keeps the suite clear of the other one.
+const PANEL_PORT = await pickPanelPort(2)
 chmodSync(FAKE, 0o755)
 
 let state: string, herdrDir: string
