@@ -1,6 +1,3 @@
 #!/usr/bin/env bash
-# Kernel stand-in for scripts/superagent: answers the platform question a macOS box answers, so the proofs a
-# box with no /proc has to fall back on are testable on the Linux runner CI has. Everything outside `uname`
-# stays the real thing: a suite that put this directory first on PATH keeps its real lsof, ps and kill, which
-# is what makes the shape faithful — only the kernel's answer about its own process table is the laptop's.
+# A kernel stand-in that answers the platform question the way macOS does, so a Linux runner can take the no-`/proc` branch; everything else on PATH stays real.
 printf 'Darwin\n'

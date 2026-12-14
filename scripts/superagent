@@ -300,13 +300,11 @@ pid_live() {
   [ "${state#Z}" = "$state" ]
 }
 
-# Does this kernel record every process somewhere this script can read? Linux answers twice over: `Linux`
-# from uname, and a mounted /proc. macOS answers no -- it has no /proc, and a router there rewrites its
-# process title, so `ps` shows no environment for it either -- which is why the proofs below fall back to the
-# pid the panel recorded. One named probe, on purpose: a branch decided by a bare `[ -d /proc ]` buried in the
-# scan is a branch the Linux runner CI has can never take, and the macOS half of this file has only ever been
-# run on a Mac. A suite hands the script a kernel that answers `Darwin` (test/fixtures/no-proc-table) and the
-# same branch runs on CI.
+# Does this kernel record every process somewhere this script can read? Linux answers twice over (`Linux` from
+# uname, and a mounted /proc); macOS has no /proc, and a router there rewrites its process title, so `ps` shows
+# no environment for it either -- which is why the proofs below fall back to the pid the panel recorded. Named
+# rather than inline: a branch the Linux runner CI has cannot take is a branch nobody tests, and a suite can put
+# a kernel that answers `Darwin` on PATH (test/fixtures/no-proc-table) and take it.
 kernel_has_proc() { [ "$(uname -s 2>/dev/null)" = Linux ] && [ -d /proc ]; }
 
 # The pids running the router loop for this state directory. Two sources, split by what the box can say:
@@ -380,19 +378,17 @@ port_listening() {
 }
 panel_busy() { port_listening "$PANEL_PORT"; }
 panel_listener_pids() { lsof -nP -a -ti "tcp:${PANEL_PORT}" -sTCP:LISTEN 2>/dev/null; }
-# The pid the router recorded when its panel bound, as the probe reads it: digits only, so a file written with
-# a CRLF names a pid rather than a string that matches nothing.
+# Digits only, so a panel.pid written with a CRLF names a pid rather than a string that matches nothing.
 recorded_panel_pid() {
   local p=''
   [ -f "$STATE/panel.pid" ] && p="$(tr -dc '0-9' < "$STATE/panel.pid")"
   printf '%s' "$p"
 }
-# True when the engine probe's whole answer is that recorded pid, on a box that has nothing more to say about
-# it. Where the kernel records processes, a pid on that list is an engine proved by name and environment, and
-# this is false: starting over it runs a second router on the config the operator just changed (2026-11-23).
-# Where the kernel records nothing, the record is the panel's own signature and the probe can name nothing
-# else -- so a start that refused here is a fleet that can never be started again once its herdr tab is lost,
-# which is the `restart` refusal this laptop hit.
+# True when the engine probe's whole answer is that recorded pid, on a box with nothing more to say about it.
+# Where the kernel records processes a pid on that list is an engine, proved by name and environment, and this
+# is false: starting over it runs a second router on the config the operator just changed (2026-11-23). Where
+# the kernel records nothing the record is the panel's own signature and the probe can name nothing else -- so
+# a start that refused here is a fleet that can never be started again once its herdr tab is lost.
 engines_are_the_recorded_panel() {
   local pid
   kernel_has_proc && return 1
@@ -400,11 +396,10 @@ engines_are_the_recorded_panel() {
   for pid in $1; do [ "$pid" = "$RECORDED_PANEL_PID" ] || return 1; done
   return 0
 }
-# End the process that recorded itself as the panel's owner, naming the pid. Reached only where
-# engines_are_the_recorded_panel is true, so this is not `stop` ending a proven engine: it is `start` taking
-# the panel back from the router that recorded it, the same act the port loop performs when the port is still
-# bound. SIGTERM here; the loop below holds the rest of its 10 s and the SIGKILL. The short wait is for the
-# kernel -- a panel's socket goes a moment after the process that bound it.
+# End the process that recorded itself as the panel's owner, naming the pid: not `stop` ending a proven engine,
+# which is what the check above guards, but `start` taking the panel back. SIGTERM here; the port loop below
+# holds the rest of its 10 s and the SIGKILL. The short wait is for the kernel -- a panel's socket goes a
+# moment after the process that bound it, and the loop reads that port.
 clear_recorded_panel() {
   local pid _
   for pid in "$@"; do
