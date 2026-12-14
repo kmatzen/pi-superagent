@@ -3696,7 +3696,14 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     await f.running.tick()
     await settle()
     for (let i = 0; i < 3; i++) { f.startJudgeRun(); f.endJudgeRun(); await settle() }
-    await until(() => /judge\.stalled/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')), 3000)
+    // The streak line publishes on a beat, and this fixture's beats come from `tick()`: reading the log alone
+    // waits on a timer that a whole-suite parallel run starves (measured on macOS under `npm test`, 1 of 1 file).
+    for (let i = 0; i < 40 && !/judge\.stalled/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')); i++) {
+      f.startJudgeRun()
+      f.endJudgeRun()
+      await f.running.tick()
+      await settle()
+    }
     const health = JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge
     expect(health.state, 'a lane that runs and decides nothing is not ok').toBe('error')
     expect(health.noDecision).toBeGreaterThanOrEqual(3)
