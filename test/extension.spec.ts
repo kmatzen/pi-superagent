@@ -4013,6 +4013,38 @@ describe('the judge alert quotes one clock (agent-inbox#1700)', () => {
     expect(answered.ageSec, 'the drought the alert is about is a day old').toBeGreaterThanOrEqual(86_000)
     expect(headlineSec(body), 'so the alert says a day, not the 310 s of a timeout').toBeGreaterThanOrEqual(86_000)
   }, 30_000)
+
+  it('a starved eval older than the last answer is the clock the headline names', async () => {
+    // The shape the headline must not mislabel: a judgement answered 5 min ago, and one eval owed an answer for 20.
+    const dir = tmp()
+    const store = new SqliteRepositories(join(dir, 'tickets.db'))
+    const answeredAt = new Date(Date.now() - 5 * 60_000).toISOString()
+    store.kv.set('router:judge-last-decision', { at: answeredAt, kind: 'accept' })
+    store.kv.set('router:last-decision', { at: answeredAt, kind: 'accept' })
+    store.threads.save({
+      key: 'github:#1713', ref: { source: 'github', id: '#1713' }, createdAt: '2026-12-14T09:00:00Z',
+      subscriptions: [], correlated: [], pending: [], meta: {},
+      evaluating: { id: 'e1713', threadKey: 'github:#1713', triggerIds: [], strength: 'explicit',
+        actor: { source: 'github', id: 'kmatzen' }, basis: { via: 'listed' }, policyVersion: 'v1',
+        startedAt: new Date(Date.now() - 20 * 60_000).toISOString(),
+        delivered: new Date(Date.now() - 20 * 60_000).toISOString(), deadline: '2999-01-01T00:00:00.000Z' },
+    } as never)
+    store.close()
+    const f = fixture(true, undefined, dir, undefined, { judgeStallMs: 900_000, judgeStallReportMs: 200, judgeReadyMs: 150 })
+    await f.running.tick()
+    await f.running.tick()
+    const body = await bodyOf(f)
+    const answeredLine = lineNaming(body, /Last judgement/)
+    const oldestLine = lineNaming(body, /Oldest eval/)
+    const answered = quotedPair(answeredLine)!
+    const oldestSec = Number(/: (\d+)s/.exec(oldestLine)![1])
+    expect(Math.abs(Date.now() - (answered.atMs + answered.ageSec * 1000)), 'the answered clock is one reading')
+      .toBeLessThanOrEqual(5_000)
+    expect(answeredLine, 'the answer 5 min ago is not what the 20 minutes measured').not.toMatch(/the clock the minutes/)
+    expect(oldestLine, 'the starved eval is').toMatch(/the clock the minutes above measure/)
+    expect(Math.abs(headlineSec(body) - oldestSec), 'the headline prints the starved eval\'s own age')
+      .toBeLessThanOrEqual(120)
+  }, 30_000)
 })
 
 // agent-inbox#1127: a worker that ends `waiting` says what it is waiting for. The rule that nobody had to name a

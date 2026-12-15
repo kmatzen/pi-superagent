@@ -2751,22 +2751,25 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     if (!githubApi) { log.line('warn', 'judge.stall_unreportable', { reason: 'no github source' }); return }
     const s = judgeState()
     const clocks = judgeClocks(now)
-    // The headline is the longest of the stall's clocks, and it is printed beside the timestamp it came from; the recorded clock alone reset every eval deadline (#1700).
-    const stallSec = Math.max(clocks.answered?.ageSec ?? 0, clocks.recorded.ageSec,
-      Math.round(unansweredMs / 1000), Math.round(streakMs / 1000))
+    const answeredSec = clocks.answered?.ageSec ?? 0
+    const oldestSec = Math.round(unansweredMs / 1000)
+    // The headline is the longest of the stall's clocks, and the clause naming it belongs on the line printing that
+    // number: an expiring eval stamps the recorded clock, and a starved eval out-ages the last answer (#1700).
+    const stallSec = Math.max(answeredSec, clocks.recorded.ageSec, oldestSec, Math.round(streakMs / 1000))
     const minutes = Math.round(stallSec / 60)
+    const measures = (sec: number): string => (sec === stallSec ? ' — the clock the minutes above measure.' : '.')
     const body = [
       `**The judge has decided nothing for ${minutes} minutes**, and ${s.unanswered} eval(s) are still waiting for its answer.`,
       '',
       clocks.answered
-        ? `- Last judgement answered: \`${clocks.answered.at}\` (${clocks.answered.kind || 'unknown'}), ${clocks.answered.ageSec}s ago — the clock the minutes above measure.`
+        ? `- Last judgement answered: \`${clocks.answered.at}\` (${clocks.answered.kind || 'unknown'}), ${clocks.answered.ageSec}s ago${measures(answeredSec)}`
         : '- Last judgement answered: none since this router booted, so the minutes above measure the oldest of the stall\u2019s clocks.',
       `- Last decision the engine recorded: \`${clocks.recorded.at}\` (${clocks.recorded.kind || 'none since boot'}), ${clocks.recorded.ageSec}s ago. An eval expiring on its own deadline records \`unavailable\` and stamps this clock, so it is not proof of an answer.`,
       `- Prompts fed to the judge: ${s.prompts}, runs that ended: ${s.runs}, turns that settled: ${s.settled}, queued: ${s.queued}.`,
       `- Runs that ended with no decision: ${s.noDecision}, ${s.consecutiveNoDecision} in a row, ${s.noDecisionAgeSec}s since the streak began. A turn the model lane kills still answers run_end, which is why the runs above are not proof.`,
       `- Judge session \`${s.session || 'none'}\`: ready=${s.ready}, wedged=${s.wedged}.`,
       `- Evals delivered since the last decision: ${s.deliveriesSinceDecision}.`,
-      `- Oldest eval the judge owes an answer to: ${s.unansweredAgeSec}s, with ${s.unanswered} unanswered.`,
+      `- Oldest eval the judge owes an answer to: ${oldestSec}s, with ${s.unanswered} unanswered${measures(oldestSec)}`,
       '',
       JUDGE_STALL_ALERT_TAIL,
     ].join('\n')
