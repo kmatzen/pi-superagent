@@ -11,14 +11,19 @@ const DETAIL_BULLETS = 6
 const DETAIL_WORDS = 160
 const QUESTION_WORDS = 40
 
-const INSIDER: Array<[RegExp, string]> = [
+const INSIDER: Array<[RegExp, string, boolean?]> = [
   [/(?<!\w)(~?\/[\w.-]+\/[\w./-]+|~?\/[\w.-]+)/, 'a file path'],
   [/\b[\w.-]+\/[\w.-]+[/.][\w./-]+\b/, 'a file path'],
   [/\b[0-9a-f]{7,40}\b/, 'a commit id'],
-  [/\b\d+\s*\/\s*\d+\b/, 'a test score'],
-  [/\b\d+\s*(?:passed|passing|passes|pass|failed|failing|fails?|checks?)\b/, 'a test count'],
+  [/\b\d+\s*\/\s*\d+\b/, 'a test score', true],
+  [/\b\d+\s*(?:passed|passing|passes|pass|failed|failing|fails?|checks?)\b/, 'a test count', true],
   [/`[^`]+`/, 'a code span'],
 ]
+/** A figure with a unit is the news on a ticket whose subject is that measurement (agent-inbox#1721, 17 refusals). */
+const MEASUREMENT = /\b\d+(?:[.,]\d+)?\s*(?:%|\b(?:GB|MB|KB|TB|GiB|MiB|KiB|TiB)(?:\/s)?\b|\b(?:ms|us|ns|bps|Gbps|Mbps)\b|\b(?:s|sec|secs|seconds|min|mins|minutes|h|hr|hrs|hours|days|weeks)\b|[x×])/i
+/** Actor, action and a unit is a reported finding; a bare "19/19 pass" has none of the three, so it stays refused. */
+const NAMED_ACTOR = /\b(?:I|we|our|my|the (?:fleet|router|box|janitor|worker|team|build|server|node|runner|test suite|cleaner))\b/i
+const NAMED_ACTION = /\b(?:fix(?:ed|es)?|add(?:ed|s)?|clear(?:ed|s)?|clean(?:ed|s)?|free(?:d|s)?|merge[ds]?|ship(?:s|ped)?|release[ds]?|move[ds]?|remov[ee]d|delet(?:ed|es)|start(?:ed|s)?|restore[ds]?|raise[ds]?|bump(?:ed|s)?|install(?:ed|s)?|wrote|built|found|report(?:ed|s)?|land(?:ed|s)?|open(?:ed|s)?|pass(?:ed|es)?|fail(?:s|ed)?|can (?:start|run|proceed))\b/i
 const JARGON = ('worktree jsonl launchd tmux pane poller symlink md5 socket pid traceback stdin stdout regex daemon sha markdown '
   + 'footer lease heartbeat artifact cutover json rpc cdp e2e unit-test test-suite gate gates boilerplate idempotent fail-open fail-closed').split(' ')
 const URL = /https?:\/\/\S+|www\.\S+/g
@@ -59,7 +64,9 @@ function leadProblems(lead: string, leadLimit: number): string[] {
   const plain = lead.replace(URL, ' ')
   const n = words(plain)
   if (n > leadLimit) out.push(`line 1 is ${n} words (at most ${leadLimit}): keep it to the news, and move the rest down`)
-  const insider = INSIDER.find(([pattern]) => pattern.test(plain))
+  // Only the two number-shaped rules lift, so a path, commit id, code span or insider word refuses the same lead.
+  const reports = MEASUREMENT.test(plain) && NAMED_ACTOR.test(plain) && NAMED_ACTION.test(plain)
+  const insider = INSIDER.find(([pattern, , numbersOnly]) => pattern.test(plain) && !(numbersOnly && reports))
   if (insider) out.push(`line 1 contains ${insider[1]} (${plain.match(insider[0])![0].slice(0, 40)}): the reader has no context for it, so move it to Details`)
   const jargon = JARGON.filter(w => new RegExp(`\\b${escape(w)}\\b`, 'i').test(plain))
   if (jargon.length) out.push(`line 1 uses insider words (${jargon.slice(0, 4).join(', ')}): say it in common words`)

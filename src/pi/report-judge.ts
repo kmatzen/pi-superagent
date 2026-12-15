@@ -20,9 +20,12 @@ Decide one thing: after reading this report, can you act? You can act when the p
 - what each link is for, when a link is offered.
 
 Judge only what a reader of this page can understand and act on. Do not judge style, taste, length, tone, formatting,
-punctuation, file paths, identifiers, or how the work was done. Do not invent requirements the page does not raise. A
-short report that is complete passes. A report that names a decision you must make and gives what that decision needs
-passes.`
+punctuation, file paths, identifiers, units of measurement, counts of tests, the ticket's own vocabulary, or how the
+work was done. When the ticket is about a measurement — free disk, build time, size, cost, count, speed — the figure IS
+the news: a report that names the number, its unit, and what it is measured against is complete on that point, and
+refusing it for carrying the figure refuses the only wording that can carry the ticket. Do not invent requirements the
+page does not raise. A short report that is complete passes. A report that names a decision you must make and gives
+what that decision needs passes.`
 
 export function judgePrompt(page: IssuePage, draft: JudgeDraft): string {
   const comments = (page.comments ?? []).slice(-30)
@@ -44,8 +47,9 @@ ${(draft.summary ?? '').trim()}
 ${draft.question ? `\nQUESTION IT ASKS: ${String(draft.question).trim()}` : ''}
 
 Answer with JSON only: {"enough": true|false, "missing": ["one thing you cannot act on, in plain words", ...]}
-One sentence per item: name what is missing, not how you would rewrite it. If you can act, return
-{"enough": true, "missing": []}.`
+One sentence per item: name what is missing, not how you would rewrite it, and when you call words in the report
+unreadable, quote those words — a verdict that names no phrase gives the writer nothing to remove. If you can act,
+return {"enough": true, "missing": []}.`
 }
 
 export function parseVerdict(text: string): JudgeVerdict | null {
