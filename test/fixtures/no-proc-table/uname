@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# A kernel stand-in that answers the platform question the way macOS does, so a Linux runner can take the no-`/proc` branch; everything else on PATH stays real.
+printf 'Darwin\n'
