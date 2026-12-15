@@ -3641,7 +3641,9 @@ describe('the judge wedges (agent-inbox#1022)', () => {
 
     expect(f.created, 'a person sees it on the board without ssh').toHaveLength(1)
     expect(f.created[0]!.title).toMatch(/judge decided nothing for \d+ minutes/)
-    expect(f.created[0]!.body).toMatch(/Last decision: `[^`]+`/)
+    expect(f.created[0]!.body).toMatch(/Last judgement answered: none since this router booted/)
+    expect(f.created[0]!.body, 'the clock an eval expiring stamps is quoted as a record, never as the decision')
+      .toMatch(/Last decision the engine recorded: `[^`]+` \([^)]*\), \d+s ago/)
     expect(f.created[0]!.body).toMatch(/superagent restart/)
     expect(f.running.judgeState().stalled, 'the panel and /api/state read the same verdict').toBe(true)
 
@@ -3937,6 +3939,112 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     expect(stored?.kind, 'the clock a restart reads').toBe('ignore')
     expect(Date.parse(stored!.at), 'stamped now').toBeGreaterThan(Date.now() - 60_000)
   })
+})
+
+// agent-inbox#1700: the alert of 2026-12-12T09:52Z said "decided nothing for 5 minutes" beside a last judgement
+// answered ~16 h earlier, because the clock it printed is stamped by an eval expiring. One reading, one clock.
+describe('the judge alert quotes one clock (agent-inbox#1700)', () => {
+  const lineNaming = (body: string, what: RegExp) => body.split('\n').find(l => what.test(l)) ?? ''
+  const quotedPair = (line: string) => {
+    const m = /`(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z)`[^\n]*?, (\d+)s ago/.exec(line)
+    return m ? { atMs: Date.parse(m[1]!), ageSec: Number(m[2]) } : null
+  }
+  const agrees = (body: string) => [...body.matchAll(/`(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z)`[^\n]*?, (\d+)s ago/g)]
+    .map(m => Math.abs(Date.now() - (Date.parse(m[1]!) + Number(m[2]) * 1000)))
+  const headlineSec = (body: string) => Number(/decided nothing for (\d+) minutes/.exec(body)![1]) * 60
+  const bodyOf = async (f: { created: Array<{ body: string }>, dir: string }) => {
+    await until(() => /judge\.stall_reported/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')), 5_000)
+    expect(f.created, 'a person sees the alert on the board').toHaveLength(1)
+    return f.created[0]!.body
+  }
+
+  it('an idle judge that has never answered quotes no age for an answer that never happened', async () => {
+    // The judge cannot open, every judgement goes to the pane, nothing is answered: the clock of answers is empty.
+    const f = fixture(true, undefined, undefined, undefined, { judgeFails: true, judgeStallMs: 250, judgeStallReportMs: 200 })
+    f.addComment('1710', 'octocat', 'rotate the staging keys tonight')
+    await f.running.tick()
+    const body = await bodyOf(f)
+    const answered = lineNaming(body, /Last judgement/)
+    expect(answered, 'the alert states the clock of answers').not.toBe('')
+    expect(answered, 'the sentinel a machine reads is not prose a person reads').not.toMatch(/-?\d+s ago/)
+    expect(agrees(body).length, 'the clocks that exist are quoted').toBeGreaterThan(0)
+    expect(Math.max(...agrees(body)), 'every quoted timestamp is its quoted age from now').toBeLessThanOrEqual(5_000)
+  }, 30_000)
+
+  it('a stalled judge\'s headline minutes are the age of the timestamp it prints', async () => {
+    const dir = tmp()
+    const store = new SqliteRepositories(join(dir, 'tickets.db'))
+    store.kv.set('router:last-decision', { at: new Date(Date.now() - 20 * 60_000).toISOString(), kind: 'accept' })
+    store.close()
+    const f = fixture(true, undefined, dir, undefined, { judgeStallMs: 250, judgeStallReportMs: 200, judgeReadyMs: 150 })
+    f.addComment('1711', 'octocat', 'rotate the production keys too')
+    await f.running.tick()
+    await f.running.tick()
+    const body = await bodyOf(f)
+    const answered = quotedPair(lineNaming(body, /Last judgement/))!
+    expect(answered.ageSec, 'the clock of answers carried over the restart').toBeGreaterThanOrEqual(1190)
+    expect(Math.abs(Date.now() - (answered.atMs + answered.ageSec * 1000)), 'timestamp and age are one reading')
+      .toBeLessThanOrEqual(5_000)
+    expect(Math.abs(headlineSec(body) - answered.ageSec), 'the headline measures that same instant')
+      .toBeLessThanOrEqual(120)
+  }, 30_000)
+
+  it('the 310s case that fired the card: a timeout-stamped record is not the decision the headline measures', async () => {
+    // The state of that minute exactly: an eval expired 310 s ago, the last answer is a day old, one eval owed.
+    const dir = tmp()
+    const store = new SqliteRepositories(join(dir, 'tickets.db'))
+    store.kv.set('router:judge-last-decision', { at: new Date(Date.now() - 310_000).toISOString(), kind: 'unavailable' })
+    store.kv.set('router:last-decision', { at: new Date(Date.now() - 24 * 3600_000).toISOString(), kind: 'accept' })
+    store.close()
+    const f = fixture(true, undefined, dir, undefined, { judgeStallMs: 900_000, judgeStallReportMs: 200, judgeReadyMs: 150 })
+    f.addComment('1712', 'octocat', 'rotate the staging keys tonight')
+    await f.running.tick()
+    await f.running.tick()
+    const body = await bodyOf(f)
+    const answered = quotedPair(lineNaming(body, /Last judgement/))!
+    const recordLine = lineNaming(body, /Last decision/)
+    const record = quotedPair(recordLine)!
+    expect(Math.abs(Date.now() - (answered.atMs + answered.ageSec * 1000)), 'the answered clock is one reading')
+      .toBeLessThanOrEqual(5_000)
+    expect(Math.abs(Date.now() - (record.atMs + record.ageSec * 1000)), 'the record clock is one reading')
+      .toBeLessThanOrEqual(5_000)
+    expect(record.ageSec, 'the record clock is the 310 s of the eval that expired').toBeLessThan(600)
+    expect(recordLine, 'and the alert says a record, not a decision').toMatch(/recorded/)
+    expect(answered.ageSec, 'the drought the alert is about is a day old').toBeGreaterThanOrEqual(86_000)
+    expect(headlineSec(body), 'so the alert says a day, not the 310 s of a timeout').toBeGreaterThanOrEqual(86_000)
+  }, 30_000)
+
+  it('a starved eval older than the last answer is the clock the headline names', async () => {
+    // The shape the headline must not mislabel: a judgement answered 5 min ago, and one eval owed an answer for 20.
+    const dir = tmp()
+    const store = new SqliteRepositories(join(dir, 'tickets.db'))
+    const answeredAt = new Date(Date.now() - 5 * 60_000).toISOString()
+    store.kv.set('router:judge-last-decision', { at: answeredAt, kind: 'accept' })
+    store.kv.set('router:last-decision', { at: answeredAt, kind: 'accept' })
+    store.threads.save({
+      key: 'github:#1713', ref: { source: 'github', id: '#1713' }, createdAt: '2026-12-14T09:00:00Z',
+      subscriptions: [], correlated: [], pending: [], meta: {},
+      evaluating: { id: 'e1713', threadKey: 'github:#1713', triggerIds: [], strength: 'explicit',
+        actor: { source: 'github', id: 'kmatzen' }, basis: { via: 'listed' }, policyVersion: 'v1',
+        startedAt: new Date(Date.now() - 20 * 60_000).toISOString(),
+        delivered: new Date(Date.now() - 20 * 60_000).toISOString(), deadline: '2999-01-01T00:00:00.000Z' },
+    } as never)
+    store.close()
+    const f = fixture(true, undefined, dir, undefined, { judgeStallMs: 900_000, judgeStallReportMs: 200, judgeReadyMs: 150 })
+    await f.running.tick()
+    await f.running.tick()
+    const body = await bodyOf(f)
+    const answeredLine = lineNaming(body, /Last judgement/)
+    const oldestLine = lineNaming(body, /Oldest eval/)
+    const answered = quotedPair(answeredLine)!
+    const oldestSec = Number(/: (\d+)s/.exec(oldestLine)![1])
+    expect(Math.abs(Date.now() - (answered.atMs + answered.ageSec * 1000)), 'the answered clock is one reading')
+      .toBeLessThanOrEqual(5_000)
+    expect(answeredLine, 'the answer 5 min ago is not what the 20 minutes measured').not.toMatch(/the clock the minutes/)
+    expect(oldestLine, 'the starved eval is').toMatch(/the clock the minutes above measure/)
+    expect(Math.abs(headlineSec(body) - oldestSec), 'the headline prints the starved eval\'s own age')
+      .toBeLessThanOrEqual(120)
+  }, 30_000)
 })
 
 // agent-inbox#1127: a worker that ends `waiting` says what it is waiting for. The rule that nobody had to name a

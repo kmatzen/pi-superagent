@@ -762,27 +762,42 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     }
     return { ageMs, count }
   }
-  /** The judge's state in one object, for the panel, `/api/state` and health.json. */
-  const judgeState = (): Record<string, unknown> => ({
-    session: judge?.sessionId ?? '',
-    ready: judge?.ready === true,
-    wedged: judge?.wedged === true,
-    prompts: judgeStats.prompts, absorbed: judgeStats.absorbed, runs: judgeStats.runs, settled: judgeStats.settled,
-    noDecision: judgeStats.noDecision,
-    consecutiveNoDecision,
-    noDecisionAgeSec: noDecisionStreakSince ? Math.max(0, Math.round((Date.now() - noDecisionStreakSince) / 1000)) : 0,
-    decisionClockCarried: !!carriedDecision,
-    queued: judgeQueue.length,
-    paneFallbacks,
-    paneFallbackAgeSec: paneFallbackSince ? Math.max(0, Math.round((Date.now() - paneFallbackSince) / 1000)) : 0,
-    lastDecisionAt: new Date(lastDecisionAt).toISOString(),
-    lastDecisionAgeSec: Math.max(0, Math.round((Date.now() - lastDecisionAt) / 1000)),
-    lastAnswerAt: lastAnswerAt ? new Date(lastAnswerAt).toISOString() : '',
-    lastAnswerKind,
-    deliveriesSinceDecision,
-    ...unansweredFields(),
-    stalled: judgeStallAt > 0,
+  /** One reading of both clocks, each with the age of the instant it prints; the recorded one is stamped by an expiring eval (#1700). */
+  const judgeClocks = (now: number): {
+    answered: { at: string; kind: string; ageSec: number } | null
+    recorded: { at: string; kind: string; ageSec: number }
+  } => ({
+    answered: lastAnswerAt
+      ? { at: new Date(lastAnswerAt).toISOString(), kind: lastAnswerKind, ageSec: Math.max(0, Math.round((now - lastAnswerAt) / 1000)) }
+      : null,
+    recorded: { at: new Date(lastDecisionAt).toISOString(), kind: lastDecisionKind, ageSec: Math.max(0, Math.round((now - lastDecisionAt) / 1000)) },
   })
+  /** The judge's state in one object, for the panel, `/api/state` and health.json: ages of one instant. */
+  const judgeState = (): Record<string, unknown> => {
+    const now = Date.now()
+    const clocks = judgeClocks(now)
+    return {
+      session: judge?.sessionId ?? '',
+      ready: judge?.ready === true,
+      wedged: judge?.wedged === true,
+      prompts: judgeStats.prompts, absorbed: judgeStats.absorbed, runs: judgeStats.runs, settled: judgeStats.settled,
+      noDecision: judgeStats.noDecision,
+      consecutiveNoDecision,
+      noDecisionAgeSec: noDecisionStreakSince ? Math.max(0, Math.round((now - noDecisionStreakSince) / 1000)) : 0,
+      decisionClockCarried: !!carriedDecision,
+      queued: judgeQueue.length,
+      paneFallbacks,
+      paneFallbackAgeSec: paneFallbackSince ? Math.max(0, Math.round((now - paneFallbackSince) / 1000)) : 0,
+      lastDecisionAt: clocks.recorded.at,
+      lastDecisionKind: clocks.recorded.kind,
+      lastDecisionAgeSec: clocks.recorded.ageSec,
+      lastAnswerAt: clocks.answered?.at ?? '',
+      lastAnswerKind: clocks.answered?.kind ?? '',
+      deliveriesSinceDecision,
+      ...unansweredFields(now),
+      stalled: judgeStallAt > 0,
+    }
+  }
 
   let engine!: Engine
   let executorRef: PiExecutor | undefined
@@ -2714,11 +2729,12 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   /** The clock the engine stamps its Evals with, which is the only one their ages can be measured against. */
   const engineNowMs = (): number => Date.parse(deps.now ? deps.now() : new Date().toISOString())
   /** The same measurement the alarm reads, published to the panel, `/api/state` and health.json. */
-  const unansweredFields = (): { unanswered: number; unansweredAgeSec: number; lastAnswerAgeSec: number; turnsFailed: number } => {
+  const unansweredFields = (now = Date.now()): { unanswered: number; unansweredAgeSec: number; lastAnswerAgeSec: number; turnsFailed: number } => {
     const { ageMs, count } = unansweredEvals(engineNowMs())
     return {
       unanswered: count, unansweredAgeSec: Math.max(0, Math.round(ageMs / 1000)),
-      lastAnswerAgeSec: lastAnswerAt ? Math.max(0, Math.round((Date.now() - lastAnswerAt) / 1000)) : -1,
+      // -1 is "no judgement answered since boot" for a machine reader; the alert's prose says it in words.
+      lastAnswerAgeSec: lastAnswerAt ? Math.max(0, Math.round((now - lastAnswerAt) / 1000)) : -1,
       turnsFailed: judgeStats.turnsFailed,
     }
   }
@@ -2728,32 +2744,42 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   let judgeHealth: Record<string, unknown> | null = null
   /** One alert per issue per day: the poll beats every 30 s, and 480 alerts a day teach nobody to read them. */
   const JUDGE_ALERT_KEY = 'router:judge-alert'
-  const alertStall = (ageSec: number): void => {
+  const alertStall = (now: number, unansweredMs: number, streakMs: number): void => {
     const day = (deps.now ? deps.now() : new Date().toISOString()).slice(0, 10)
     const said = repos.kv.get<{ day: string; issue?: number }>(JUDGE_ALERT_KEY)
     if (said?.day === day) return
     if (!githubApi) { log.line('warn', 'judge.stall_unreportable', { reason: 'no github source' }); return }
     const s = judgeState()
+    const clocks = judgeClocks(now)
+    const answeredSec = clocks.answered?.ageSec ?? 0
+    const oldestSec = Math.round(unansweredMs / 1000)
+    // The headline is the longest of the stall's clocks, and the clause naming it belongs on the line printing that
+    // number: an expiring eval stamps the recorded clock, and a starved eval out-ages the last answer (#1700).
+    const stallSec = Math.max(answeredSec, clocks.recorded.ageSec, oldestSec, Math.round(streakMs / 1000))
+    const minutes = Math.round(stallSec / 60)
+    const measures = (sec: number): string => (sec === stallSec ? ' — the clock the minutes above measure.' : '.')
     const body = [
-      `**The judge has decided nothing for ${Math.round(ageSec / 60)} minutes**, and ${s.unanswered} eval(s) are still waiting for its answer.`,
+      `**The judge has decided nothing for ${minutes} minutes**, and ${s.unanswered} eval(s) are still waiting for its answer.`,
       '',
-      `- Last decision: \`${s.lastDecisionAt}\` (${lastDecisionKind || 'none since boot'}), ${s.lastDecisionAgeSec}s ago.`,
-      `- Last judgement the judge ANSWERED: \`${s.lastAnswerAt || 'none'}\` (${lastAnswerKind || 'none'}), ${s.lastAnswerAgeSec}s ago.`,
+      clocks.answered
+        ? `- Last judgement answered: \`${clocks.answered.at}\` (${clocks.answered.kind || 'unknown'}), ${clocks.answered.ageSec}s ago${measures(answeredSec)}`
+        : '- Last judgement answered: none since this router booted, so the minutes above measure the oldest of the stall\u2019s clocks.',
+      `- Last decision the engine recorded: \`${clocks.recorded.at}\` (${clocks.recorded.kind || 'none since boot'}), ${clocks.recorded.ageSec}s ago. An eval expiring on its own deadline records \`unavailable\` and stamps this clock, so it is not proof of an answer.`,
       `- Prompts fed to the judge: ${s.prompts}, runs that ended: ${s.runs}, turns that settled: ${s.settled}, queued: ${s.queued}.`,
       `- Runs that ended with no decision: ${s.noDecision}, ${s.consecutiveNoDecision} in a row, ${s.noDecisionAgeSec}s since the streak began. A turn the model lane kills still answers run_end, which is why the runs above are not proof.`,
       `- Judge session \`${s.session || 'none'}\`: ready=${s.ready}, wedged=${s.wedged}.`,
       `- Evals delivered since the last decision: ${s.deliveriesSinceDecision}.`,
-      `- Oldest eval the judge owes an answer to: ${s.unansweredAgeSec}s, with ${s.unanswered} unanswered.`,
+      `- Oldest eval the judge owes an answer to: ${oldestSec}s, with ${s.unanswered} unanswered${measures(oldestSec)}`,
       '',
       JUDGE_STALL_ALERT_TAIL,
     ].join('\n')
-    const title = `fleet: the judge decided nothing for ${Math.round(ageSec / 60)} minutes (${cfg.githubRepo ?? 'no repo'})`
+    const title = `fleet: the judge decided nothing for ${minutes} minutes (${cfg.githubRepo ?? 'no repo'})`
     const saidOn = cfg.alertIssue
       ? githubApi.postComment(cfg.alertIssue, body).then(() => cfg.alertIssue)
       : githubApi.createIssue?.(title, body) ?? Promise.reject(new Error('this github api cannot file an issue'))
     void saidOn.then(issue => {
       repos.kv.set(JUDGE_ALERT_KEY, { day, issue })
-      log.line('info', 'judge.stall_reported', { issue, day, ageSec })
+      log.line('info', 'judge.stall_reported', { issue, day, stallSec })
     }).catch((error: unknown) => log.line('warn', 'judge.stall_report_failed', { error: String(error).slice(0, 200) }))
   }
   const noteJudge = (now: number): void => {
@@ -2788,7 +2814,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     if (first) {
       judgeStallAt = now
       lastJudgeReport = now
-      alertStall(Math.max(ageSec, Math.round(streakMs / 1000)))
+      alertStall(now, unansweredMs, streakMs)
     } else if (now - lastJudgeReport < judgeStallReportMs) return
     const s = judgeState()
     const alarmByStreak = streakMs > unansweredMs
