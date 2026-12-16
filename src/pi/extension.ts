@@ -974,6 +974,9 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       // One line per drop, so the count the operator wants is a grep: the judge's turns are the currency here.
       else if (event.type === 'trigger.repeat') log.line('info', 'trigger.repeat', { trigger: event.data.triggerId,
         thread: event.data.threadKey, decided: event.data.decisionId, kind: event.data.kind })
+      // An answer that named a superseded eval is the one the operator reads as a refusal: say where it went instead.
+      else if (event.type === 'eval.supersededDecision') log.line('info', 'eval.superseded_decision', {
+        eval: event.data.evalId, decided: event.data.decidedEvalId, thread: event.data.threadKey })
     },
     executor: {
       start: (ticket, assignment) => afterCommit('start', async () => {
@@ -2010,7 +2013,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       // One open ticket per thread: its messages belong to its worker. The judge once accepted a second
       // ticket on a thread whose first ticket was right there in its prompt.
       const thread = assessor.threadOf(a.evalId)
-      const candidate = assessor.candidateOf(a.evalId)
+      // The answer can name a copy of the card whose eval was released; its text feeds the gates, the engine decides (#257).
+      const candidate = assessor.candidateOf(a.evalId) ?? assessor.supersededOf(a.evalId)
       const owner = a.kind === 'accept' && thread
         ? repos.tickets.open().find(t => t.channels.some(c => `${c.source}:${c.thread}` === thread))
         : undefined
@@ -2056,7 +2060,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       }
       // A mandate with no pass bar launches a worker that cannot be shown done. The engine derives the mandate's
       // bar from the ask's text; this is the judge's chance to state it, then the asker's notice (agent-inbox#1313).
-      if (a.kind === 'accept' && !(a.bar ?? '').trim() && !passBar(askText(assessor.candidateOf(a.evalId)))) {
+      if (a.kind === 'accept' && !(a.bar ?? '').trim() && !passBar(askText(candidate))) {
         const tries = (barRefusals.get(a.evalId) ?? 0) + 1
         if (tries <= MAX_BAR_REFUSALS) {
           barRefusals.set(a.evalId, tries)
@@ -2065,7 +2069,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         }
         barRefusals.delete(a.evalId)
         // Park it where the person will see it: the refusal is the Decision, this is the word on their issue.
-        const asker = assessor.candidateOf(a.evalId)?.triggers.find(item => item.human && !!item.channel)
+        const asker = candidate?.triggers.find(item => item.human && !!item.channel)
         if (asker) {
           try { engine.reply({ purpose: 'answer', triggerId: asker.id, text: NO_BAR_NOTICE }) }
           catch (error) { log.line('warn', 'accept.bar_notice_failed', { eval: a.evalId, error: String(error).slice(0, 200) }) }

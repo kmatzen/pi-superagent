@@ -89,6 +89,8 @@ export interface DomainEvents {
   /** The ready sweep asked the judge about an idle open ask: `passed` is each issue it ranked over, with the rule. */
   'trigger.swept': { triggerId: string; threadKey: string; passed: { thread: string; reason: string }[] }
   'eval.started': { evalId: string; threadKey: string; triggerIds: string[]; strength: Strength }
+  /** A Decision naming an Eval a copy of the same card replaced, applied to the Eval that stands (#257). */
+  'eval.supersededDecision': { evalId: string; decidedEvalId: string; threadKey: string }
   'decision.recorded': { decisionId: string; kind: DecisionKind; threadKey: string }
   'ticket.created': { ticketId: string; decisionId: string; strength: Strength }
   /** A real parent/child edge between two tickets, stated by the main Session. */

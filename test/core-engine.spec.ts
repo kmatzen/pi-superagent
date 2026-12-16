@@ -266,6 +266,74 @@ describe('eval', () => {
     expect(h.repo.threads.get('chat:t1')).not.toHaveProperty('expired')
   })
 })
+// The ready sweep files a card again every `evalTimeoutMs`, and a Source that re-reads an ask gives it a new id, so a copy
+// takes the Thread's slot while the judge is still reading the card it is answering. Every answer then named the copy its
+// own Eval had replaced, and the refusal threw it away: four copies of board issue 1758 and three of 1759 between 02:00Z
+// and 02:40Z, and no card decided (kmatzen/pi-superagent#257). A refusal right for a different card is wrong for a copy.
+describe('a decision naming the eval a copy of the same card replaced', () => {
+  const accept = { kind: 'accept' as const, title: 'Fix', scope: 'small', reason: 'requested', acknowledgement: 'ok' }
+  /** Deliver the standing Eval, then let each id's copy of the card be filed after its deadline passes. */
+  function refiled(h: ReturnType<typeof harness>, ids: string[], text: string): Candidate {
+    h.engine.candidateDelivered(h.requests.at(-1)!.evalId)
+    for (const id of ids) {
+      h.tick(61)
+      h.engine.receive(trigger(id, { text }))
+      h.pump()
+      h.engine.candidateDelivered(h.requests.at(-1)!.evalId)
+    }
+    return h.requests.at(-1)!
+  }
+  it('decides the card on the Eval that stands, so its ticket and its worker exist', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const answered = h.requests[0]!
+    const current = refiled(h, ['2'], 'message 1')
+    expect(current.triggers.map(t => t.id), 'the copy joins the Trigger the expired Eval queued again').toEqual(['1', '2'])
+    expect(() => h.engine.decide('1', { ...accept, evalId: answered.evalId })).not.toThrow()
+    h.settle()
+    expect(h.repo.tickets.open()).toHaveLength(1)
+    expect(h.executor.start).toHaveBeenCalledOnce()
+  })
+  it('stores the newest Eval\'s identity, and the card launches one worker, not two', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const answered = h.requests[0]!
+    const current = refiled(h, ['2'], 'message 1')
+    const decision = h.engine.decide('1', { ...accept, evalId: answered.evalId })
+    h.settle()
+    expect(decision.evalId, 'the Decision belongs to the Eval that stands, not the one the answer named').toBe(current.evalId)
+    expect(h.repo.decisions.byThread('chat:t1').at(-1)!.evalId).toBe(current.evalId)
+    expect(h.repo.triggers.disposition('1')!.evalId, 'and so is the Trigger\'s own record').toBe(current.evalId)
+    expect(() => h.decide(current, accept)).toThrow('has finished or a later eval replaced it')
+    expect(h.repo.tickets.open()).toHaveLength(1)
+    expect(h.executor.start, 'the copy\'s own answer launches no second worker').toHaveBeenCalledOnce()
+  })
+  it('keeps the refusal when the Eval that stands is a different card on the Thread', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const answered = h.requests[0]!
+    // Three re-files, each with its own words: past the re-queue bound the third Eval ends `unavailable` and drops its
+    // Triggers from the queue, so the Eval that stands next judges a different card alone.
+    const current = refiled(h, ['2', '3', '4'], 'a different ask')
+    expect(current.triggers.map(t => t.id)).toEqual(['4'])
+    expect(() => h.engine.decide('1', { kind: 'ignore', reason: 'chatter', evalId: answered.evalId }))
+      .toThrow('has finished or a later eval replaced it')
+    expect(h.repo.decisions.byThread('chat:t1').every(d => d.kind !== 'ignore'), 'the refusal decides nothing').toBe(true)
+    expect(h.decide(current, { kind: 'ignore', reason: 'chatter' }).kind).toBe('ignore')
+  })
+  it('decides the card the sweep filed seven times in forty minutes, and decides it once', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const answered = h.requests[0]!
+    const current = refiled(h, ['2', '3', '4', '5', '6', '7'], 'message 1')
+    expect(h.requests, 'the filing\'s shape: seven copies of one card, each delivered').toHaveLength(7)
+    const decision = h.engine.decide('1', { ...accept, evalId: answered.evalId })
+    h.settle()
+    expect(decision.evalId, 'the answer to the first copy is the answer to the copy that stands').toBe(current.evalId)
+    expect(h.repo.tickets.open()).toHaveLength(1)
+    expect(h.executor.start).toHaveBeenCalledOnce()
+  })
+})
 describe('subscription fan-out', () => {
   it('delivers a person\'s later message on a subscribed thread to the live ticket as context, and not to Eval', async () => {
     const h = harness()
