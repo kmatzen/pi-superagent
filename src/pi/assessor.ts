@@ -26,6 +26,9 @@ export interface AssessorOptions {
 /** What a judge sees is the trigger set and the strength; that is what an answer belongs to. */
 export const memoKey = (c: Candidate): string => `${[...c.triggers].map(t => t.id).sort().join('|')}|${c.strength}`
 
+/** Released evals, newest last: 16 spans a judge cycle and bounds a router that runs for weeks. */
+const RELEASED_KEPT = 16
+
 export const renderCandidate = (c: Candidate): string => {
   const ticketLine = (t: Ticket): string => {
     const latest = t.assignments?.at(-1)
@@ -91,6 +94,10 @@ export class SessionAssessor implements Assessor {
   // the model answered out of order, and the tail expired. Queued, each costs ~15 s and gets its own turn.
   private readonly queue: string[] = []
   private inFlight: string | null = null
+  /** The candidates this assessor let go, newest last: the late answer to a superseded card names one of these. */
+  private readonly released = new Map<string, Candidate>()
+  /** Evals already answered: without this, a duplicate answer would decide the copy that replaced them. */
+  private readonly answered: string[] = []
 
   constructor(private readonly engine: () => Engine, private readonly pilot: SessionPilot,
               private readonly options: AssessorOptions = {}) {}
@@ -139,19 +146,30 @@ export class SessionAssessor implements Assessor {
 
   get inFlightEval(): string | null { return this.inFlight }
 
-  threadOf(evalId: string): string | undefined { return this.pending.get(evalId)?.thread.key }
+  threadOf(evalId: string): string | undefined { return this.pending.get(evalId)?.thread.key ?? this.supersededOf(evalId)?.thread.key }
 
   /** The Candidate still outstanding for an eval: its accept is derived from the text of its triggers. */
   candidateOf(evalId: string): Candidate | undefined { return this.pending.get(evalId) }
 
+  /** The Candidate of a released, unanswered eval; only the engine knows whether its card is the one being decided (#257). */
+  supersededOf(evalId: string): Candidate | undefined {
+    return this.answered.includes(evalId) ? undefined : this.released.get(evalId)
+  }
+
   release(evalId: string): void {
+    const candidate = this.pending.get(evalId)
     this.pending.delete(evalId)
+    if (candidate) {
+      this.released.set(evalId, candidate)
+      while (this.released.size > RELEASED_KEPT) this.released.delete(this.released.keys().next().value as string)
+    }
     if (this.inFlight === evalId) { this.inFlight = null; this.drain() }
   }
 
   // The ticket_decide tool lands here; only the engine decides whether an answer still counts.
   decide(evalId: string, outcome: AssessmentOutcome): void {
-    const candidate = this.pending.get(evalId)
+    // A late answer naming a released eval is the re-filed card's race: route it to the engine, which decides. (#257)
+    const candidate = this.pending.get(evalId) ?? this.supersededOf(evalId)
     if (!candidate) throw new UserError('evalFinished', { eval: evalId })
     const trigger = candidate.triggers[0]
     if (!trigger) throw new UserError('notAdmissible', { reason: 'this eval carries no trigger' })
@@ -159,6 +177,8 @@ export class SessionAssessor implements Assessor {
     // The answer is spent whether the engine takes it or refuses it; rethrow the refusal, free the slot on the way out.
     try {
       this.engine().decide(trigger.id, { ...outcome, evalId })
+      this.answered.push(evalId)
+      while (this.answered.length > RELEASED_KEPT) this.answered.shift()
     } catch (error) {
       this.options.onStuck?.('decide', evalId, error)
       throw error

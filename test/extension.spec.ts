@@ -262,6 +262,33 @@ describe('the router extension', () => {
     expect(posted[0]!.issue).toBe(150)
   })
 
+  // The filing's shape, end to end: kmatzen/pi-superagent#257, measured 2026-12-16 02:00Z-02:40Z on the board, four
+  // copies of issue 1758 and three of 1759 delivered, every answer naming the eval its own copy had replaced.
+  it('an answer naming the eval a re-filed card replaced decides the card, and starts one worker', async () => {
+    let now = Date.parse('2026-12-16T02:00:00Z')
+    const f = fixture(true, undefined, undefined, undefined, { evalTimeoutMs: 1_000, clock: () => now })
+    f.addComment('1758', 'octocat', 'patch the security advisory on the board tonight')
+    await f.running.tick()
+    await settle()
+    const answered = /Assess eval (\S+)/.exec(f.judge.prompts.at(-1) ?? '')?.[1]!
+    expect(answered, 'the card reached the decider').toBeTruthy()
+    // The answer is slow: the card's deadline passes, its ask is queued again, and the copy takes the slot.
+    now += 5_000
+    await f.running.tick()
+    await until(() => f.judge.prompts.length >= 2)
+    const standing = /Assess eval (\S+)/.exec(f.judge.prompts.at(-1) ?? '')?.[1]!
+    expect(standing, 'the card was asked again under a new eval id').toBeTruthy()
+    expect(standing).not.toBe(answered)
+    expect(f.decideEval(answered, 'accept'), 'the answer to the copy the card replaced is accepted, not refused').toBe('')
+    await f.running.tick()
+    expect(f.workers, 'and the card gets its one worker').toHaveLength(1)
+    expect(readFileSync(join(f.dir, 'engine.log'), 'utf8'))
+      .toMatch(new RegExp(`eval\.superseded_decision eval=${answered} decided=${standing} thread=github:#1758`))
+    expect(f.decideEval(standing, 'ignore')).toMatch(/has finished or a later eval replaced it/)
+    await f.running.tick()
+    expect(f.workers, 'answering the card a second time starts no second worker').toHaveLength(1)
+  })
+
   it("a worker's question frees its agent, and the answer starts a fresh worker", async () => {
     // The operator's rule 2026-11-08: a worker that asks gives up its agent, its tab and its slot, because nobody
     // knows how long the answer takes and 13 tickets were queueing behind 5 stopped workers. formal/Ticket.tla

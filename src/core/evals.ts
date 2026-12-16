@@ -23,6 +23,10 @@ const REQUEUES = 2
 const UNDELIVERED_MS = 15 * 60_000
 /** The outcomes an Eval can end with. Anything else is a malformed answer, never an accept. */
 const OUTCOME_KINDS: ReadonlySet<string> = new Set(['accept', 'ignore', 'stop', 'unavailable'])
+/** What an Expired Eval judged: the only record of an Eval that ends with no Decision, so its id still names a card. */
+interface SupersededEval { evalId: string; threadKey: string; signatures: string[] }
+/** A card is re-filed every `evalTimeoutMs` (five minutes; seven copies of one card in forty, #257), so eight spans an answer cycle. */
+const SUPERSEDED_KEPT = 8
 
 /**
  * Evals runs the Evals of Threads: it batches a Thread's queued Triggers into one Eval, takes its strength, actor, and basis
@@ -31,6 +35,9 @@ const OUTCOME_KINDS: ReadonlySet<string> = new Set(['accept', 'ignore', 'stop', 
  * Engine routes the main Session's decisions, people's replays, worker handbacks, and the pass's Eval work here.
  */
 export class Evals extends EnginePart {
+  /** In-memory on purpose: a restart returns a late answer to today's refusal, and the card is asked again in one pass. */
+  private readonly superseded: SupersededEval[] = []
+
   constructor(options: EngineOptions, private readonly tickets: Tickets, private readonly replies: Replies) { super(options) }
 
   /**
@@ -68,6 +75,7 @@ export class Evals extends EnginePart {
     const expired = (thread.expired ?? 0) + 1
     if (expired > REQUEUES) { this.finish(thread, thread.evaluating!, { kind: 'unavailable', reason: [{ code: 'timeout' }] }); return }
     const { id, triggerIds } = thread.evaluating!
+    this.rememberSuperseded(id, thread.key, triggerIds)
     delete thread.evaluating
     thread.expired = expired
     thread.pending = [...triggerIds, ...thread.pending.filter(item => !triggerIds.includes(item))]
@@ -130,7 +138,8 @@ export class Evals extends EnginePart {
     return thread && this.candidateOf(thread)
   }
   /**
-   * Decide a Trigger: the Eval that holds it, or a direct Eval of it alone when none does.
+   * Decide a Trigger: the Eval that holds it, or a direct Eval of it alone when none does. An `outcome.evalId` naming an
+   * Eval a copy of the same card replaced is decided on the Eval that replaced it (see {@link replacementOf}).
    * @throws UserError when the Trigger is unknown or not admissible, `outcome.evalId` names an Eval that has finished, a
    * ticket's worker still decides the Trigger and the outcome is not a stop, or an inferred candidate is accepted outside `auto`
    * mode or without enabled matching rules.
@@ -142,23 +151,31 @@ export class Evals extends EnginePart {
     // engine's: a malformed kind must be refused, not fall through `decideEval` to accept — that fall-through
     // is the method's last statement and is keyed on nothing.
     if (!OUTCOME_KINDS.has(outcome.kind)) throw new UserError('unknownOutcome', { kind: String(outcome.kind) })
-    const held = this.holding(triggerId)
-    if (outcome.evalId && held?.evaluating?.id !== outcome.evalId) throw new UserError('evalFinished', { eval: outcome.evalId })
+    let target = this.holding(triggerId)
+    if (outcome.evalId && target?.evaluating?.id !== outcome.evalId) {
+      // A re-filed card starts a fresh Eval, and the answer to the copy it replaced lands after it, so every answer
+      // lost the race and the card was undecidable (#257). Answer the Eval that stands when the one named judged
+      // this Thread's own card; any other Eval keeps the refusal.
+      const current = this.replacementOf(outcome.evalId)
+      if (!current) throw new UserError('evalFinished', { eval: outcome.evalId })
+      this.emit('eval.supersededDecision', { evalId: outcome.evalId, decidedEvalId: current.id, threadKey: current.threadKey })
+      target = this.repo.threads.get(current.threadKey)
+    }
     // Prevent a replayed trigger that already created a ticket from spawning a second one.
     const earlier = outcome.kind === 'accept' ? this.accepted(threadKey(trigger.threads[0]!)).get(triggerId) : undefined
     if (earlier) {
       // Only an Eval started by an earlier version can still hold it; reassess the remaining triggers without it, or ignore it if alone.
-      const others = held?.evaluating?.triggerIds.filter(id => id !== triggerId) ?? []
-      if (held && others.length) this.reassess(held, { code: 'acceptedBefore', values: { trigger: triggerId } }, [triggerId])
-      else if (held) {
-        this.finish(held, held.evaluating!, { kind: 'ignore', reason: [{ code: 'startedTicket', triggerId, values: { ticket: earlier.ticketId! } }] })
+      const others = target?.evaluating?.triggerIds.filter(id => id !== triggerId) ?? []
+      if (target && others.length) this.reassess(target, { code: 'acceptedBefore', values: { trigger: triggerId } }, [triggerId])
+      else if (target) {
+        this.finish(target, target.evaluating!, { kind: 'ignore', reason: [{ code: 'startedTicket', triggerId, values: { ticket: earlier.ticketId! } }] })
       }
       return earlier
     }
     // A follow-up that reached a ticket is its worker's to judge: the main Session may only stop the work on it.
     if (outcome.kind !== 'stop') this.leftToWorkers(trigger)
-    const thread = held ?? this.thread(trigger.threads[0]!)
-    const evaluation = held?.evaluating ?? this.directEval(thread, trigger, outcome.kind, outcome.kind === 'stop' ? outcome.ticketId : undefined)
+    const thread = target ?? this.thread(trigger.threads[0]!)
+    const evaluation = target?.evaluating ?? this.directEval(thread, trigger, outcome.kind, outcome.kind === 'stop' ? outcome.ticketId : undefined)
     // An inferred candidate is accepted only on enabled rules its assessment matched, while assessments may accept.
     if (outcome.kind === 'accept' && evaluation.strength !== 'explicit' && !this.policy().admitsInferred(outcome.rules ?? [])) {
       throw new UserError('notExplicit')
@@ -238,6 +255,29 @@ export class Evals extends EnginePart {
     current.pending = [...ids, ...current.pending.filter(id => !ids.includes(id))]
     this.repo.threads.save(current)
     return decision
+  }
+  /**
+   * The Eval a Thread decides now when the Eval a Decision names was its own card, re-filed: a re-file moves a card's
+   * Trigger id and its Eval, never its text, actor or Thread, so equal {@link askSignature} sets are the same card.
+   * Only an Eval re-queued on expiry is known here: one a Decision answered, or a policy change ended, keeps the refusal.
+   */
+  private replacementOf(named: string): Evaluation | undefined {
+    const prior = this.superseded.find(item => item.evalId === named)
+    if (!prior) return undefined
+    const current = this.repo.threads.get(prior.threadKey)?.evaluating
+    if (!current) return undefined
+    const now = new Set(this.signatures(current.triggerIds))
+    const was = new Set(prior.signatures)
+    return now.size > 0 && now.size === was.size && [...was].every(signature => now.has(signature)) ? current : undefined
+  }
+  /** The card's content: its {@link askSignature}s, so its Trigger ids and the minute it was filed drop out. */
+  private signatures(triggerIds: readonly string[]): string[] {
+    return [...new Set(triggerIds.flatMap(id => { const trigger = this.repo.triggers.get(id); return trigger ? [askSignature(trigger)] : [] }))]
+  }
+  /** An Expired Eval records no Decision, so without this its id names nothing a later answer can be checked against. */
+  private rememberSuperseded(evalId: string, threadKey: string, triggerIds: string[]): void {
+    this.superseded.push({ evalId, threadKey, signatures: this.signatures(triggerIds) })
+    while (this.superseded.length > SUPERSEDED_KEPT) this.superseded.shift()
   }
   /** The Thread whose Eval holds a Trigger: an Eval runs on the primary Thread of each Trigger it holds. */
   private holding(triggerId: string): Thread | undefined {

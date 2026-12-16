@@ -26,9 +26,9 @@ function fixture(evalTimeoutMs = 60_000, memo?: { get(key: string): string | und
     outbox: { send: m => { if (!outbox.some(o => o.id === m.id)) outbox.push(m) }, status: id => (outbox.some(o => o.id === id) ? 'pending' : undefined), withdraw: () => {} },
     now: () => new Date(Date.UTC(2026, 10, 5, 0, 0, clock)).toISOString(),
   })
-  const ask = (text = 'merge the green build tonight'): Trigger => {
+  const ask = (text = 'merge the green build tonight', id = 'github:#1:abc'): Trigger => {
     const t: Trigger = {
-      id: 'github:#1:abc', source: 'github', threads: [{ source: 'github', id: '#1' }],
+      id, source: 'github', threads: [{ source: 'github', id: '#1' }],
       actor: { source: 'github', id: 'octocat' }, human: true, at: '2026-11-05T09:00:00Z', text,
       channel: { source: 'github', thread: '#1', address: { issue: '1' } }, meta: {},
     }
@@ -72,7 +72,9 @@ describe('SessionAssessor', () => {
     expect(f.assessor.waiting()).toHaveLength(0)
   })
 
-  it('a timed-out eval is asked again, and a late answer for the dead one fails loudly and creates nothing', () => {
+  it('a timed-out eval is asked again, and a late answer to the copy it replaced decides the card', () => {
+    // The re-ask is the same card, so the late answer is the answer to it: refusing it is what made a re-filed card
+    // undecidable, every answer losing the race to the next copy (kmatzen/pi-superagent#257).
     const f = fixture(30_000)
     f.ask()
     const dead = f.delivered[0]!.evalId
@@ -80,15 +82,42 @@ describe('SessionAssessor', () => {
     // REQUEUES: a busy assessor does not lose the request, so a fresh eval is delivered.
     expect(f.delivered.map(d => d.evalId)).toHaveLength(2)
     expect(f.assessor.waiting().map(w => w.evalId)).toEqual([f.delivered[1]!.evalId])
-    expect(() => f.assessor.decide(dead, { kind: 'accept', title: 'Late', scope: 's', reason: 'r' }))
-      .toThrow('has finished or a later eval replaced it')
-    expect(f.repo.tickets.open()).toHaveLength(0)
-    f.assessor.decide(f.delivered[1]!.evalId, { kind: 'accept', title: 'On time', scope: 's', reason: 'r' })
-    expect(f.repo.tickets.open()).toHaveLength(1)
+    f.assessor.decide(dead, { kind: 'accept', title: 'Late', scope: 's', reason: 'r', acknowledgement: 'on it' })
+    expect(f.repo.tickets.open().map(t => t.title), 'the card is decided, on the eval that stands').toEqual(['Late'])
+    expect(f.repo.decisions.byThread('github:#1').at(-1)!.evalId).toBe(f.delivered[1]!.evalId)
+    expect(f.assessor.waiting()).toHaveLength(0)
     // Two more expiries and the engine records it unavailable: the panel must show nobody waiting.
     f.tick(60)
     f.tick(60)
     expect(f.assessor.waiting()).toHaveLength(0)
+  })
+
+  it('a late answer to a copy is spent: the card it decided is not decided twice', () => {
+    const f = fixture(30_000)
+    f.ask()
+    const dead = f.delivered[0]!.evalId
+    f.tick(60)
+    f.assessor.decide(dead, { kind: 'accept', title: 'Late', scope: 's', reason: 'r', acknowledgement: 'on it' })
+    expect(f.repo.tickets.open()).toHaveLength(1)
+    // The copy the late answer decided is finished, and its own id was answered: a second verdict is refused.
+    expect(() => f.assessor.decide(dead, { kind: 'ignore', reason: 'chatter' })).toThrow('has finished or a later eval replaced it')
+    expect(() => f.assessor.decide(f.delivered[1]!.evalId, { kind: 'accept', title: 'Twice', scope: 's', reason: 'r' }))
+      .toThrow('has finished or a later eval replaced it')
+    expect(f.repo.tickets.open().map(t => t.title)).toEqual(['Late'])
+  })
+
+  it('a late answer naming a card the Thread now judges beside a new ask keeps today\'s refusal', () => {
+    // A copy is the same words from the same actor; a new ask on the Thread is not, and the person must decide the
+    // trigger's current eval. This is the refusal the fix must not widen (#257).
+    const f = fixture(30_000)
+    f.ask('the disk on the box is nearly full, pause launches')
+    const dead = f.delivered[0]!.evalId
+    f.tick(60)
+    f.ask('the release build is green, land it', 'github:#1:def')
+    f.tick(60)
+    expect(f.delivered, 'the eval that stands judges the new ask with the card').toHaveLength(3)
+    expect(() => f.assessor.decide(dead, { kind: 'ignore', reason: 'chatter' })).toThrow('has finished or a later eval replaced it')
+    expect(f.repo.decisions.byThread('github:#1')).toEqual([])
   })
 
   it('an answer the engine refuses still frees the slot: a refused verdict is not a permanent jam', () => {
