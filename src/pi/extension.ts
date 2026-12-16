@@ -9,7 +9,7 @@ import { promisify } from 'node:util'
 
 const runGit = promisify(execFile)
 import { join, resolve } from 'node:path'
-import { Engine, endedByItsPulls, latestReport, Locks, passBar, routingCoverage, UserError, declineMessage, isDecline, type AssessmentOutcome, type Assignment, type Assessor, type Candidate, type CoverageReport, type Decision, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
+import { Engine, endedByItsPulls, latestReport, Locks, ownerOnThread, passBar, reasonText, routingCoverage, UserError, declineMessage, isDecline, type AssessmentOutcome, type Assignment, type Assessor, type Candidate, type CoverageReport, type Decision, type OutboundMessage, type Policy, type Reason, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import { SqliteRepositories } from './store.ts'
 import {GithubSource, PRIORITY_GRANTS_PER_POLL, WON_SLOT_KEY, publishBody, wonSlotReason, type GithubApi, type IssueState} from './source-github.ts'
 import { ghApi, ghCall, ghPulls } from './gh-api.ts'
@@ -2002,6 +2002,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
 
   const ackRefusals = new Map<string, number>()
   const barRefusals = new Map<string, number>()
+  /** The judge's reason is its own prose; the router's overrules replace it with a coded Reason. Both log as text. */
+  const reasonLine = (reason: string | Reason | undefined): string => (typeof reason === 'string' ? reason : reason ? reasonText(reason) : '').slice(0, 300)
   const decideTool: RegisteredTool = {
     name: 'ticket_decide', label: 'Judge a candidate',
     description: 'Answer one eval the engine delivered: accept (title, scope, bar, reason, acknowledgement), ignore, stop (ticketId), '
@@ -2021,8 +2023,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       if (owner) {
         const isReeval = candidate?.triggers.some(t => t.meta?.reeval === true) === true
         const latest = owner.assignments.at(-1)
-        const parked = latest?.state === 'ended' && latest.endedReason === 'released'
-          && !executor.workers().some(w => w.ticketId === owner.id)
+        const workerLive = liveTickets().has(owner.id)
+        const parked = latest?.state === 'ended' && latest.endedReason === 'released' && !workerLive
         if (isReeval && parked) {
           freshness.disturb(owner.id)
           engine.note(owner.id, `Judge reevaluation resumed this parked ticket: ${(a.reason ?? a.note ?? 'work can proceed now').slice(0, 600)}`)
@@ -2033,14 +2035,14 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
             ackRefusals.delete(a.evalId)
             return text(`ignored: ${owner.id} is not retryable`)
           }
-          log.line('info', 'eval.reeval_resumed', { eval: a.evalId, thread, ticket: owner.id, reason: (a.reason ?? '').slice(0, 300) })
+          log.line('info', 'eval.reeval_resumed', { eval: a.evalId, thread, ticket: owner.id, reason: reasonLine(a.reason) })
           assessor.decide(a.evalId, { kind: 'ignore', reason: { code: 'routed', values: { ticket: owner.id } } })
           ackRefusals.delete(a.evalId)
           return text(`resumed ${owner.id}`)
         }
-        log.line('warn', 'eval.accept_overruled', { eval: a.evalId, thread, ticket: owner.id })
+        log.line('warn', 'eval.accept_overruled', { eval: a.evalId, thread, ticket: owner.id, worker: workerLive })
         a.kind = 'ignore' as AssessmentOutcome['kind']
-        a.reason = `${thread} already has open ticket ${owner.id}; its worker gets this thread's messages`
+        a.reason = ownerOnThread(owner.id, workerLive) as unknown as string
       }
       // The one post with no writing rule: 99 of the newest 239 router posts stored zero newlines, all of them
       // acknowledgements (#1005). Past the gate's refusals the first post is composed from the accept's own fields.
@@ -2080,7 +2082,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       }
       assessor.decide(a.evalId, a as unknown as AssessmentOutcome)
       ackRefusals.delete(a.evalId)
-      log.line('info', 'eval.decided', { eval: a.evalId, kind: a.kind, reason: (a.reason ?? '').slice(0, 300) })
+      log.line('info', 'eval.decided', { eval: a.evalId, kind: a.kind, reason: reasonLine(a.reason) })
       return text(`decided ${a.kind}`)
     },
   }
