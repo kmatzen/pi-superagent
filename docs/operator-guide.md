@@ -195,6 +195,14 @@ the panel and in `health.json`, and every `eval.deliver` line names the `thread=
 was handed and never answered is not left there: the next session the router opens is fed it, and
 `judge.eval_requeued eval=… target=judge` says so.
 
+The handover is triggered by the ask itself. A judgement delivered to a lane with no session, a wedged one, or one
+that has taken prompts and reported no run past `PI_SUPERAGENT_JUDGE_READY_MS`, reaps that session, hands the card
+to your pane, and asks for the replacement there — it does not queue the card where no session will read it.
+`judge.owed_requeued count=N target=judge` names how many owed cards moved with it, and that count is said out
+loud because on 2026-12-15 it was always zero: 71 cards went to the pane, no line recorded a re-ask of a session,
+and a failed session open silenced `judge.reopen` for the rest of the process (the retry remembered its own
+failed attempt and refused to run again).
+
 Settings live in `~/.pi/superagent/config.env`. [`config.example.env`](../config.example.env), shipped
 with the package, explains each setting and its default. Restart to apply a change: the file's value wins over
 what the starting shell inherited, and the script prints the line it replaced (`superagent:

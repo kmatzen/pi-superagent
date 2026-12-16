@@ -602,7 +602,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   // Opening a session takes 20-45 seconds measured, and every eval that arrives in that window used to
   // start its own: the log showed eight judges open at once and the panel unable to answer a request.
   let judgeOpening: Promise<void> | undefined
-  const openTheJudge = (): Promise<void> => judgeOpening ??= doOpenJudge()
+  // Without the clear, a settled failed promise kept `reopenJudge` shut for the life of the process (#1761).
+  const openTheJudge = (): Promise<void> => judgeOpening ??= doOpenJudge().finally(() => { judgeOpening = undefined })
   const evalIdOf = (body: string): string => /Assess eval (\S+)/.exec(body)?.[1] ?? ''
   /** The candidate's own thread line: a delivery log line without it can only be attributed from the store. */
   const evalThreadOf = (body: string): string => /\nThread (\S+)/.exec(body)?.[1] ?? ''
@@ -654,6 +655,28 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       asked += 1
     }
     return asked
+  }
+  /** The re-enqueue, said once with the count it moved: the box logged 71 pane handoffs and 0 re-asks (#1761). */
+  const sayOwed = (count: number, target: 'judge' | 'pane' | 'engine', session: string, reason: string): void =>
+    log.line('warn', 'judge.owed_requeued', { count, target, session, reason })
+  const OWED_TO_JUDGE = 'the session that replaces the decider is fed the evals the lane owes'
+  const OWED_TO_PANE = 'the decider session cannot open'
+  /** The pane is the lane's owed set: an eviction releases its eval to the engine, because a dropped eval has no run_end to retry on (#1761). */
+  const feedPane = (body: string, reason: string): void => {
+    const evalId = evalIdOf(body)
+    paneFallbacks += 1
+    paneFallbackSince ||= Date.now()
+    if (evalId) fedToPane.set(evalId, body)
+    while (fedToPane.size > PANE_MEMORY) {
+      const evicted = fedToPane.keys().next().value as string
+      fedToPane.delete(evicted)
+      if (assessor.candidateOf(evicted)) {
+        log.line('warn', 'judge.eval_requeued', { eval: evicted, reason: `${reason}: the pane's memory is full`, target: 'engine' })
+        assessor.release(evicted)
+      }
+    }
+    log.line('warn', 'eval.deliver', { eval: evalId, thread: evalThreadOf(body), bytes: body.length, target: 'pane-fallback', paneFallbacks })
+    pi.sendUserMessage(body, { deliverAs: 'followUp' })
   }
   /** `failed` is the probe's verdict and the pane's only trigger; a stall reap leaves it false so the eval its
    *  release drains queues for the replacement — both flags are read by that delivery (64 pane cards, #1761). */
@@ -712,11 +735,14 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       // A session that opened is not a failed judge: its predecessor's flag sent every card of the open to the pane.
       judgeFailed = false
       for (const body of judgeQueue.splice(0)) judge.prompt(body)
+      const owed = askStarved(judge, OWED_TO_JUDGE)
+      if (owed) sayOwed(owed, 'judge', judge.sessionId, OWED_TO_JUDGE)
     } catch (error) {
       judgeFailed = true
       log.line('error', 'judge.open_failed', { error: String(error).slice(0, 220), queued: judgeQueue.length })
-      // One turn each: steered into the running turn, a burst is answered out of order and the tail expires.
-      for (const body of judgeQueue.splice(0)) pi.sendUserMessage(body, { deliverAs: 'followUp' })
+      const cards = judgeQueue.splice(0)
+      for (const body of cards) feedPane(body, OWED_TO_PANE)
+      if (cards.length) sayOwed(cards.length, 'pane', '', OWED_TO_PANE)
     }
   }
   const reopenJudge = (reason: string, now = Date.now()): void => {
@@ -760,33 +786,36 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     if (live) reapJudge(reason)
     reopenJudge(reason, now)
   }
+  /** The window the readiness probe gives a session's first run; `noteJudge` and the delivery share it. */
+  const JUDGE_READY_MS = 120_000
+  const readyMs = (): number => cfg.judgeReadyMs ?? JUDGE_READY_MS
   const pilot: SessionPilot = {
     deliver: body => {
       const evalId = evalIdOf(body)
       deliveriesSinceDecision += 1
-      if (judge && !judge.wedged) {
+      const live = judge
+      // The probe is what declares a fed session not ready, and it reaps the session as it does: a live session
+      // takes the prompt, and a session that is absent, wedged, or never opened is the `session none` the card prints.
+      if (live && !live.wedged) {
         log.line('info', 'eval.deliver', { eval: evalId, thread: evalThreadOf(body), bytes: body.length, target: 'judge' })
-        judge.prompt(body)
+        live.prompt(body)
         return
       }
       // Never park a judgement in the operator's pane while the judge is merely starting: it is answered
       // twice, and the pane is the thing that must stay usable. The pane is the fallback only when the
       // judge cannot open at all, or failed the readiness probe.
-      if (judgeFailed || judge?.wedged) {
-        paneFallbacks += 1
-        paneFallbackSince ||= Date.now()
-        fedToPane.set(evalId, body)
-        while (fedToPane.size > PANE_MEMORY) fedToPane.delete(fedToPane.keys().next().value as string)
-        log.line('warn', 'eval.deliver', { eval: evalId, thread: evalThreadOf(body), bytes: body.length, target: 'pane-fallback', paneFallbacks })
-        pi.sendUserMessage(body, { deliverAs: 'followUp' })
-        // The watchdog reopens a judge only for an eval owed past `judgeStallMs`, and a pane that answers in a
-        // minute leaves none owed, so the fallback asks here, bounded by the same `JUDGE_REOPENS` allowance a reap gets.
-        reopenJudge(`${paneFallbacks} judgement(s) answered in the operator's pane with no judge session`)
+      if (!judgeFailed && (judgeOpening || !live)) {
+        judgeQueue.push(body)
+        log.line('info', 'eval.deliver', { eval: evalId, thread: evalThreadOf(body), bytes: body.length, target: 'judge-starting' })
+        void openTheJudge()
         return
       }
-      judgeQueue.push(body)
-      log.line('info', 'eval.deliver', { eval: evalId, thread: evalThreadOf(body), bytes: body.length, target: 'judge-starting' })
-      void openTheJudge()
+      // No decider answers: its evals leave with it, this card joins the ones owed, and the replacement is fed all of them.
+      if (live) reapJudge('the delivery found the session wedged')
+      feedPane(body, OWED_TO_PANE)
+      // The watchdog reopens a judge only for an eval owed past `judgeStallMs`, and a pane that answers in a
+      // minute leaves none owed, so the fallback asks here, bounded by the same `JUDGE_REOPENS` allowance a reap gets.
+      reopenJudge(`${paneFallbacks} judgement(s) answered in the operator's pane with no judge session`)
     },
   }
   /** What a decision is worth to the watchdog: the engine's own record, whoever answered (judge, memo, person). */
@@ -2865,7 +2894,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     const streakMs = noDecisionStreakSince ? now - noDecisionStreakSince : 0
     // The third is the age of the last judgement ANSWERED. The answered clock grants the eval its readiness grace first: the age of the last answer alone is the #1281 false alarm.
     const answerMs = lastAnswerAt ? now - lastAnswerAt : 0
-    const owed = cfg.judgeReadyMs ?? 120_000
+    const owed = readyMs()
     const stalled = !paused && (unansweredMs > judgeStallMs || streakMs > judgeStallMs
       || (unanswered > 0 && answerMs > judgeStallMs && unansweredMs > owed))
     if (!stalled) {

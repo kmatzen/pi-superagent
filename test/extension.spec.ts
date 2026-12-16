@@ -89,7 +89,7 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
                  options: { githubApi?: GithubApi; issues?: IssueState[]; prepare?: string; tickMs?: number;
                    workerTiming?: { pollMs?: number; livenessMs?: number }; panelPort?: number | string;
                    workerQuietMinutes?: number; pullApi?: PullApi; blocked?: string[];
-                   judgeFails?: boolean; workerTokenFile?: string; claimsFile?: string; watchRepoIsAsks?: boolean;
+                   judgeFails?: boolean; judgeOpenGate?: { open: boolean }; workerTokenFile?: string; claimsFile?: string; watchRepoIsAsks?: boolean;
                    freshnessMemoMs?: number; pullEveryMs?: number; openPulls?: number[];
                    maxConcurrent?: number; launchDrainMs?: number; tickStallMs?: number; tickStallReportMs?: number; tickAbandonMs?: number;
                    workerStartMs?: number; closeRecheckMs?: number; scopesWork?: boolean; groupCap?: boolean; clock?: () => number; sizeOf?: (dir: string) => Promise<number>;
@@ -171,12 +171,14 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
   const loaders: Array<Record<string, unknown>> = []
   const judgeListeners: Array<(event: { type: string; messages?: readonly unknown[] }) => void> = []
   const judgeFails = options.judgeFails === true
+  /** A gate the test opens and closes: with it shut the decider cannot be built, which is the state a delivery must rebuild out of. */
+  const judgeOpenGate = options.judgeOpenGate
   const sdk: SdkSurface = {
     createAgentSession: async (options) => {
       const tool = (options.customTools as RegisteredTool[])[0]!
       // The judge session carries the decide tool; every other session is a ticket worker.
       if (tool.name === 'ticket_decide') {
-        if (judgeFails) throw new Error('no sdk for the judge')
+        if (judgeFails || judgeOpenGate?.open === false) throw new Error('no sdk for the judge')
         judgeSessions.push('opened')
         judge.report = args => tool.execute('judge-1', args as never)
         return { session: { sessionId: 'judge', prompt: async (t: string) => { judge.prompts.push(t) }, subscribe: (l: (event: { type: string }) => void) => { judgeListeners.push(l); return () => {} }, abort: () => {}, dispose: () => { judge.disposed = true } } }
@@ -4077,11 +4079,14 @@ describe('the judge recovery heals itself (agent-inbox#1761)', () => {
     // The pass bar's core: the card the failed run left owed is asked of the replacement, not left in flight.
     await until(() => f.judge.prompts.filter(p => p.includes(`Thread ${thread}`)).length >= 2, 4000)
     expect(f.decide('accept'), 'the replacement session is fed the owed eval').toBe('')
-    for (let i = 0; i < 10; i++) { await f.running.tick(); await settle() }
+    // Stop at the first beat that reports nothing owed: the age below is measured from the answer, and beats cost real seconds.
+    let health = healthOf(f.dir)
+    for (let i = 0; i < 10 && health.unanswered !== 0; i++) {
+      await f.running.tick(); await settle(); health = healthOf(f.dir)
+    }
     const log = logOf(f.dir)
     expect(log).toMatch(/judge\.run_failed[^\n]*code=other/)
     expect(log, 'the owed eval left the dead session and reached the live one').toMatch(/eval\.decided/)
-    const health = healthOf(f.dir)
     expect(health.unanswered, 'no eval left owed').toBe(0)
     expect(health.lastDecisionAgeSec, 'the panel clock is back under the threshold the stall measures')
       .toBeLessThan(1)
@@ -4102,13 +4107,14 @@ describe('the judge recovery heals itself (agent-inbox#1761)', () => {
     await f.running.tick()
     await until(() => /target=pane-fallback/.test(logOf(f.dir)), 2000)
     const paneEval = /eval\.deliver eval=(\w+) thread=github:#1764[^\n]*target=pane-fallback/.exec(logOf(f.dir))![1]!
-    const reaps = (logOf(f.dir).match(/judge\.reaped/g) ?? []).length
-    // The pane is not a judge. The session the fallback opened takes the card the pane owes, within one beat.
-    await until(() => /judge\.starved/.test(logOf(f.dir)), 3000)
+    // The pane is not a judge: the session the fallback opens is fed the card the pane owes as it opens, so the
+    // fed-nothing beat is no longer what re-asks it.
+    await until(() => /judge\.owed_requeued count=\d+ target=judge/.test(logOf(f.dir)), 3000)
     expect(logOf(f.dir), 'the re-ask names the judge as the target it went to')
       .toMatch(/judge\.eval_requeued eval=\w+ reason="[^"]*" target=judge/)
     expect(f.judge.prompts.some(p => p.includes(paneEval)), 'the new session is asked the card the pane owes').toBe(true)
-    expect((logOf(f.dir).match(/judge\.reaped/g) ?? []).length, 'a session fed nothing is asked, not reaped').toBe(reaps)
+    expect(logOf(f.dir), 'and the rebuild says how many owed cards moved with it')
+      .toMatch(/WARN[^\n]*judge\.owed_requeued count=\d+ target=judge/)
     expect(f.decideEval(paneEval, 'ignore'), 'and the card can be answered from there').toBe('')
     for (let i = 0; i < 8; i++) { await f.running.tick(); await settle() }
     const state = f.running.judgeState()
@@ -4122,6 +4128,51 @@ describe('the judge recovery heals itself (agent-inbox#1761)', () => {
     const health = healthOf(f.dir)
     expect(health.lastDecisionAgeSec, 'the panel clock is back under the threshold the stall measures').toBeLessThan(1)
     expect(health.paneFallbacks, 'the pane stops being the decider').toBe(1)
+  }, 30_000)
+
+  // The alert's own tail promises it: "The router has already reaped the judge session and opened a new one; its
+  // unanswered evals went back for a fresh ask." The box's engine.log says that never happened — 71 handoffs to the
+  // pane, `eval_requeued ... target=judge` 0 times in the file, every stall line reading `queued=0` with evals owed.
+  it('a delivery that finds no decider session rebuilds it and re-enqueues every eval the lane owes', async () => {
+    // The decider cannot be built; every timer but the pane's answer sits outside the test, so a delivery is the only recovery.
+    const gate = { open: false }
+    const f = fixture(true, undefined, undefined, undefined,
+      { judgeOpenGate: gate, judgeReadyMs: 60_000, judgeStallMs: 600_000, judgeStallReportMs: 600_000 })
+    f.addComment('1770', 'octocat', 'rotate the staging keys tonight')
+    f.addComment('1771', 'octocat', 'and rotate the production keys too', '2026-12-16T05:00:01Z')
+    f.addComment('1772', 'octocat', 'and flush the build cache', '2026-12-16T05:00:02Z')
+    await f.running.tick()
+    await settle()
+
+    const owed = f.running.judgeState()
+    expect(owed.session, 'the decider has no session').toBe('')
+    expect(owed.ready, 'so it is not ready').toBe(false)
+    expect(owed.queued, 'and the lane queues nothing').toBe(0)
+    expect(f.running.assessor.waiting(), 'with every ask still owed an answer').toHaveLength(3)
+
+    // The gate opens, and the pane answering the card it holds frees the assessor's one slot for the next ask.
+    gate.open = true
+    const held = f.running.assessor.inFlightEval
+    expect(held, 'the pane holds the card it has to answer').toBeTruthy()
+    expect(f.decideEval(held!, 'ignore'), 'and answers it').toBe('')
+    await f.running.tick()
+    await until(() => f.judgeSessions.length > 0, 3000)
+    expect(f.judgeSessions, 'the delivery rebuilt the decider, and rebuilt it exactly once').toHaveLength(1)
+    await until(() => /judge\.owed_requeued/.test(logOf(f.dir)), 3000)
+    const log = logOf(f.dir)
+    expect(log, 'the re-enqueue is said once, with the count it moved')
+      .toMatch(/WARN[^\n]*judge\.owed_requeued count=\d+[^\n]*reason="[^"]*"/)
+    expect(log, 'and each card says the session it went back to').toMatch(/judge\.eval_requeued eval=\w+ reason="[^"]*" target=judge/)
+
+    for (let i = 0; i < 40 && f.running.assessor.waiting().length > 0; i++) {
+      const inFlight = f.running.assessor.inFlightEval
+      if (inFlight) expect(f.decideEval(inFlight, 'ignore'), 'the owed eval is answerable').toBe('')
+      await f.running.tick()
+      await settle()
+    }
+    expect(f.running.assessor.waiting(), 'no eval is left owed').toHaveLength(0)
+    expect(f.running.assessor.inFlightEval, 'and nothing is held in the slot of a session that is not there').toBeNull()
+    expect(healthOf(f.dir).unanswered, 'the panel reads the lane empty too').toBe(0)
   }, 30_000)
 
   it('an eval that expires is a stall fact, not a decision: the panel clock keeps running', async () => {
