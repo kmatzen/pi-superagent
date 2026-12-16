@@ -94,7 +94,7 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
                    maxConcurrent?: number; launchDrainMs?: number; tickStallMs?: number; tickStallReportMs?: number; tickAbandonMs?: number;
                    workerStartMs?: number; closeRecheckMs?: number; scopesWork?: boolean; groupCap?: boolean; clock?: () => number; sizeOf?: (dir: string) => Promise<number>;
                    judgeReadyMs?: number; judgeStallMs?: number; judgeStallReportMs?: number; alertIssue?: number;
-                   judgeSettleGraceMs?: number;
+                   judgeSettleGraceMs?: number; evalTimeoutMs?: number; judgeReopenWindowMs?: number;
                    allowDelegation?: boolean;
                    patchArchive?: (req: { ticketId: string; branch: string; workspace: string }) => Promise<SavedPatch | PatchFailure> } = {}) {
   const dir = reuse ?? tmp()
@@ -160,6 +160,8 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
     judgeSettleGraceMs: options.judgeSettleGraceMs ?? 25,
     ...(options.judgeStallMs === undefined ? {} : { judgeStallMs: options.judgeStallMs }),
     ...(options.judgeStallReportMs === undefined ? {} : { judgeStallReportMs: options.judgeStallReportMs }),
+    ...(options.evalTimeoutMs === undefined ? {} : { evalTimeoutMs: options.evalTimeoutMs }),
+    ...(options.judgeReopenWindowMs === undefined ? {} : { judgeReopenWindowMs: options.judgeReopenWindowMs }),
     ...(options.alertIssue === undefined ? {} : { alertIssue: options.alertIssue }),
     ...(options.allowDelegation ? { allowDelegation: true } : {}),
   }
@@ -3582,7 +3584,8 @@ describe('the judge wedges (agent-inbox#1022)', () => {
 
   it('a judge that never reports ready is reaped, its eval goes back, and it is fed nothing more', async () => {
     let now = Date.parse('2026-11-05T12:00:00Z')
-    const f = fixture(true, undefined, undefined, undefined, { judgeReadyMs: 40, clock: () => now })
+    // judgeStallMs 20 is the starve window these beats can outlive, as judgeReadyMs 40 is the probe window.
+    const f = fixture(true, undefined, undefined, undefined, { judgeReadyMs: 40, judgeStallMs: 20, clock: () => now })
     f.addComment('900', 'octocat', 'rotate the staging keys tonight')
     await f.running.tick()
     await until(() => f.judge.prompts.length > 0)
@@ -3610,9 +3613,13 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     expect(f.pi.modes.includes('followUp'), 'the operator session answers while no judge is open').toBe(true)
     // The contract changed with agent-inbox#1390: a pane that answers is what kept the session dead, so the
     // fallback asks for one back. The fake sdk answers every open with the same spy, so "the reaped session
-    // stayed shut" is now "a second session opened, and the judgement the pane answered is not asked of it".
+    // stayed shut" is now "a second session opened" — and with agent-inbox#1761, the card the pane was handed and
+    // never answered is asked of that session, because a card owed to a pane that answers nothing is owed to no one.
     expect(f.judgeSessions, 'the fallback asked for a triage session back').toHaveLength(2)
-    expect(f.judge.prompts.length, 'the copy the pane answered is not re-asked of the new session').toBe(asked)
+    expect(f.judge.prompts.length, 'the card the pane never answered is asked of the session that replaces it')
+      .toBeGreaterThan(asked)
+    expect(readFileSync(join(f.dir, 'engine.log'), 'utf8'), 'and the re-ask says who it went to')
+      .toMatch(/judge\.eval_requeued eval=\w+ reason="[^"]*" target=judge/)
   })
 
   it('the watchdog names the stall, publishes the age, and tells the board', async () => {
@@ -3856,17 +3863,12 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     expect(JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge.state,
       'a run that decided nothing does not end the fallback alarm').toBe('error')
     // The reopen is async, so one turn can land on the session already reaped (measured 2026-12-13).
-    for (let i = 0; i < 40; i++) {
-      f.startJudgeRun()
-      f.decide('accept')
-      f.endJudgeRun(DECIDED)
-      f.settleJudge()
-      await f.running.tick()
-      await settle()
-      if (JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge.state === 'ok') break
-    }
-    expect(JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge.state,
-      'a turn that answered, and settled, does').toBe('ok')
+    const end = JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge
+    expect(end.state, 'with the reopen budget spent, no session, and an eval owed, `ok` is the mask #1761 filed').toBe('error')
+    expect(end.recovery, 'a turn that decided refilled the reopen budget, so recovery can run again').not.toBe('exhausted')
+    expect(end.unanswered, 'with the eval it still owes').toBeGreaterThanOrEqual(1)
+    expect(end.detail, 'in the words a person reads, naming the pane that carried triage')
+      .toMatch(/answered in the operator's pane/)
   }, 30000) // Its own budget: measured 2026-12-13, it hits the 3000 ms default under a full-file run, here and on the ubuntu runner.
 
   it('a judge that is answering is not reported as a pane fallback', async () => {
@@ -4044,6 +4046,124 @@ describe('the judge alert quotes one clock (agent-inbox#1700)', () => {
     expect(oldestLine, 'the starved eval is').toMatch(/the clock the minutes above measure/)
     expect(Math.abs(headlineSec(body) - oldestSec), 'the headline prints the starved eval\'s own age')
       .toBeLessThanOrEqual(120)
+  }, 30_000)
+})
+
+// agent-inbox#1761, engine.log 2026-12-15 22:49 → 04:05: the lane answered nothing (`judge.prompt` at 22:49:14, no
+// run_end for 5 h 24 m, prompts 5→8 against runs=3), and the router's recovery made that longer and quieter: 4 reaps
+// spent all 3 reopens (no `judge.opened` for 4 h 54 m), the 64 cards the pane was handed were never re-asked (every
+// stall read `queued=0` with 2-4 evals owed; mirrored as kmatzen/pi-superagent#257), expiring evals reset
+// `lastDecisionAgeSec` to 135-140 s of its 900 s threshold, and `ready=false, wedged=false` printed for a hung run
+// and for no session at all. Each test below pins one of those four recoveries; the measurements are in
+// docs/operator-guide.md and the PR for #1761.
+describe('the judge recovery heals itself (agent-inbox#1761)', () => {
+  /** pi's own shape for a model run the lane failed: an errored assistant message, and no `ticket_decide`. */
+  const FAILED = [{ role: 'assistant', stopReason: 'error', errorMessage: 'upstream 502 from the model gateway' }]
+  const logOf = (dir: string) => readFileSync(join(dir, 'engine.log'), 'utf8')
+  const healthOf = (dir: string) => JSON.parse(readFileSync(join(dir, 'health.json'), 'utf8')).judge
+
+  it('a run that fails is re-asked of the session that replaces it, and the card is answered', async () => {
+    const f = fixture(true, undefined, undefined, undefined,
+      { judgeStallMs: 250, judgeStallReportMs: 200, judgeReadyMs: 40, evalTimeoutMs: 300 })
+    f.addComment('1761', 'octocat', 'rotate the staging keys tonight')
+    await f.running.tick()
+    await until(() => f.judge.prompts.length > 0)
+    const thread = /Thread (\S+)/.exec(f.judge.prompts[0]!)![1]!
+    f.startJudgeRun()
+    f.endJudgeRun(FAILED)
+    await until(() => f.running.judgeState().consecutiveNoDecision === 1)
+    await until(() => /judge\.reaped/.test(logOf(f.dir)), 3000)
+    expect(f.judgeSessions, 'the router ran its own restart').toHaveLength(2)
+    // The pass bar's core: the card the failed run left owed is asked of the replacement, not left in flight.
+    await until(() => f.judge.prompts.filter(p => p.includes(`Thread ${thread}`)).length >= 2, 4000)
+    expect(f.decide('accept'), 'the replacement session is fed the owed eval').toBe('')
+    for (let i = 0; i < 10; i++) { await f.running.tick(); await settle() }
+    const log = logOf(f.dir)
+    expect(log).toMatch(/judge\.run_failed[^\n]*code=other/)
+    expect(log, 'the owed eval left the dead session and reached the live one').toMatch(/eval\.decided/)
+    const health = healthOf(f.dir)
+    expect(health.unanswered, 'no eval left owed').toBe(0)
+    expect(health.lastDecisionAgeSec, 'the panel clock is back under the threshold the stall measures')
+      .toBeLessThan(1)
+    expect(f.running.judgeState().queued, 'nothing queued with nothing owed').toBe(0)
+    expect(health.state, 'and the failing part is green again').toBe('ok')
+  }, 30_000)
+
+  it('an eval the pane was handed is asked of the session that opens next, not left owed with an empty queue', async () => {
+    // The 22:55:15 handoff: the card goes to the pane because the session is gone, and the session the fallback
+    // opens next is fed nothing — 64 of these left evals owed with `queued: 0`.
+    let now = Date.parse('2026-12-15T22:49:00Z')
+    const f = fixture(true, undefined, undefined, undefined,
+      { judgeReadyMs: 40, judgeStallMs: 50, judgeStallReportMs: 200, evalTimeoutMs: 200, clock: () => now })
+    f.addComment('1764', 'octocat', 'rotate the staging keys tonight')
+    await f.running.tick()
+    await until(() => /judge\.reaped/.test(logOf(f.dir)), 2000)
+    now += 6 * 60_000
+    await f.running.tick()
+    await until(() => /target=pane-fallback/.test(logOf(f.dir)), 2000)
+    const paneEval = /eval\.deliver eval=(\w+) thread=github:#1764[^\n]*target=pane-fallback/.exec(logOf(f.dir))![1]!
+    const reaps = (logOf(f.dir).match(/judge\.reaped/g) ?? []).length
+    // The pane is not a judge. The session the fallback opened takes the card the pane owes, within one beat.
+    await until(() => /judge\.starved/.test(logOf(f.dir)), 3000)
+    expect(logOf(f.dir), 'the re-ask names the judge as the target it went to')
+      .toMatch(/judge\.eval_requeued eval=\w+ reason="[^"]*" target=judge/)
+    expect(f.judge.prompts.some(p => p.includes(paneEval)), 'the new session is asked the card the pane owes').toBe(true)
+    expect((logOf(f.dir).match(/judge\.reaped/g) ?? []).length, 'a session fed nothing is asked, not reaped').toBe(reaps)
+    expect(f.decideEval(paneEval, 'ignore'), 'and the card can be answered from there').toBe('')
+    for (let i = 0; i < 8; i++) { await f.running.tick(); await settle() }
+    const state = f.running.judgeState()
+    const log = logOf(f.dir)
+    expect(log, 'the card the pane owed is answered from the judge session').toMatch(
+      new RegExp(`eval\\.decided eval=${paneEval} kind=ignore`))
+    expect(f.running.assessor.candidateOf(paneEval), 'and it left the in-flight slot it was held in').toBeUndefined()
+    expect(log, 'the next card on that thread goes to the judge, not to the pane')
+      .toMatch(/eval\.deliver eval=\w+ thread=github:#1764[^\n]*target=judge$/m)
+    expect(state.queued, 'nothing queued with nothing owed').toBe(0)
+    const health = healthOf(f.dir)
+    expect(health.lastDecisionAgeSec, 'the panel clock is back under the threshold the stall measures').toBeLessThan(1)
+    expect(health.paneFallbacks, 'the pane stops being the decider').toBe(1)
+  }, 30_000)
+
+  it('an eval that expires is a stall fact, not a decision: the panel clock keeps running', async () => {
+    // `unavailable` on a deadline is the queue tidying a row; it reset the clock the panel reads as proof of life.
+    const f = fixture(true, undefined, undefined, undefined,
+      { judgeFails: true, judgeStallMs: 250, judgeStallReportMs: 200, evalTimeoutMs: 120 })
+    f.addComment('1765', 'octocat', 'rotate the staging keys tonight')
+    await until(() => /judge\.eval_expired/.test(logOf(f.dir)), 4000)
+    const state = f.running.judgeState()
+    const log = logOf(f.dir)
+    expect(state.lastDecisionKind, 'an expiring eval records no decision on the clock the panel reads')
+      .not.toBe('unavailable')
+    expect(state.lastAnswerKind, 'and none on the answered clock: -1 is "nothing answered since boot"').toBe('')
+    expect(log, 'the clean-up is said out loud, once per expired eval')
+      .toMatch(/judge\.eval_expired decision=\w+/)
+    const health = healthOf(f.dir)
+    expect(health.lastAnswerAgeSec, 'the answered clock tells the truth the mask hid: nothing, since boot').toBe(-1)
+    expect(health.state, 'a judge that cannot open with evals owed is a failing part, at any age').toBe('error')
+    expect(health.detail, 'and it says so in the words a person reads').toMatch(/not ready|no judge session|no judgement/)
+    expect(health.ready, 'the panel can say the session is not ready, with no session at all').toBe(false)
+    expect(health.session).toBe('')
+    expect(health.recovery, 'and name the recovery state it is in').toBeTruthy()
+  }, 30_000)
+
+  it('the reopen tries age out, so a fourth death is recovered without a person restarting the router', async () => {
+    // `judge.reopen_exhausted attempts=3` at 23:10:14 was the last word for 4 h 54 m: deciding needs the session a
+    // reopen buys, so a budget that only a decision refills is a budget that never refills.
+    const f = fixture(true, undefined, undefined, undefined,
+      { judgeReadyMs: 20, judgeStallMs: 60, judgeStallReportMs: 40, evalTimeoutMs: 120, judgeReopenWindowMs: 1 })
+    for (let i = 0; i < 8; i++) {
+      f.addComment(`176${i}`, 'octocat', `and look at ${i} too`, `2026-12-15T22:${40 + i}:00Z`)
+      await f.running.tick()
+      await settle()
+      await f.running.tick()
+      await settle()
+    }
+    const log = logOf(f.dir)
+    expect((log.match(/judge\.reopen /g) ?? []).length, 'more than three reopens in a row, because the tries age out')
+      .toBeGreaterThan(3)
+    expect(f.judgeSessions.length, 'and a session is opened each time, so triage is not left to a restart')
+      .toBeGreaterThan(3)
+    expect(log, 'a budget that ages out never says it is spent').not.toMatch(/judge\.reopen_exhausted/)
   }, 30_000)
 })
 
