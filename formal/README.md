@@ -11,6 +11,26 @@ the model closest to the code you’re changing.
 | [Intake.tla](Intake.tla) | GitHub polling in `src/pi/source-github.ts`, and the ready sweep's trigger at `engine.receive` | 385,777 |
 | [Sweep.tla](Sweep.tla) | The ready sweep's own rules in `Intake.sweep` (`src/core/intake.ts`) | 482 |
 | [Workers.tla](Workers.tla) | Worker records and herdr tabs in `src/pi/herdr-workers.ts` | 94 |
+| [TicketBudget.tla](TicketBudget.tla) | The launch budget a ticket may spend: `standingAskEntitled` + `regrant` in `src/pi/extension.ts`, and `REGRANT_CAP`'s per-day window | 24 with the refill, 18 without |
+
+`TicketBudget.tla` answers a question the four specs above cannot: `Ticket.tla`'s R7 carries the escape
+clause `\/ Len(tickets[k].asg) = MaxAsg`, so it is satisfied the moment a ticket runs out of launches and says
+nothing about what follows. Measured 2026-12-07 04:43:31Z, one sweep pass on the box skipped 9 tickets for that
+reason (`sweep.passed reasons={"rearmExhausted":9,...}`). Run it twice, once per configuration:
+
+```sh
+java -cp ~/.cache/tla2tools/tla2tools.jar tlc2.TLC -config TicketBudget-refill.cfg TicketBudget.tla   # passes
+java -cp ~/.cache/tla2tools/tla2tools.jar tlc2.TLC -config TicketBudget-nofill.cfg TicketBudget.tla   # counterexample
+```
+
+Refill is `TRUE` in the configuration that matches the code, because `REGRANT_CAP` counts launches per issue per
+**day**: the window reopening is what keeps a ticket alive. Set it `FALSE` and TLC returns the stranded ticket —
+live, owing no person anything, two launches spent, and no worker ever again. Both configurations run in the gate:
+each names its module (`\* SPEC TicketBudget`) in its own file, and `TicketBudget-nofill.cfg` declares the verdict
+it must produce (`\* EXPECT "Temporal properties were violated"`), so `scripts/check-formal` requires the stranded
+ticket and fails the run the day it stops reproducing. No JDK on the machine? The jar in
+`~/.cache/tla2tools` runs in a JRE container:
+`docker run --rm -v ~/.cache/tla2tools:/lib/tla2tools:ro -v "$PWD:/spec" -w /spec eclipse-temurin:17-jre java -cp /lib/tla2tools/tla2tools.jar tlc2.TLC -config TicketBudget-refill.cfg TicketBudget.tla`.
 
 Each accompanying `.cfg` file sets the bounds and selects the properties to check.
 [Property definitions and assumptions](../docs/formal-verification.md)

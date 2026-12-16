@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import type { WorkerEvent } from '../src/pi/executor.ts'
-import { HerdrError, type AgentInfo, type Herdr } from '../src/pi/herdr.ts'
-import { agentName, HerdrWorkers, roleModule } from '../src/pi/herdr-workers.ts'
+import { HerdrError, claimsRouterAgentName, type AgentInfo, type Herdr } from '../src/pi/herdr.ts'
+import { agentName, assertNotRouterAgentName, HerdrWorkers, roleModule } from '../src/pi/herdr-workers.ts'
 import { openLog } from '../src/pi/log.ts'
 import { PERSON_FILE } from '../src/pi/worker-role.ts'
 
@@ -196,6 +196,20 @@ describe('herdr workers', () => {
     expect(agentName('#159', '4f02aa')).toBe('sa-gh159-4f02')
     expect(agentName('#59', 'ab12cd')).toBe('sa-gh59-ab12')
     expect(agentName('#159', '4f02aa')).toMatch(/^[a-z][a-z0-9_-]{0,31}$/)
+  })
+
+  // agent-inbox#1451: a worker pane registered under the router's own name is a pane the router's start path
+  // looks for, and the router sat 20 minutes reading it as "already running".
+  it('a worker launch never takes the router agent name', () => {
+    expect(() => assertNotRouterAgentName('superagent')).toThrow(/router's own herdr agent name/)
+    expect(() => assertNotRouterAgentName(' SUPERAGENT ')).toThrow(/router's own herdr agent name/)
+    expect(() => assertNotRouterAgentName('sa-gh7-abcd', 'sa-gh7-abcd')).toThrow(/router's own herdr agent name/)
+    expect(assertNotRouterAgentName('sa-gh159-abcd')).toBe('sa-gh159-abcd')
+    // The `sa-` prefix is the shape of a worker name, so no thread id — not even the router's own name —
+    // generates the router's seat, whatever the ticket is called on the board.
+    for (const thread of ['#159', 'card:#7', '', 'superagent', 'SUPERAGENT', '-superagent', 'SA-gh7-abcd']) {
+      expect(claimsRouterAgentName(agentName(thread, 'abcd1234-0000-4000-8000-000000000000')), thread).toBe(false)
+    }
   })
 
   it('a router start forgets a worker directory 40 days old, and keeps a fresh one', async () => {

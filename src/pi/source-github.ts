@@ -23,13 +23,13 @@ export interface IssueState {
   association: string
   createdAt: string
   updatedAt: string
-  /** Labels as GitHub spells them. Two are read: `PRIORITY_LABEL` ranks a slot, `HUMAN_LABEL` parks an issue. */
+  /** Labels as GitHub spells them. `PRIORITY_LABEL` ranks a slot and `paid-model=` caps a paid delegation; no label parks or gates an issue out of the judge. */
   labels?: string[]
 }
 
 /** The one label the router obeys: the operator put this issue in the next free worker slot. */
 export const PRIORITY_LABEL = 'priority:high'
-/** The board's park-on-a-person label, read by the ready sweep alone: a parked issue's next move is a human's. */
+/** Retired park label name, kept exported for callers/tests only: the sweep no longer skips issues carrying it. */
 export const HUMAN_LABEL = 'waiting-on-human'
 /** One priority launch per pass: 38 pending tickets share 4 slots, and a priority lane that takes them all is a new starvation. */
 export const PRIORITY_GRANTS_PER_POLL = 1
@@ -44,6 +44,10 @@ export const wonSlotReason = (priority: boolean, hasUndeliveredInput: boolean): 
 /** kv key: thread key → the reason it last won a slot, so the panel row can say it after the log scrolled. */
 export const WON_SLOT_KEY = 'router:wonslot'
 const priorityOf = (issue: IssueState): boolean => !!issue.labels?.includes(PRIORITY_LABEL)
+/** `paid-model=<model>:<usd>`: one paid model, for this ask, to this ceiling. See delegation.ts. */
+export const PAID_MODEL_LABEL_PREFIX = 'paid-model='
+export const paidLabelsOf = (issue: IssueState): string[] =>
+  (issue.labels ?? []).filter(l => l.startsWith(PAID_MODEL_LABEL_PREFIX))
 export const byPriorityThenOldest = (issues: readonly IssueState[]): IssueState[] =>
   [...issues].sort((a, b) =>
     (Number(priorityOf(b)) - Number(priorityOf(a))) || a.updatedAt.localeCompare(b.updatedAt))
@@ -155,6 +159,8 @@ export class GithubSource {
   private board: readonly IssueState[] = []
   /** The board's `priority:high` threads as of the last poll, taken from the listing that poll already makes. */
   private priorityThreads: ReadonlySet<string> = new Set()
+  /** The paid-model grants on the last poll's open issues, by thread: the launch reads them, never re-reads GitHub. */
+  private paidByThread: ReadonlyMap<string, string[]> = new Map()
   /** Polls in a row a seen issue has been missing from the open listing without GitHub saying it closed. */
   private readonly missing = new Map<string, number>()
 
@@ -168,13 +174,14 @@ export class GithubSource {
   /** A thread the board labels `priority:high`. The answer is the poll's own listing, so ranking costs no request. */
   isPriority(thread: string): boolean { return this.priorityThreads.has(thread) }
 
+  paidLabels(thread: string): string[] { return this.paidByThread.get(thread) ?? [] }
+
   /** The open issues of the last poll, as the sweep's board; empty before the first poll, which is the honest answer. */
   sweepBoard(): SweepCandidate[] {
     return this.board.map(issue => ({
       thread: { source: 'github', id: `#${issue.issue}` },
       updatedAt: issue.updatedAt,
       priority: priorityOf(issue),
-      waitingOnHuman: !!issue.labels?.includes(HUMAN_LABEL),
       actor: { source: 'github', id: issue.author },
       // Masked like every other ingest surface: a swept body is stored as the Trigger's text and reaches a worker.
       text: `${this.mask(issue.title, 'issue')}${issue.body ? `\n\n${this.mask(issue.body, 'issue').slice(0, 4000)}` : ''}`,
@@ -237,6 +244,7 @@ export class GithubSource {
     const pulls = this.api.pullsOpen ? await this.api.pullsOpen() : []
     this.lastOpen = new Set<string>([...open.map(i => `#${i.issue}`), ...pulls.map(n => `#${n}`)])
     this.priorityThreads = new Set(open.filter(priorityOf).map(i => `#${i.issue}`))
+    this.paidByThread = new Map<string, string[]>(open.map(i => [`#${i.issue}`, paidLabelsOf(i)] as [string, string[]]).filter(([, labels]) => labels.length > 0))
     const seen = new Set(stored ?? [])
     // Issues already open at the first look are history: the first version fired them all as requests.
     if (!stored) {

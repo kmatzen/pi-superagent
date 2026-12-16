@@ -61,12 +61,14 @@ describe('SessionAssessor', () => {
     expect(f.assessor.waiting()).toHaveLength(0)
   })
 
-  it('an ignore is a decision, not a hang: no ticket, no reply, nothing waiting', () => {
+  it('an ignore is a decision, not a hang: no ticket, the ask is told, nothing waiting', () => {
     const f = fixture()
     f.ask('saw the screenshot, funny')
     f.assessor.decide(f.delivered[0]!.evalId, { kind: 'ignore', reason: 'chatter, no request' })
     expect(f.repo.tickets.open()).toHaveLength(0)
-    expect(f.outbox).toHaveLength(0)
+    // The refusal is said on the page the ask was written on: silence read as no answer (agent-inbox#1530).
+    expect(f.outbox.map(o => o.kind)).toEqual(['notice'])
+    expect(f.outbox[0]!.text).toContain('not agent work right now')
     expect(f.assessor.waiting()).toHaveLength(0)
   })
 

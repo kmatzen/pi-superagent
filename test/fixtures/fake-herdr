@@ -66,7 +66,10 @@ case "$1 $2" in
   "tab close")
     printf '%s\n' "$3" >> "$DIR/closed"
     pane="w1:p${3#w1:t}"
-    for f in "$DIR"/agent.*; do [ -f "$f" ] && [ "$(cat "$f")" = "$pane" ] && { rm -f "$f"; die_engine; }; done
+    for f in "$DIR"/agent.*; do [ -f "$f" ] || continue
+      case "$f" in *.meta) continue ;; esac
+      [ "$(cat "$f")" = "$pane" ] && { rm -f "$f" "$f.meta"; die_engine; }
+    done
     echo '{"result":{"type":"ok"}}' ;;
   "agent start")
     name="$3"; pane="$(arg --pane "$@")"
@@ -76,11 +79,25 @@ case "$1 $2" in
     [ -f "$DIR/agent.$name" ] && fail agent_name_in_use "agent $name already exists"
     printf '%s' "$pane" > "$DIR/agent.$name"
     printf '%s\n' "$*" > "$DIR/start.$name.args"
+    # What real herdr reports for an agent, recorded the way the real thing derives it: the pane's cwd is the
+    # tab's --cwd, and the session is the --session-id pi was started with. scripts/superagent proves the
+    # router's agent by these fields (agent-inbox#1451), so the fixture has to answer with them.
+    {
+      printf 'pane=%s\n' "$pane"
+      printf 'tab=%s\n' "w1:t${pane#w1:p}"
+      printf 'cwd=%s\n' "$(arg --cwd $(cat "$DIR/tab.${pane#w1:p}.args" 2>/dev/null))"
+      printf 'session=%s\n' "$(arg --session-id "$@")"
+      printf 'status=idle\n'
+    } > "$DIR/agent.$name.meta"
     if [ -n "${FAKE_HERDR_READY:-}" ]; then
       printf '{"at":"%s","githubRepo":"o/r"}\n' "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" > "$FAKE_HERDR_READY"
     fi
     if [ -n "${FAKE_HERDR_ENGINE:-}" ]; then
       [ -x "$FAKE_HERDR_ENGINE" ] || { printf 'fake-herdr: FAKE_HERDR_ENGINE=%s is no executable\n' "$FAKE_HERDR_ENGINE" >&2; exit 97; }
+      # The pid of the engine this start booted, and nothing older: `stop` kills the pilot by pid without
+      # walking the tab-close path that clears the file, so a restart's `agent start` would otherwise read the
+      # dead pid of the engine it just stopped and report a pilot that never booted.
+      rm -f "$DIR/engine.pid"
       # The engine names its OWN pid: `setsid` can fork, and a pid naming a process that exited at once is
       # the stale-panel.pid fault the probe defends against. pi writes this file when its panel binds.
       # The loop is what keeps the pilot alive: a plain `sleep` would replace it and rename the process, and
@@ -106,11 +123,23 @@ case "$1 $2" in
     printf '{"result":{"type":"agent_started","agent":{"name":"%s","pane_id":"%s","agent":"pi","agent_status":"idle"},"argv":[]}}\n' "$name" "$pane" ;;
   "agent get")
     [ -f "$DIR/agent.$3" ] || fail agent_not_found "agent target $3 not found"
-    printf '{"result":{"type":"agent_info","agent":{"name":"%s","pane_id":"%s","agent":"pi","agent_status":"idle"}}}\n' "$3" "$(cat "$DIR/agent.$3")" ;;
+    # pane_id, tab_id, cwd and agent_session are the fields scripts/superagent owns its agent by, so a fixture
+    # that answers with a name alone cannot express the #1451 fault: a pane under the router's name that
+    # carries none of the router's proofs. A spec plants them by writing agent.<name>.meta.
+    pane="$(cat "$DIR/agent.$3")"; tab="w1:t${pane#w1:p}"; cwd=''; session=''; status=idle
+    if [ -f "$DIR/agent.$3.meta" ]; then
+      while IFS='=' read -r k v; do
+        case "$k" in pane) pane="$v" ;; tab) tab="$v" ;; cwd) cwd="$v" ;; session) session="$v" ;; status) status="$v" ;; esac
+      done < "$DIR/agent.$3.meta"
+    fi
+    sess='null'
+    [ -n "$session" ] && sess="{\"agent\":\"pi\",\"kind\":\"path\",\"source\":\"herdr:pi\",\"value\":\"/fake/sessions/2026-12-04T00-00-00-000Z_${session}.jsonl\"}"
+    printf '{"result":{"type":"agent_info","agent":{"name":"%s","pane_id":"%s","tab_id":"%s","workspace_id":"w1","cwd":"%s","foreground_cwd":"%s","agent":"pi","agent_status":"%s","agent_session":%s}}}\n' \
+      "$3" "$pane" "$tab" "$cwd" "$cwd" "$status" "$sess" ;;
   "agent send-keys")
     [ -f "$DIR/agent.$3" ] || fail agent_not_found "agent target $3 not found"
     # In pi a second ctrl+c exits, unless the test says this pi is stuck.
-    case " $* " in *" ctrl+c ctrl+c "*) [ -z "${FAKE_HERDR_STUCK:-}" ] && { rm -f "$DIR/agent.$3"; die_engine; } ;; esac
+    case " $* " in *" ctrl+c ctrl+c "*) [ -z "${FAKE_HERDR_STUCK:-}" ] && { rm -f "$DIR/agent.$3" "$DIR/agent.$3.meta"; die_engine; } ;; esac
     echo '{"result":{"type":"ok"}}' ;;
   *) fail bad_request "unexpected: $*" ;;
 esac

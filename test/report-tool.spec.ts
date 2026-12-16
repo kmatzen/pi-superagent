@@ -118,3 +118,34 @@ describe('ticket_report', () => {
     expect(seen).toEqual([valid, undefined])
   })
 })
+
+describe('a ready report that delivers a path on the box (agent-inbox#1504)', () => {
+  const said = (args: Record<string, unknown>) => reportTool(() => 'recorded').execute('r', args)
+  const WORK = '/home/matzen/.pi/superagent/work/6a2e40901c4eb95f52a53a7d7da3eebc'
+
+  it('refuses the #1504 report, and tells the worker the route that delivers', () => {
+    const verdict = said({
+      state: 'ready',
+      summary: `The benchmark is wired to our serving path.\n\nDetails (skippable):\n- branch \`wt/evoma\` in ${WORK}\n- Someone with push rights must push the branch`,
+    })
+    expect(verdict.isError, 'the report that closed #1504 must not file as ready').toBe(true)
+    expect(verdict.content[0]!.text).toMatch(/hands a person a path on this box to push/)
+    expect(verdict.content[0]!.text).toMatch(/fork the repository/)
+    expect(verdict.content[0]!.text).toMatch(/report blocked/)
+  })
+
+  it('refuses a bundle named as the deliverable, notes included, on any state that claims completion', () => {
+    expect(said({ state: 'ready', summary: 'The patch is saved.', notes: `Safe copy: ${WORK}/1a82.bundle` }).isError).toBe(true)
+    expect(said({ state: 'ready', summary: 'Run git bundle create and hand it over.' }).isError).toBe(true)
+  })
+
+  it('lets the same path stand when the work is on GitHub, and lets a blocked report ask for the push', () => {
+    expect(said({
+      state: 'ready', summary: 'The fix is in review.', notes: `checkout at ${WORK}`,
+      pullRequests: ['https://github.com/o/r/pull/9'],
+    }).isError, 'a pointer beside a pull request is not a delivery').toBeUndefined()
+    expect(said({
+      state: 'blocked', question: 'Who pushes it?', summary: `Committed on ${WORK}. Someone with rights must push the branch.`,
+    }).isError, 'naming the missing grant is exactly the report this change asks for').toBeUndefined()
+  })
+})

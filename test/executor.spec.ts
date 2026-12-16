@@ -115,6 +115,7 @@ describe('PiExecutor', () => {
     it('keeps a leased run out of the parked release, which is the 2026-11-11 loss', async () => {
       const f = await silentFor(20)
       f.executor.lease(20)
+      expect(f.executor.idleParked(20).map(w => w.ticketId), 'the tick right after the lease, when its clock still reads 0').toEqual([])
       vi.setSystemTime(Date.now() + 21 * 60_000)
       expect(f.executor.idleParked(20).map(w => w.ticketId)).toEqual([])
       expect(f.sessions[0]!.disposed).toBe(0)
@@ -143,6 +144,39 @@ describe('PiExecutor', () => {
       const f = await silentFor(60)
       expect(f.executor.lease(0)).toEqual([])
       expect(f.executor.running).toBe(1)
+    })
+
+    // pi-superagent#234: the lease clears `busy` to free the lane, and the deadline rule used to read `busy` as "on a
+    // run", so a run in exactly that state — hung, silent, off the lane — was invisible to it for 15 hours.
+    it('keeps the deadline rule able to see the run it leased, and still frees the lane slot', async () => {
+      const f = fixture({ maxConcurrent: 1, slotPollMs: 5 })
+      f.executor.start(ticket({ id: 'T1' }), assignment('A1'))
+      await f.executor.idle()
+      vi.useFakeTimers()
+      vi.setSystemTime(Date.parse(f.executor.workers()[0]!.lastEventAt) + 20 * 60_000)
+      expect(f.executor.lease(20).map(w => w.ticketId)).toEqual(['T1'])
+      expect(f.executor.overdue(0).map(w => w.ticketId), 'the run the lease took off the lane is still past its deadline').toEqual(['T1'])
+      f.executor.start(ticket({ id: 'T2' }), assignment('A2'))
+      await vi.advanceTimersByTimeAsync(10)
+      expect(f.executor.running, 'the slot the lease freed launched the queued ask').toBe(1)
+      expect(f.sessions[1]!.disposed, 'and its worker is live').toBe(0)
+      expect(f.sessions[0]!.disposed, 'while the leased worker keeps its session, deadline report and all').toBe(0)
+    })
+
+    it('repeats the deadline on its window, not on the beat, and never for a parked worker', async () => {
+      const f = fixture()
+      f.executor.start(ticket(), assignment())
+      await f.executor.idle()
+      const at = Date.parse(f.executor.workers()[0]!.lastEventAt)
+      vi.useFakeTimers()
+      vi.setSystemTime(at)
+      expect(f.executor.overdue(0, 60).map(w => w.deadlineReports)).toEqual([1])
+      vi.setSystemTime(at + 30 * 60_000)
+      expect(f.executor.overdue(0, 60), 'half a window later is not a second report').toEqual([])
+      vi.setSystemTime(at + 61 * 60_000)
+      expect(f.executor.overdue(0, 60).map(w => w.deadlineReports), 'past the window the same run speaks again').toEqual([2])
+      f.sessions[0]!.emit({ type: 'settled' })
+      expect(f.executor.overdue(0, 0), 'a parked worker is idle by design, however often you ask').toEqual([])
     })
   })
   it('names the running worker so the operator can find it, and counts its events', async () => {
@@ -432,7 +466,7 @@ describe('PiExecutor', () => {
     await f.executor.idle()
     expect(f.executor.overdue(6), 'six hours have not passed').toEqual([])
     expect(f.executor.overdue(0).map(w => w.sessionId)).toEqual(['s0'])
-    expect(f.executor.overdue(0), 'the deadline asks the operator once, not on every tick').toEqual([])
+    expect(f.executor.overdue(0), 'the deadline asks the operator once per window, not on every tick').toEqual([])
     f.sessions[0]!.emit({ type: 'settled' })
     expect(f.executor.overdue(0), 'a parked worker is idle by design, not overdue').toEqual([])
   })

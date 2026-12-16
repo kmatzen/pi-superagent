@@ -11,6 +11,7 @@ import type { AgentInfo, Herdr } from '../src/pi/herdr.ts'
 import type { ChecksState, PullApi, PullState } from '../src/pi/pulls.ts'
 import { unreadablePullError } from '../src/pi/gh-api.ts'
 import { paneKeysScrubbed, scrubPaneEnv, suiteGhCalls } from './setup.ts'
+import type { PatchFailure, SavedPatch } from '../src/pi/patch-archive.ts'
 
 import { PRIORITY_REGRANT_CAP, REGRANT_CAP, REGRANT_JUDGE_BACKLOG, WAKE_DEFAULT_HOURS, regrantable, regrantPlan, standingAskEntitled, sweepReasonCounts, wakeAtOf } from '../src/pi/extension.ts'
 
@@ -81,6 +82,9 @@ function memoryHerdr() {
 const live: Array<{ stop(): void }> = []
 afterEach(() => { for (const r of live.splice(0)) r.stop() })
 
+/** The turn pi records when a model answer called the decide tool — what a turn's verdict is read off. */
+const DECIDED = [{ role: 'assistant', content: [{ type: 'toolCall', name: 'ticket_decide', arguments: {} }] }]
+
 function fixture(accept = true, before?: (dir: string) => void, reuse?: string, herdr?: Herdr,
                  options: { githubApi?: GithubApi; issues?: IssueState[]; prepare?: string; tickMs?: number;
                    workerTiming?: { pollMs?: number; livenessMs?: number }; panelPort?: number | string;
@@ -90,7 +94,9 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
                    maxConcurrent?: number; launchDrainMs?: number; tickStallMs?: number; tickStallReportMs?: number; tickAbandonMs?: number;
                    workerStartMs?: number; closeRecheckMs?: number; scopesWork?: boolean; groupCap?: boolean; clock?: () => number; sizeOf?: (dir: string) => Promise<number>;
                    judgeReadyMs?: number; judgeStallMs?: number; judgeStallReportMs?: number; alertIssue?: number;
-                   patchArchive?: (req: { ticketId: string; branch: string; workspace: string }) => Promise<{ file: string; sha: string } | { error: string }> } = {}) {
+                   judgeSettleGraceMs?: number;
+                   allowDelegation?: boolean;
+                   patchArchive?: (req: { ticketId: string; branch: string; workspace: string }) => Promise<SavedPatch | PatchFailure> } = {}) {
   const dir = reuse ?? tmp()
   const feed: Feed = { issues: options.issues ?? [], comments: [], posts: [], closedIssues: [] }
   const closes: number[] = []
@@ -149,15 +155,19 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
     ...(options.workerStartMs ? { workerStartMs: options.workerStartMs } : {}),
     ...(options.closeRecheckMs === undefined ? {} : { closeRecheckMs: options.closeRecheckMs }),
     ...(options.judgeReadyMs === undefined ? {} : { judgeReadyMs: options.judgeReadyMs }),
+    // The router calls a turn cut when pi's `agent_settled` misses this window, and these tests drive the events by
+    // hand: pi's real gap is 1-6 ms, and the production 5 s grace would be every judge test's whole budget.
+    judgeSettleGraceMs: options.judgeSettleGraceMs ?? 25,
     ...(options.judgeStallMs === undefined ? {} : { judgeStallMs: options.judgeStallMs }),
     ...(options.judgeStallReportMs === undefined ? {} : { judgeStallReportMs: options.judgeStallReportMs }),
     ...(options.alertIssue === undefined ? {} : { alertIssue: options.alertIssue }),
+    ...(options.allowDelegation ? { allowDelegation: true } : {}),
   }
   const workers: Spy[] = []
   const judge: Spy = { prompts: [], report: undefined, disposed: false, events: [] }
   const judgeSessions: string[] = []
   const loaders: Array<Record<string, unknown>> = []
-  const judgeListeners: Array<(event: { type: string }) => void> = []
+  const judgeListeners: Array<(event: { type: string; messages?: readonly unknown[] }) => void> = []
   const judgeFails = options.judgeFails === true
   const sdk: SdkSurface = {
     createAgentSession: async (options) => {
@@ -202,14 +212,23 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
       return error instanceof Error ? error.message : String(error)
     }
   }
+  /** Answer one named eval, by id: `decide` answers the last-delivered prompt, which is not every eval owed. */
+  const decideEval = (evalId: string, kind: 'accept' | 'ignore' = 'accept') => {
+    try {
+      invoke0(pi, 'ticket_decide', { evalId, kind, reason: 'the operator asked', title: 'Ship tonight', scope: 'the named change', acknowledgement: 'on it' })
+      return ''
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error)
+    }
+  }
   const settleJudge = () => { for (const l of judgeListeners) l({ type: 'agent_settled' }) }
   /** The probe's answer: this session takes a prompt and turns it into a run. */
   const startJudgeRun = () => { for (const l of judgeListeners) l({ type: 'agent_start' }) }
-  /** `agent_end`, not `agent_settled`, is what the router reads as proof the session decides. */
-  const endJudgeRun = () => { for (const l of judgeListeners) l({ type: 'agent_end' }) }
+  /** The run's end. pi carries the turn's messages on it, and the turn's verdict is read from them (#1700). */
+  const endJudgeRun = (messages: readonly unknown[] = []) => { for (const l of judgeListeners) l({ type: 'agent_end', messages }) }
   // The Session's own events, so a test can die one: the pane closes, the process exits, a restart adopts a ticket whose session is gone.
   const events = (i = 0) => workers[i]!.events
-  return { dir, feed, addComment, receipts, config, pi, running, workers, judge, judgeSessions, events, loaders, settleJudge, startJudgeRun, endJudgeRun, sdk, accept, decide, closes, calls, trackers, created }
+  return { dir, feed, addComment, receipts, config, pi, running, workers, judge, judgeSessions, events, loaders, settleJudge, startJudgeRun, endJudgeRun, sdk, accept, decide, decideEval, closes, calls, trackers, created }
 }
 
 describe('the router extension', () => {
@@ -358,7 +377,7 @@ describe('the router extension', () => {
     // A runner that refuses the `gh` CLI widens the gap between the stop and the launch sweep, so wait (issue 161).
     await until(() => /worker\.launch_skipped .*why="ticket ended"/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')), 2000)
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/worker\.launch_skipped .*why="ticket ended"/)
-  })
+  }, 30000) // Its own budget: 1084 ms on a box pinned to four cores, within the headroom CI's runner spends elsewhere.
 
   it('a reply GitHub kept while the answer was lost on the way back is not posted twice', async () => {
     const issues: IssueState[] = []
@@ -475,7 +494,7 @@ describe('the router extension', () => {
     appendFileSync(join(bridge, 'reports.jsonl'), '{"state":"ready","summary":"keys rotated"}\n')
     await until(() => f.receipts('460').includes('keys rotated'))
     expect(f.receipts('460')).toContain('ready: keys rotated')
-  })
+  }, 30000) // Its own budget: 1055 ms on a box pinned to four cores, within the headroom CI's runner spends elsewhere.
 
   it('a review that arrived as several comments reaches the worker as one message', async () => {
     // Operator report 2026-11-09: pull-request feedback lands as a run of comments, and delivery pushed one
@@ -656,15 +675,14 @@ describe('the router extension', () => {
   it('an ask whose ticket finished is not waiting for a slot, though its open issue still waits on a person', async () => {
     // 2026-11-12: a merged ask and a completed one, both left open, read as "waiting for a slot" with every slot free.
     const at = new Date(Date.now() - 3.6e6).toISOString()
-    // `waiting-on-human` is what this issue is: its work is reported done and a person has to read it. The label
-    // is also what keeps the ready sweep off it, so the sweep's ask cannot become the accept this test decides.
     const issues: IssueState[] = [{ issue: 467, title: 'Bump the base image', body: 'Bump it to the new one.',
       author: 'octocat', association: 'OWNER', createdAt: at, updatedAt: at, labels: [HUMAN_LABEL] }]
     const githubApi: GithubApi = { comments: async () => [] as IssueComment[], issues: async () => [...issues], postComment: async () => {} }
     const f = fixture(true, undefined, undefined, undefined, { githubApi })
     await f.running.tick()
     await settle()
-    f.decide('accept')
+    const evalId = /Assess eval (\S+)/.exec(f.judge.prompts.at(-1) ?? '')?.[1]!
+    invoke0(f.pi, 'ticket_decide', { evalId, kind: 'accept', title: 'Bump the base image', scope: 'bump it', reason: 'the operator asked', acknowledgement: 'on it', rules: ['swept-ready-ask'] })
     await f.running.tick()
     await until(() => f.workers.length === 1)
     f.workers[0]!.report!({ state: 'ready', summary: 'Bumped the base image; nothing left to merge.' })
@@ -838,7 +856,7 @@ describe('the router extension', () => {
     expect(health().launch, 'a launch in flight is not an alarm').toBeUndefined()
     for (let n = 0; n < 80 && !health().launch; n++) { await new Promise(resolve => setTimeout(resolve, 25)); await f.running.tick() }
     expect(health().launch).toMatchObject({ state: 'error', detail: expect.stringMatching(/1 launch\(es\) waiting with \d+ free slot\(s\)/) })
-  })
+  }, 30000) // Its own budget: 1380 ms on a box pinned to four cores, within the headroom CI's runner spends elsewhere.
 
   it('after a router restart the herdr worker is taken over, not started a second time', async () => {
     const h = memoryHerdr()
@@ -863,7 +881,7 @@ describe('the router extension', () => {
     appendFileSync(join(bridge, 'reports.jsonl'), '{"state":"ready","summary":"image bumped"}\n')
     await until(() => b.receipts('470').includes('image bumped'))
     expect(b.receipts('470')).toContain('ready: image bumped')
-  })
+  }, 30000) // Its own budget: 1064 ms on a box pinned to four cores, within the headroom CI's runner spends elsewhere.
 
   it('a restart with more surviving workers than slots adopts the cap, retires the surplus, and relaunches its ticket', async () => {
     // #811: the cap guarded the launch path only, so takeover adopted every survivor a restart left behind.
@@ -1345,7 +1363,7 @@ echo '[]'
     const calls = readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n')
     expect(calls.length, 'the poll read issues, pull requests and comments').toBeGreaterThanOrEqual(3)
     expect(calls.filter(c => !c.startsWith('as-bot')), 'and every one as the bot').toEqual([])
-  })
+  }, 30000) // Its own budget: times out at the 3000 ms default under a full-file run (measured on the base ref too).
 })
 
 describe('a pull request per ticket', () => {
@@ -1409,13 +1427,11 @@ describe('a pull request per ticket', () => {
     return () => repos.tickets.list().find(t => t.channels[0]?.thread === `#${issue}`)!
   }
 
-  it('a ready report naming an unpushed branch: the copy the sweep cannot take is named on the issue (#1304)', async () => {
-    // `patch-and-receipt` is the mode on a repository the worker's credential cannot push (kmatzen/pi-superagent).
-    // The report ends the ticket, and the only copy of the work is a directory on a disk the fleet sweeps, so the
-    // step after the report has to move it and tell the person where it went.
+  it('a ready report naming an unpushed branch: the receipt says no GitHub copy, and the issue stays open (#1304, #1504)', async () => {
+    // `patch-and-receipt` is the mode on a repository the worker's credential cannot push, and the report ends the ticket.
     const asked: Array<{ ticketId: string; branch: string; workspace: string }> = []
-    const f = fixture(true, undefined, undefined, undefined, {
-      patchArchive: async req => { asked.push(req); return { file: `/state/patches/${req.ticketId}/a1b2c3d4e5f6.bundle`, sha: 'a1b2c3d4e5f6a1b2' } },
+    const f = fixture(true, undefined, undefined, undefined, { pullApi: pullsFake().api,
+      patchArchive: async req => { asked.push(req); return { file: `/state/patches/${req.ticketId}/a1b2c3d4e5f6.bundle`, sha: 'a1b2c3d4e5f6a1b2', branch: req.branch } },
     })
     await working(f, '511')
     f.workers[0]!.report!({ state: 'ready', summary: 'The fix is committed; a person with rights pushes it.', branch: 'fix/patch-kept' })
@@ -1427,7 +1443,31 @@ describe('a pull request per ticket', () => {
     const text = f.receipts('511')
     expect(text).toContain('branch `fix/patch-kept`')
     expect(text).toContain('a1b2c3d4e5f6.bundle')
-    expect(text, 'the ticket says the work lands on a human push, not on its own').toMatch(/lands when a person pushes/)
+    expect(text, 'a file on the box is named as undelivered, never as a safe copy').toMatch(/No GitHub copy exists/)
+    expect(text).not.toMatch(/Safe copy/)
+    expect(text, 'the ticket says it does not end on a file').toMatch(/does not end with the report/)
+    await f.running.tick()
+    expect(f.closes, 'closing the issue would bury the only copy (agent-inbox#1504)').not.toContain(511)
+  })
+
+  it('a patch the router published to GitHub is named by its URL, and the ticket ends on it (#1504)', async () => {
+    const f = fixture(true, undefined, undefined, undefined, { pullApi: pullsFake().api,
+      patchArchive: async req => ({
+        url: 'https://github.com/fleet/patches/tree/fleet/T1/fix-published', cloneUrl: 'https://github.com/fleet/patches.git',
+        remote: 'fleet/patches', ref: 'fleet/T1/fix-published', sha: 'a1b2c3d4e5f6a1b2', branch: req.branch,
+      }),
+    })
+    await working(f, '513')
+    f.workers[0]!.report!({ state: 'ready', summary: 'The fix is committed and published.', branch: 'fix/published' })
+    await settle()
+    await f.running.tick()
+    const text = f.receipts('513')
+    expect(text).toMatch(/\*\*Patch, published:\*\* \[`fleet\/T1\/fix-published`\]/)
+    expect(text).toContain('git fetch https://github.com/fleet/patches.git fleet/T1/fix-published')
+    expect(text).toMatch(/lands when a person pushes/)
+    // The close rides the flush after the receipt, so it can land a beat later: one tick read a false [] 2 of 8 runs.
+    for (let n = 0; n < 6 && f.closes.length === 0; n += 1) { await f.running.tick(); await settle() }
+    expect(f.closes, 'GitHub holds the work, so the ticket may end').toEqual([513])
   })
 
   it('a patch copy that fails costs the receipt nothing and is said in the log (#1304)', async () => {
@@ -1830,7 +1870,7 @@ describe('a pull request per ticket', () => {
     expect(ended).toContain('https://github.com/x/y/pull/12 closed without merging, so this ticket ends')
     expect(ended, 'the question the close made moot stays on the thread').toContain('**The question that was open when it ended:** Rename it back, yes or no?')
     expect(f.calls, 'the watched repository has an issue 12 of its own, and this closes nothing of it').not.toContain('close:12')
-  })
+  }, 30000) // Its own budget: CI's 4-core runner timed it at the 5 s default (run 265, 2026-12-14) on a 48 ms case.
 
   it('an ask its merged pull requests made moot ends on the next pass, question quoted', async () => {
     // Measured 2026-11-24 on the live board: inbox#855 asked "keep this watch running?" over four pull
@@ -2134,7 +2174,7 @@ describe('a pull request per ticket', () => {
     expect(log()).toMatch(/wake\.fired ticket=/)
     expect(log(), 'an appointment is a dispatch, not a withheld pass').not.toMatch(/dispatch\.stale/)
     f.running.stop()
-  })
+  }, 30000) // Its own budget: 4062 ms on a box pinned to four cores, and CI's runner is the slower one.
 
   it('a settled ticket whose pull request is unchanged is read on the pull poll, not once per pass (#311)', async () => {
     // Measured on the live router 2026-11-09: #213 ran seven workers in 15 hours and #289 thirteen, every one of
@@ -2167,7 +2207,7 @@ describe('a pull request per ticket', () => {
     ])
     expect(ticket().assignments.length).toBe(1)
     f.running.stop()
-  })
+  }, 30000) // Its own budget: the pull poll needs a beat, and the 3000 ms default loses it under load.
   it('a ready report with no pull request completes the ticket: an answer or an operation changes no repository', async () => {
     const f = fixture(true, undefined, undefined, undefined, { pullApi: pullsFake().api })
     const ticket = await working(f, '493')
@@ -2381,7 +2421,7 @@ describe('a pull request per ticket', () => {
     await until(() => f.receipts('496').includes('ready: done'))
     expect(f.receipts('496'), 'nothing waited on #77, so the ticket completes').toContain('ready: done')
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/pull\.unreadable .*ref=#77/)
-  })
+  }, 30000) // Its own budget: 1065 ms on a box pinned to four cores, within the headroom CI's runner spends elsewhere.
 
   it("a person's comment on the pull request in another repository reaches the worker; a stranger's does not", async () => {
     const pulls = pullsFake()
@@ -2489,7 +2529,8 @@ describe('the state a router start leaves behind', () => {
         writeFileSync(join(root, name, 'blob'), Buffer.alloc(1024 * 1024))
         utimesSync(join(root, name), new Date(Date.now() - age * 86_400_000), new Date(Date.now() - age * 86_400_000))
       }
-      const report = await sweepWorktrees(root, new Set(['tk-open']), 20, 1024 * 1024)
+      // Sizes named, not measured: `du -sk` counts blocks, and a file of zeros allocates none (1 MiB of zeros read 1 KiB on the offload runner).
+      const report = await sweepWorktrees(root, new Set(['tk-open']), 20, 1024 * 1024, async () => 1024 * 1024)
       expect(report.removed, 'oldest goes first, and the count limit never rescued them').toBe(2)
       expect(readdirSync(root), 'the open ticket keeps its workspace').toEqual(['tk-open'])
     } finally { rmSync(root, { recursive: true, force: true }) }
@@ -2542,6 +2583,10 @@ describe('the state a router start leaves behind', () => {
     expect(configFrom(base)?.keepWorktrees).toBeUndefined()
     // A setting with no name in configFrom is a setting the operator cannot set: workerQuietMinutes had none.
     expect(configFrom({ ...base, PI_SUPERAGENT_WORKER_QUIET_MINUTES: '45' })?.workerQuietMinutes).toBe(45)
+    // The deadline's repeat window is the part of the rule that keeps a hung worker visible (#234).
+    expect(configFrom({ ...base, PI_SUPERAGENT_WORKER_DEADLINE_REPEAT_MINUTES: '30' })?.workerDeadlineRepeatMinutes).toBe(30)
+    expect(configFrom(base)?.workerDeadlineRepeatMinutes, 'unset leaves the tick\'s own hourly default').toBeUndefined()
+    expect(() => configFrom({ ...base, PI_SUPERAGENT_WORKER_DEADLINE_REPEAT_MINUTES: '0' })).toThrow(/PI_SUPERAGENT_WORKER_DEADLINE_REPEAT_MINUTES/)
     expect(configFrom({ ...base, PI_SUPERAGENT_WORKER_TOKEN_FILE: '/s/worker-token' })?.workerTokenFile).toBe('/s/worker-token')
     expect(configFrom({ ...base, PI_SUPERAGENT_CLAIMS_FILE: '/s/claims.json' })?.claimsFile).toBe('/s/claims.json')
     expect(configFrom({ ...base, PI_SUPERAGENT_MIN_FREE_GB: '30' })?.minFreeGb).toBe(30)
@@ -3330,14 +3375,17 @@ describe('the ready sweep: a free slot asks about a quiet issue', () => {
     expect(f.running.load().unanswered, 'and the board stops counting the ask unanswered').toBe(0)
   })
 
-  it('leaves an issue the board parked under waiting-on-human, and the priority label wins the slot', async () => {
+  it('does not skip an issue labeled waiting-on-human: the judge decides, and the priority label still ranks first', async () => {
     let now = Date.parse('2026-11-05T12:00:00Z')
     const f = fixture(true, undefined, undefined, undefined,
       { clock: () => now, issues: [idle(21, 300, ['waiting-on-human']), idle(30, 200), idle(22, 100, ['priority:high'])] })
     await f.running.tick()
     await settle()
-    expect(asked(f, 22), 'the label ranks ahead of age').toBe(true)
-    expect(asked(f, 21), 'a parked issue’s next move is a human’s').toBe(false)
+    expect(asked(f, 22), 'the priority label ranks ahead of age').toBe(true)
+    f.decide('ignore')
+    await f.running.tick()
+    await settle()
+    expect(asked(f, 21), 'waiting-on-human no longer parks an issue out of the judge').toBe(true)
   })
 
   // Measured on the box 2026-11-28: zero `sweep.emitted` lines with 43 open asks and 3 free slots, and the reasons
@@ -3346,18 +3394,51 @@ describe('the ready sweep: a free slot asks about a quiet issue', () => {
     const f = fixture(true, undefined, undefined, undefined,
       { clock: () => now, issues: [idle(21, 300, ['waiting-on-human']), idle(30, 200)] })
     const log = () => readFileSync(join(f.dir, 'engine.log'), 'utf8')
-    // An Eval the judge never answers makes the next pass `eval-busy`, so every pass has to answer for the row below.
     const answer = async (passes: number) => {
       for (let i = 0; i < passes; i++) { await f.running.tick(); await settle(); f.decide('ignore') }
     }
     await f.running.tick()
     await settle()
-    expect(log()).toMatch(/sweep\.emitted thread=github:#30 day=2026-11-05 passed=1/)
+    expect(log()).toMatch(/sweep\.emitted thread=github:#21 day=2026-11-05 passed=0/)
     f.decide('ignore')
     await answer(5)
     expect(log(), 'both asks named by the gate they went by, in the sweep rank order')
-      .toMatch(/sweep\.passed day=2026-11-05 skipped=no-eligible-issue passed=2 reasons=\{"waitingOnHuman":1,"sweptToday":1\}/)
-    expect(log().match(/sweep\.emitted/g), 'the lane emitted once, and this pass emitted nothing').toHaveLength(1)
+      .toMatch(/sweep\.passed day=2026-11-05 skipped=no-eligible-issue passed=2 reasons=\{"sweptToday":2\}/)
+  })
+
+  it('periodically reevaluates a quiet blocked ticket through the judge and resumes it when the judge accepts', async () => {
+    let now = Date.parse('2026-11-05T12:00:00Z')
+    const f = fixture(true, undefined, undefined, undefined, { clock: () => now, issues: [idle(21, 300)], tickMs: 3_600_000 })
+    const stores = new SqliteRepositories(`${f.dir}/tickets.db`)
+    f.addComment('21', 'octocat', 'Rotate the staging keys.')
+    await f.running.tick(); await settle(); f.decide('accept'); await f.running.tick()
+    expect(f.workers).toHaveLength(1)
+    const ticket = stores.tickets.list().find(t => t.channels[0]?.thread === '#21')!
+    f.workers[0]!.report!({ state: 'blocked', summary: 'Waiting on xformers wheel restore.', question: 'Is xformers back?' })
+    await settle()
+    now += 61 * 60_000
+    await f.running.tick(); await settle()
+    expect(asked(f, 21), 'after the reevaluation interval, the judge is asked again even though the ticket reported blocked').toBe(true)
+    expect(f.judge.prompts.at(-1)).toContain('periodic reevaluation')
+    acceptAsk(f)
+    await f.running.tick(); await settle()
+    expect(f.workers, 'accepting the reevaluation resumes the existing open ticket with a fresh worker').toHaveLength(2)
+    expect(stores.tickets.open().filter(t => t.channels[0]?.thread === '#21'), 'no duplicate ticket created').toHaveLength(1)
+  })
+
+  it('periodically reevaluates a previously ignored open issue after the reevaluation interval', async () => {
+    let now = Date.parse('2026-11-05T12:00:00Z')
+    const f = fixture(true, undefined, undefined, undefined, { clock: () => now, issues: [idle(21, 300)], tickMs: 3_600_000 })
+    const answer = async (passes: number) => {
+      for (let i = 0; i < passes; i++) { await f.running.tick(); await settle(); f.decide('ignore') }
+    }
+    await answer(4)
+    expect(asks(f)).toBe(1)
+    await answer(2)
+    expect(asks(f), 'does not re-ask before the interval elapses').toBe(1)
+    now += 61 * 60_000
+    await answer(2)
+    expect(asks(f), 're-asks the judge once the interval elapses, without waiting for tomorrow').toBe(2)
   })
 
   it('says so for a board with nothing on it, with an empty histogram rather than a missing one', async () => {
@@ -3365,7 +3446,7 @@ describe('the ready sweep: a free slot asks about a quiet issue', () => {
     const f = fixture(true, undefined, undefined, undefined, { clock: () => now, issues: [] })
     await f.running.tick()
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8'))
-      .toMatch(/sweep\.passed day=2026-11-05 skipped=no-eligible-issue passed=0 reasons=\{\}/)
+      .toMatch(/sweep\.passed day=2026-11-05 skipped=no-eligible-issue passed=0 reasons=\{\} rearmed=0 rearmExhausted=0/)
   })
 
   it('counts the passed-over issues per reason, in the order the pass met them', () => {
@@ -3413,7 +3494,7 @@ describe('the first post on a thread (agent-inbox#1005)', () => {
     expect(ack, 'the first post keeps its blank lines, heading-free prose and list').toBe(GOOD_ACK)
     expect(ack.split('\n\n').length, 'blocks, not one line').toBeGreaterThan(2)
     expect(ack).toContain('\n- Keep every newline from the writer to GitHub\n')
-  })
+  }, 30000) // Its own budget: CI's 4-core runner timed it at the 5 s default (run 265, 2026-12-14) on a 155 ms case.
 
   it('writes the first post from the accept fields when the judge will not satisfy the gate, so the accept lands', async () => {
     const f = fixture()
@@ -3560,17 +3641,99 @@ describe('the judge wedges (agent-inbox#1022)', () => {
 
     expect(f.created, 'a person sees it on the board without ssh').toHaveLength(1)
     expect(f.created[0]!.title).toMatch(/judge decided nothing for \d+ minutes/)
-    expect(f.created[0]!.body).toMatch(/Last decision: `[^`]+`/)
+    expect(f.created[0]!.body).toMatch(/Last judgement answered: none since this router booted/)
+    expect(f.created[0]!.body, 'the clock an eval expiring stamps is quoted as a record, never as the decision')
+      .toMatch(/Last decision the engine recorded: `[^`]+` \([^)]*\), \d+s ago/)
     expect(f.created[0]!.body).toMatch(/superagent restart/)
     expect(f.running.judgeState().stalled, 'the panel and /api/state read the same verdict').toBe(true)
 
     // A decision lands: the alarm clears, and the number goes back to the clock.
     f.decide('accept')
     await f.running.tick()
-    // The clear is published on a later beat, not this tick — the #161 race again; a 2000 ms window expired here under load.
-    await until(() => /judge\.stall_cleared/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')))
+    // Two comments are two evals, and the alarm clears when both are answered: one `decide` covers the last-delivered
+    // prompt, and `tick()` is this fixture's only beat, so the clear needs both, not a longer poll of the same file.
+    for (let i = 0; i < 40 && !/judge\.stall_cleared/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')); i++) {
+      const owed = f.running.assessor.inFlightEval
+      if (owed) f.decideEval(owed)
+      await f.running.tick()
+      await settle()
+    }
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/judge\.stall_cleared/)
     expect(f.running.judgeState().stalled).toBe(false)
+  }, 30000) // Its own budget: a 3 s poll plus a beat-to-beat clear does not fit the 5 s default, and the box is busy.
+
+  // Measured 2026-12-11: 294 runs ended with no decision and 0 decisions in 6h03m, health read `ok`, because a turn the gateway kills still fires agent_end.
+  it('a run that ends with no decision is a failure, and three of them reap the judge', async () => {
+    const f = fixture(true)
+    f.addComment('950', 'octocat', 'rotate the staging keys tonight')
+    await f.running.tick()
+    await settle()
+    f.startJudgeRun(); f.endJudgeRun()
+    // The verdict is taken at the settle grace the fixture sets (25 ms), not at `agent_end`, so the beat outlasts it.
+    await until(() => f.running.judgeState().consecutiveNoDecision === 1)
+    expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/judge\.turn_failed[^\n]*consecutive=1/)
+    expect(f.running.judgeState(), 'the counters a person reads without ssh').toMatchObject({ noDecision: 1, consecutiveNoDecision: 1 })
+    f.startJudgeRun(); f.endJudgeRun()
+    f.startJudgeRun(); f.endJudgeRun()
+    await until(() => f.judge.disposed)
+    expect(readFileSync(join(f.dir, 'engine.log'), 'utf8'))
+      .toMatch(/judge\.reaped.*reason="3 consecutive runs ended with no decision"/)
+    expect(f.judge.disposed, 'the session that answers and decides nothing is closed, not fed').toBe(true)
+    const g = fixture(true)
+    g.addComment('953', 'octocat', 'rotate the other staging keys')
+    await g.running.tick()
+    await settle()
+    g.startJudgeRun()
+    g.decide('accept')
+    g.endJudgeRun(DECIDED)
+    g.settleJudge()
+    await settle()
+    expect(g.running.judgeState().consecutiveNoDecision, 'a turn that answered and settled is not counted').toBe(0)
+    expect(readFileSync(join(g.dir, 'engine.log'), 'utf8')).not.toMatch(/judge\.turn_failed/)
+  }, 30000) // Its own budget: four judge fixtures do not fit the 3000 ms default under a full-file run.
+
+  it('runs that end with no decision are counted, reaped, and named in the alarm', async () => {
+    const f = fixture(true, undefined, undefined, undefined, { judgeStallMs: 250, judgeStallReportMs: 200 })
+    f.addComment('951', 'octocat', 'rotate the staging keys tonight')
+    await f.running.tick()
+    await settle()
+    for (let i = 0; i < 3; i++) { f.startJudgeRun(); f.endJudgeRun(); await settle() }
+    // The streak line publishes on a beat, and this fixture's beats come from `tick()`: reading the log alone
+    // waits on a timer that a whole-suite parallel run starves (measured on macOS under `npm test`, 1 of 1 file).
+    for (let i = 0; i < 40 && !/judge\.stalled/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')); i++) {
+      f.startJudgeRun()
+      f.endJudgeRun()
+      await f.running.tick()
+      await settle()
+    }
+    const health = JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge
+    expect(health.state, 'a lane that runs and decides nothing is not ok').toBe('error')
+    expect(health.noDecision).toBeGreaterThanOrEqual(3)
+    expect(health.wedged, 'a killed turn leaves no wedge behind, which is why the old signals slept').toBe(false)
+    expect(f.created[0]!.body, 'the alert names the runs that are not proof').toMatch(/Runs that ended with no decision: \d+, \d+ in a row/)
+    expect(/judge\.stalled[^\n]*noDecision=\d+ consecutiveNoDecision=\d+ streakSec=\d+/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')),
+      'the stalled line carries the streak, not only the runs')
+      .toBe(true)
+  }, 30000)
+
+  it('the decision clock comes from the store, so a restart cannot report a fresh decision', async () => {
+    const f = fixture(true)
+    f.addComment('952', 'octocat', 'rotate the staging keys tonight')
+    await f.running.tick()
+    await settle()
+    f.decide('accept')
+    const kv = new SqliteRepositories(`${f.dir}/tickets.db`).kv
+    expect(kv.get<{ at: string; kind: string }>('router:judge-last-decision')?.kind, 'the decision is recorded to outlive the process').toBe('accept')
+    kv.set('router:judge-last-decision', { at: '2026-12-11T18:12:06.000Z', kind: 'accept' })
+    f.running.stop()
+    // The 20:43Z scheduled restart of 2026-12-11 published `lastDecisionAgeSec: 90` beside a four-hour drought.
+    const g = fixture(true, undefined, f.dir, undefined, { panelPort: 0 })
+    await g.running.tick()
+    await settle()
+    expect(g.running.judgeState().decisionClockCarried).toBe(true)
+    expect(Date.parse(String(g.running.judgeState().lastDecisionAt)), 'the age is the store\'s, not the process\'s')
+      .toBe(Date.parse('2026-12-11T18:12:06.000Z'))
+    g.running.stop()
   })
 
   it('a quiet board is not a stalled judge: no deliveries, no alarm', async () => {
@@ -3684,14 +3847,27 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     expect(health.state, 'a judge session that has been gone past the stall threshold is not ok').toBe('error')
     expect(health.detail).toMatch(/no judge session: \d+ judgement\(s\) answered in the operator's pane/)
 
-    // One reap must not leave `status` red for the rest of the router's life.
+    // A reap must not leave `status` red for the router's life, and the turn has to earn the clear (agent-inbox#1700).
     f.startJudgeRun()
     f.endJudgeRun()
-    await f.running.tick()
-    await settle()
+    await until(() => /judge\.turn_failed/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')))
+    const cut = /judge\.turn_failed.*$/m.exec(readFileSync(join(f.dir, 'engine.log'), 'utf8'))![0]
+    expect(cut, 'the cut turn is named as one, and it restores nothing').toMatch(/settled=false.*reason="no agent_settled" turnsFailed=1/)
     expect(JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge.state,
-      'the reopened session running ends the fallback alarm').toBe('ok')
-  })
+      'a run that decided nothing does not end the fallback alarm').toBe('error')
+    // The reopen is async, so one turn can land on the session already reaped (measured 2026-12-13).
+    for (let i = 0; i < 40; i++) {
+      f.startJudgeRun()
+      f.decide('accept')
+      f.endJudgeRun(DECIDED)
+      f.settleJudge()
+      await f.running.tick()
+      await settle()
+      if (JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge.state === 'ok') break
+    }
+    expect(JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge.state,
+      'a turn that answered, and settled, does').toBe('ok')
+  }, 30000) // Its own budget: measured 2026-12-13, it hits the 3000 ms default under a full-file run, here and on the ubuntu runner.
 
   it('a judge that is answering is not reported as a pane fallback', async () => {
     const f = fixture(true, undefined, undefined, undefined, { judgeStallMs: 60 })
@@ -3700,12 +3876,175 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     await until(() => f.judge.prompts.length > 0)
     f.startJudgeRun()
     f.decide('accept')
+    f.endJudgeRun(DECIDED)
+    f.settleJudge()
     await f.running.tick()
     const health = JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge
     expect(health.state, 'the health block a scheduled check reads stays ok').toBe('ok')
     expect(health.paneFallbacks).toBe(0)
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).not.toMatch(/judge\.reopen/)
   })
+
+  it('a run that ends with no decision is a failure, and is counted as one (agent-inbox#1700)', async () => {
+    const f = fixture(true, undefined, undefined, undefined, { judgeStallMs: 60 })
+    f.addComment('1702', 'octocat', 'rotate the staging keys tonight')
+    await f.running.tick()
+    await until(() => f.judge.prompts.length > 0)
+    f.startJudgeRun()
+    f.endJudgeRun()
+    await until(() => /judge\.turn_failed/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')))
+    const log = readFileSync(join(f.dir, 'engine.log'), 'utf8')
+    expect(log, 'the failure is a warn line naming which half of the proof is missing').toMatch(
+      /WARN[^\n]*judge\.turn_failed ms=\d+ settled=false code= reason="no agent_settled" turnsFailed=1/)
+    expect(f.running.judgeState().turnsFailed, 'and the panel counts it').toBe(1)
+    f.startJudgeRun()
+    f.decide('accept')
+    f.endJudgeRun(DECIDED)
+    f.settleJudge()
+    await settle()
+    expect(f.running.judgeState().turnsFailed, 'a turn that answered and settled is not a failure').toBe(1)
+    expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).not.toMatch(/judge\.turn_failed[^\n]*turnsFailed=2/)
+  }, 30000) // Its own budget: CI's 4-core runner timed it at the 5 s default (run 265 attempt 1, 2026-12-14) on a 58 ms case.
+
+  it('the answered-decision clock survives a router restart, and alarms on its own (agent-inbox#1700)', async () => {
+    // The panel at 05:24Z: 632 s since the last decision, 2 evals owed — every eval was being closed `unavailable` on its own deadline, which ages nothing.
+    const dir = tmp()
+    const store = new SqliteRepositories(join(dir, 'tickets.db'))
+    store.kv.set('router:last-decision', { at: new Date(Date.now() - 20 * 60_000).toISOString(), kind: 'ignore' })
+    store.close()
+    const f = fixture(true, undefined, dir, undefined, { judgeStallMs: 60_000, judgeStallReportMs: 10_000, judgeReadyMs: 150 })
+    expect(f.running.judgeState().lastAnswerAgeSec, 'the age the last router measured, not the age since boot').toBeGreaterThanOrEqual(1190)
+    f.addComment('1703', 'octocat', 'rotate the production keys too')
+    await f.running.tick()
+    await f.running.tick()
+    await until(() => /judge\.stalled/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')), 3000)
+    const line = /judge\.stalled.*$/m.exec(readFileSync(join(f.dir, 'engine.log'), 'utf8'))![0]
+    expect(line, 'the alarm is the answered clock’s, and it says so').toMatch(/no judgement answered for 20 min \(last one ignore\)/)
+    expect(line).toMatch(/unanswered=1[^\n]*lastAnswerSec=12\d\d/)
+    const health = JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge
+    expect(health.state).toBe('error')
+    expect(health.lastAnswerAgeSec, 'and health.json carries the number a scheduled check can threshold').toBeGreaterThanOrEqual(1190)
+  })
+
+  it('a judge that answers is not alarmed on by the answered clock, and the clock is stored for the next router', async () => {
+    const f = fixture(true, undefined, undefined, undefined, { judgeStallMs: 60_000 })
+    f.addComment('1704', 'octocat', 'rotate the staging keys tonight')
+    await f.running.tick()
+    await until(() => f.judge.prompts.length > 0)
+    f.decide('ignore')
+    await f.running.tick()
+    await settle()
+    expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).not.toMatch(/judge\.stalled/)
+    const stored = new SqliteRepositories(join(f.dir, 'tickets.db')).kv.get<{ at: string; kind: string }>('router:last-decision')
+    expect(stored?.kind, 'the clock a restart reads').toBe('ignore')
+    expect(Date.parse(stored!.at), 'stamped now').toBeGreaterThan(Date.now() - 60_000)
+  })
+})
+
+// agent-inbox#1700: the alert of 2026-12-12T09:52Z said "decided nothing for 5 minutes" beside a last judgement
+// answered ~16 h earlier, because the clock it printed is stamped by an eval expiring. One reading, one clock.
+describe('the judge alert quotes one clock (agent-inbox#1700)', () => {
+  const lineNaming = (body: string, what: RegExp) => body.split('\n').find(l => what.test(l)) ?? ''
+  const quotedPair = (line: string) => {
+    const m = /`(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z)`[^\n]*?, (\d+)s ago/.exec(line)
+    return m ? { atMs: Date.parse(m[1]!), ageSec: Number(m[2]) } : null
+  }
+  const agrees = (body: string) => [...body.matchAll(/`(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z)`[^\n]*?, (\d+)s ago/g)]
+    .map(m => Math.abs(Date.now() - (Date.parse(m[1]!) + Number(m[2]) * 1000)))
+  const headlineSec = (body: string) => Number(/decided nothing for (\d+) minutes/.exec(body)![1]) * 60
+  const bodyOf = async (f: { created: Array<{ body: string }>, dir: string }) => {
+    await until(() => /judge\.stall_reported/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')), 5_000)
+    expect(f.created, 'a person sees the alert on the board').toHaveLength(1)
+    return f.created[0]!.body
+  }
+
+  it('an idle judge that has never answered quotes no age for an answer that never happened', async () => {
+    // The judge cannot open, every judgement goes to the pane, nothing is answered: the clock of answers is empty.
+    const f = fixture(true, undefined, undefined, undefined, { judgeFails: true, judgeStallMs: 250, judgeStallReportMs: 200 })
+    f.addComment('1710', 'octocat', 'rotate the staging keys tonight')
+    await f.running.tick()
+    const body = await bodyOf(f)
+    const answered = lineNaming(body, /Last judgement/)
+    expect(answered, 'the alert states the clock of answers').not.toBe('')
+    expect(answered, 'the sentinel a machine reads is not prose a person reads').not.toMatch(/-?\d+s ago/)
+    expect(agrees(body).length, 'the clocks that exist are quoted').toBeGreaterThan(0)
+    expect(Math.max(...agrees(body)), 'every quoted timestamp is its quoted age from now').toBeLessThanOrEqual(5_000)
+  }, 30_000)
+
+  it('a stalled judge\'s headline minutes are the age of the timestamp it prints', async () => {
+    const dir = tmp()
+    const store = new SqliteRepositories(join(dir, 'tickets.db'))
+    store.kv.set('router:last-decision', { at: new Date(Date.now() - 20 * 60_000).toISOString(), kind: 'accept' })
+    store.close()
+    const f = fixture(true, undefined, dir, undefined, { judgeStallMs: 250, judgeStallReportMs: 200, judgeReadyMs: 150 })
+    f.addComment('1711', 'octocat', 'rotate the production keys too')
+    await f.running.tick()
+    await f.running.tick()
+    const body = await bodyOf(f)
+    const answered = quotedPair(lineNaming(body, /Last judgement/))!
+    expect(answered.ageSec, 'the clock of answers carried over the restart').toBeGreaterThanOrEqual(1190)
+    expect(Math.abs(Date.now() - (answered.atMs + answered.ageSec * 1000)), 'timestamp and age are one reading')
+      .toBeLessThanOrEqual(5_000)
+    expect(Math.abs(headlineSec(body) - answered.ageSec), 'the headline measures that same instant')
+      .toBeLessThanOrEqual(120)
+  }, 30_000)
+
+  it('the 310s case that fired the card: a timeout-stamped record is not the decision the headline measures', async () => {
+    // The state of that minute exactly: an eval expired 310 s ago, the last answer is a day old, one eval owed.
+    const dir = tmp()
+    const store = new SqliteRepositories(join(dir, 'tickets.db'))
+    store.kv.set('router:judge-last-decision', { at: new Date(Date.now() - 310_000).toISOString(), kind: 'unavailable' })
+    store.kv.set('router:last-decision', { at: new Date(Date.now() - 24 * 3600_000).toISOString(), kind: 'accept' })
+    store.close()
+    const f = fixture(true, undefined, dir, undefined, { judgeStallMs: 900_000, judgeStallReportMs: 200, judgeReadyMs: 150 })
+    f.addComment('1712', 'octocat', 'rotate the staging keys tonight')
+    await f.running.tick()
+    await f.running.tick()
+    const body = await bodyOf(f)
+    const answered = quotedPair(lineNaming(body, /Last judgement/))!
+    const recordLine = lineNaming(body, /Last decision/)
+    const record = quotedPair(recordLine)!
+    expect(Math.abs(Date.now() - (answered.atMs + answered.ageSec * 1000)), 'the answered clock is one reading')
+      .toBeLessThanOrEqual(5_000)
+    expect(Math.abs(Date.now() - (record.atMs + record.ageSec * 1000)), 'the record clock is one reading')
+      .toBeLessThanOrEqual(5_000)
+    expect(record.ageSec, 'the record clock is the 310 s of the eval that expired').toBeLessThan(600)
+    expect(recordLine, 'and the alert says a record, not a decision').toMatch(/recorded/)
+    expect(answered.ageSec, 'the drought the alert is about is a day old').toBeGreaterThanOrEqual(86_000)
+    expect(headlineSec(body), 'so the alert says a day, not the 310 s of a timeout').toBeGreaterThanOrEqual(86_000)
+  }, 30_000)
+
+  it('a starved eval older than the last answer is the clock the headline names', async () => {
+    // The shape the headline must not mislabel: a judgement answered 5 min ago, and one eval owed an answer for 20.
+    const dir = tmp()
+    const store = new SqliteRepositories(join(dir, 'tickets.db'))
+    const answeredAt = new Date(Date.now() - 5 * 60_000).toISOString()
+    store.kv.set('router:judge-last-decision', { at: answeredAt, kind: 'accept' })
+    store.kv.set('router:last-decision', { at: answeredAt, kind: 'accept' })
+    store.threads.save({
+      key: 'github:#1713', ref: { source: 'github', id: '#1713' }, createdAt: '2026-12-14T09:00:00Z',
+      subscriptions: [], correlated: [], pending: [], meta: {},
+      evaluating: { id: 'e1713', threadKey: 'github:#1713', triggerIds: [], strength: 'explicit',
+        actor: { source: 'github', id: 'kmatzen' }, basis: { via: 'listed' }, policyVersion: 'v1',
+        startedAt: new Date(Date.now() - 20 * 60_000).toISOString(),
+        delivered: new Date(Date.now() - 20 * 60_000).toISOString(), deadline: '2999-01-01T00:00:00.000Z' },
+    } as never)
+    store.close()
+    const f = fixture(true, undefined, dir, undefined, { judgeStallMs: 900_000, judgeStallReportMs: 200, judgeReadyMs: 150 })
+    await f.running.tick()
+    await f.running.tick()
+    const body = await bodyOf(f)
+    const answeredLine = lineNaming(body, /Last judgement/)
+    const oldestLine = lineNaming(body, /Oldest eval/)
+    const answered = quotedPair(answeredLine)!
+    const oldestSec = Number(/: (\d+)s/.exec(oldestLine)![1])
+    expect(Math.abs(Date.now() - (answered.atMs + answered.ageSec * 1000)), 'the answered clock is one reading')
+      .toBeLessThanOrEqual(5_000)
+    expect(answeredLine, 'the answer 5 min ago is not what the 20 minutes measured').not.toMatch(/the clock the minutes/)
+    expect(oldestLine, 'the starved eval is').toMatch(/the clock the minutes above measure/)
+    expect(Math.abs(headlineSec(body) - oldestSec), 'the headline prints the starved eval\'s own age')
+      .toBeLessThanOrEqual(120)
+  }, 30_000)
 })
 
 // agent-inbox#1127: a worker that ends `waiting` says what it is waiting for. The rule that nobody had to name a
@@ -3729,5 +4068,81 @@ describe('the default wake on a `waiting` end (agent-inbox#1127)', () => {
     for (const state of ['ready', 'blocked', 'failed', 'progress', 'dropped']) {
       expect(wakeAtOf(state, undefined, AT), state).toBeUndefined()
     }
+  })
+})
+
+describe('Lane A: a paid-model label buys one delegation for the assignment', () => {
+  const PAID_KEYS = ['PI_SUPERAGENT_PAID', 'PI_SUPERAGENT_PAID_MODELS', 'PI_SUPERAGENT_PAID_SEAT_FILE']
+  const ask = (issue: number, labels: string[], body: string) => ({
+    issues: [{ issue, title: 'DO: the thing', author: 'octocat', labels, association: 'OWNER' as const,
+      createdAt: '2026-11-04T09:00:00Z', updatedAt: '2026-11-05T09:00:00Z' }] as IssueState[],
+    comments: [{ issue, author: 'octocat', association: 'OWNER' as const, at: '2026-11-05T09:00:00Z', body }] as IssueComment[],
+  })
+
+  /** A router whose paid lane is configured as config.env configures it, on its own state directory. */
+  async function withPaidLane(seat: object | null, feed: { issues: IssueState[]; comments: IssueComment[] },
+                              body: (f: ReturnType<typeof fixture>, h: ReturnType<typeof memoryHerdr>) => Promise<void>) {
+    const dir = tmp()
+    if (seat) {
+      writeFileSync(join(dir, 'paid-seat.json'), JSON.stringify(seat))
+      chmodSync(join(dir, 'paid-seat.json'), 0o600)
+    }
+    Object.assign(process.env, {
+      PI_SUPERAGENT_PAID: 'on', PI_SUPERAGENT_PAID_MODELS: 'gpt-5',
+      ...(seat ? { PI_SUPERAGENT_PAID_SEAT_FILE: join(dir, 'paid-seat.json') } : {}),
+    })
+    const h = memoryHerdr()
+    try {
+      const f = fixture(true, undefined, dir, h.herdr, {
+        allowDelegation: true, tickMs: 5,
+        githubApi: { issues: async () => [...feed.issues], comments: async () => [...feed.comments], postComment: async () => {} },
+      })
+      await f.running.tick()
+      f.decide('accept')
+      await until(() => h.envs.length === 1)
+      await body(f, h)
+    } finally {
+      for (const key of PAID_KEYS) delete process.env[key]
+    }
+  }
+
+  it('mints, writes the ledger, and tells the tab where the grant lives (AC9)', async () => {
+    const feed = ask(700, ['paid-model=gpt-5:0.50'], 'paid-model: Why does the loss spike at step 40k?\nmodel: gpt-5\ncap: 0.50')
+    await withPaidLane({ login: 'kevin@example.com', access: 'gho_seat' }, feed, async (f, h) => {
+      const env = h.envs[0]!
+      expect(env.PI_SUPERAGENT_PAID_GRANT, 'the tab is told which grant it holds').toMatch(/^g-700-/)
+      expect(env.PI_SUPERAGENT_WORKER_SESSION, 'and the key the grant is written against').toBeTruthy()
+      expect(env.PI_SUPERAGENT_PAID_LEDGER).toBe(join(f.dir, 'paid-ledger.jsonl'))
+      expect(env.PI_SUPERAGENT_PAID, 'the lane is on in the tab, because the seat has a name').toBe('on')
+      expect(JSON.stringify(env), 'the seat token never rides in a tab environment').not.toMatch(/gho_seat/)
+      const rows = readFileSync(join(f.dir, 'paid-ledger.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+      expect(rows.filter(r => r.type === 'grant').map(r => r.grant)).toEqual([expect.objectContaining({
+        ticket: '#700', scope: 'Why does the loss spike at step 40k?', model: 'gpt-5', capUsd: 0.5, uses: 1,
+      })])
+      expect(rows[0].grant.session, 'the grant is keyed to the worker that holds it').toBe(env.PI_SUPERAGENT_WORKER_SESSION)
+      expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/paid\.grant ticket=#700 grant=g-700-\S+ model=gpt-5 capUsd=0.5/)
+    })
+  })
+
+  it('mints nothing on a label with no human question, and names what a person owes (AC9, AC15)', async () => {
+    const feed = ask(701, ['paid-model=gpt-5:0.50'], 'just do it, and use the paid model')
+    await withPaidLane({ login: 'kevin@example.com', access: 'gho_seat' }, feed, async (f, h) => {
+      expect(h.envs[0]!.PI_SUPERAGENT_PAID_GRANT, 'no question, no grant').toBeUndefined()
+      expect(h.envs[0]!.PI_SUPERAGENT_PAID, 'the lane is up, so the guard is the one that says no, in the tab').toBe('on')
+      const trail = readFileSync(join(f.dir, 'engine.log'), 'utf8')
+      expect(trail).toMatch(/paid\.grant\.refused ticket=#701/)
+      expect(trail).toMatch(/names the money and nothing to spend it on/)
+      expect(existsSync(join(f.dir, 'paid-ledger.jsonl')), 'a refused ask writes no money record').toBe(false)
+    })
+  })
+
+  it('refuses to bring the lane up when it cannot name the seat it spends, and says so at start (AC11)', async () => {
+    const feed = ask(702, ['paid-model=gpt-5:0.50'], 'paid-model: Why?\nmodel: gpt-5\ncap: 0.50')
+    await withPaidLane(null, feed, async (f, h) => {
+      const trail = readFileSync(join(f.dir, 'engine.log'), 'utf8')
+      expect(trail).toMatch(/WARN\s+paid\.lane.refused reason="PI_SUPERAGENT_PAID_SEAT_FILE names no seat file"/)
+      expect(h.envs[0]!.PI_SUPERAGENT_PAID, 'a lane with no nameable seat reaches the worker as off').toBe('off')
+      expect(h.envs[0]!.PI_SUPERAGENT_PAID_GRANT).toBeUndefined()
+    })
   })
 })

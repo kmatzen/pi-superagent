@@ -3,7 +3,12 @@
 // agent-ready issues idled 62 to 84 hours against five free slots. These are the rules that keep that ask a
 // last resort — and the pin that it never speaks as a person.
 import { describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Engine, MemoryRepositories, UserError, runningAssignment } from '../src/core/index.ts'
+import { openLog } from '../src/pi/log.ts'
+import { sweepPassFields, sweepReadBoard } from '../src/pi/extension.ts'
 import type { Assessor, Candidate, EngineOptions, Executor, Outcome, OutboundMessage, Policy, SweepCandidate, SweepPass, Ticket, Trigger } from '../src/core/index.ts'
 
 const OWNER = { source: 'github', id: 'octocat' }
@@ -204,9 +209,11 @@ describe('the sweep leaves alone every thread that is not idle work', () => {
     expect(out.passed).toEqual([{ thread: 'github:#9', reason: 'liveActivity' }])
   })
 
-  it('leaves an issue the board parked under waiting-on-human', () => {
+  it('does not skip an issue flagged waitingOnHuman: labels never bypass the judge', () => {
     const h = harness()
-    expect(h.sweep([issue('9', 1, { waitingOnHuman: true })]).passed).toEqual([{ thread: 'github:#9', reason: 'waitingOnHuman' }])
+    const out = h.sweep([issue('9', 1, { waitingOnHuman: true })])
+    expect(out.swept).toBe('github:#9')
+    expect(out.passed).toEqual([])
   })
 
   it('asks about nobody outside the repos it listens to, and spends no day on them', () => {
@@ -241,10 +248,12 @@ describe('the sweep asks about an issue once a day, and no more', () => {
 
   it('emits one trigger per pass, and reports what it passed over', () => {
     const h = harness()
-    const out = h.sweep([issue('9', 1, { waitingOnHuman: true }), issue('10', 2)])
+    const stopped = h.openTicket('9')
+    h.engine.stopTicket(stopped.id, 'the operator said stop', 'operator')
+    const out = h.sweep([issue('9', 1), issue('10', 2)], { cursor: at(50) })
     expect(out.swept).toBe('github:#10')
-    expect(out.passed).toEqual([{ thread: 'github:#9', reason: 'waitingOnHuman' }])
-    expect(h.requests).toHaveLength(1)
+    expect(out.passed).toEqual([{ thread: 'github:#9', reason: 'ticketStopped' }])
+    expect(h.requests).toHaveLength(2)
   })
 })
 
@@ -279,7 +288,9 @@ describe('the sweep never takes capacity the router does not have', () => {
     const spent: string[] = []
     const h = harness()
     expect(h.sweep([], { spend: t => spent.push(t) })).toEqual({ skipped: 'no-eligible-issue', passed: [] })
-    h.sweep([issue('9', 1, { waitingOnHuman: true })], { spend: t => spent.push(t) })
+    const stopped = h.openTicket('9')
+    h.engine.stopTicket(stopped.id, 'the operator said stop', 'operator')
+    h.sweep([issue('9', 1)], { cursor: at(50), spend: t => spent.push(t) })
     expect(spent).toEqual([])
   })
 })
@@ -482,5 +493,123 @@ describe('an issue whose ticket ended is re-armed, bounded, and a thread somebod
     answer(h, 1)
     expect(h.sweep([issue('10', 42)], { ...over, cursor: at(60) }).swept,
       'the re-arm did not eat issue 10’s one ask of the day').toBe('github:#10')
+  })
+
+  // PR #218 promised the pass line shows what the sweep re-armed and printed none, so a re-armed issue read as a never-ticketed one (agent-inbox#1459).
+  it('carries the day’s re-arm counts on the pass line as key=value tokens', () => {
+    const h = harness()
+    const ticket = h.openTicket('9')
+    h.finish(ticket.id)
+    const r = rearms()
+    expect(h.sweep([issue('9', 40)], r.over).swept).toBe('github:#9')
+    let seen = answer(h, 1)
+    expect(h.sweep([issue('9', 45)], { ...r.over, cursor: at(55) }).swept).toBe('github:#9')
+    seen = answer(h, seen)
+    const out = h.sweep([issue('9', 50)], { ...r.over, cursor: at(60) })
+    expect(out.passed, 'the third pass meets the issue past its bound').toEqual([{ thread: 'github:#9', reason: 'rearmExhausted' }])
+    const dir = mkdtempSync(join(tmpdir(), 'pi-sweep-line-'))
+    try {
+      const rearmsRow = { day: DAY, perIssue: { 'github:#9': r.spent('github:#9') } }
+      openLog(dir).line('info', 'sweep.passed', sweepPassFields(out, DAY, rearmsRow))
+      expect(readFileSync(join(dir, 'engine.log'), 'utf8'))
+        .toMatch(/sweep\.passed day=2026-11-24 skipped=no-eligible-issue passed=1 reasons=\{"rearmExhausted":1\} rearmed=2 rearmExhausted=1/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('the sweep read position moves over ground a pass read', () => {
+  // A frozen position skips a thread as `liveActivity` for ever, and its parked worker has no lane left (agent-inbox#1482).
+  it('advances past a pass that read the board and passed on every candidate', () => {
+    expect(sweepReadBoard('no-eligible-issue'), 'it read every candidate on the board').toBe(true)
+    expect(sweepReadBoard(undefined), 'a pass that swept read the board too').toBe(true)
+  })
+
+  it('keeps the position over a pass that never reached the board', () => {
+    expect(sweepReadBoard('no-slots'), 'the pass returned on the slot count').toBe(false)
+    expect(sweepReadBoard('eval-busy'), 'the pass returned on the standing eval').toBe(false)
+  })
+})
+
+describe('periodic judge reevaluation and duplicate-stop immunity', () => {
+  it('does not treat a retired duplicate worker on the thread as a withdrawn operator stop', () => {
+    const h = harness()
+    const first = h.openTicket('9')
+    h.finish(first.id)
+    h.repo.tickets.save({
+      ...first,
+      id: 'dup-ticket',
+      ended: { at: at(25), by: 'human', outcome: 'stopped', kind: 'operator',
+        reason: 'duplicate live ticket on the same thread; the older ticket keeps the job' },
+    })
+    const th = h.repo.threads.get('github:#9')!
+    th.subscriptions = [...th.subscriptions, 'dup-ticket']
+    h.repo.threads.save(th)
+    const out = h.sweep([issue('9', 40)], { cursor: at(50) })
+    expect(out.swept, 'a retired duplicate never locks out the thread as ticketStopped').toBe('github:#9')
+    expect(out.passed).toEqual([])
+  })
+
+  it('also spares threads with explicit kind=duplicate stops', () => {
+    const h = harness()
+    const first = h.openTicket('9')
+    h.engine.stopTicket(first.id, 'duplicate live ticket on the same thread; the older ticket keeps the job', 'duplicate')
+    const out = h.sweep([issue('9', 40)], { cursor: at(50) })
+    expect(out.swept).toBe('github:#9')
+    expect(out.passed).toEqual([])
+  })
+
+  it('re-asks the judge on a blocked open ticket once reevalMs elapses, bypassing repeat suppression', () => {
+    let clock = `${DAY}T12:45:00Z`
+    const repo = new MemoryRepositories()
+    const requests: Candidate[] = []
+    const assessor: Assessor = { request: vi.fn((c: Candidate) => void requests.push(c)), release: vi.fn() }
+    const executor: Executor = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
+    const policy: Policy = {
+      version: 'v1', paused: false, evalTimeoutMs: 60_000,
+      gate: t => t.meta.sweep === true
+        ? { admissible: true, strength: 'inferred', basis: { via: 'sweep', observation: { mode: 'auto' } } }
+        : t.human ? { admissible: true, strength: 'explicit', basis: { via: 'listed' } } : { admissible: false, reason: 'not human' },
+      revalidate: () => true, admitsInferred: rules => rules.length > 0,
+    }
+    const engine = new Engine({
+      repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy: () => policy,
+      assessor, executor, outbox: { send: () => {}, status: () => undefined, withdraw: () => {} }, now: () => clock,
+    })
+    const seen = new Map<string, string>()
+    const passOpts = () => ({
+      slots: 1, cursor: clock, day: DAY, board: [issue('9', 1)],
+      reevalMs: 60 * 60_000,
+      lastSweptAt: (t: string) => seen.get(t),
+      markSwept: (t: string, when: string) => void seen.set(t, when),
+    })
+    engine.receive({ id: 'human:#9', source: 'github', threads: [thread('9')], actor: OWNER, human: true, at: at(1),
+      text: 'Issue 9: rotate the keys', channel: { source: 'github', thread: '#9', address: { issue: '9' } }, meta: {} } as Trigger)
+    engine.evaluateDue()
+    engine.decide(requests[0]!.triggers[0]!.id, { kind: 'accept', title: 'Rotate', scope: 'keys', reason: 'ask', evalId: requests[0]!.evalId })
+    const ticket = repo.tickets.list()[0]!
+    const a = ticket.assignments.at(-1)!
+    engine.assignmentStarted(ticket.id, a.id)
+    engine.report(ticket.id, { state: 'blocked', summary: 'Waiting on wheel restore', question: 'Is it back?' })
+    engine.release(ticket.id, a.id)
+
+    const early = engine.sweepReady(passOpts())
+    expect(early.swept).toBeUndefined()
+    expect(early.passed).toEqual([{ thread: 'github:#9', reason: 'sweptToday' }])
+
+    clock = `${DAY}T13:46:00Z`
+    const first = engine.sweepReady(passOpts())
+    engine.evaluateDue()
+    expect(first.swept).toBe('github:#9')
+    expect(requests).toHaveLength(2)
+    expect(requests[1]!.triggers[0]!.meta.reeval).toBe(true)
+    engine.decide(requests[1]!.triggers[0]!.id, { kind: 'ignore', reason: 'still blocked', evalId: requests[1]!.evalId })
+
+    clock = `${DAY}T14:47:00Z`
+    const second = engine.sweepReady(passOpts())
+    engine.evaluateDue()
+    expect(second.swept).toBe('github:#9')
+    expect(requests).toHaveLength(3)
   })
 })

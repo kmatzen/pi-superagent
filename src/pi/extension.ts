@@ -9,7 +9,7 @@ import { promisify } from 'node:util'
 
 const runGit = promisify(execFile)
 import { join, resolve } from 'node:path'
-import { Engine, endedByItsPulls, latestReport, Locks, passBar, UserError, type AssessmentOutcome, type Assessor, type Candidate, type Decision, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
+import { Engine, endedByItsPulls, latestReport, Locks, passBar, routingCoverage, UserError, declineMessage, isDecline, type AssessmentOutcome, type Assignment, type Assessor, type Candidate, type CoverageReport, type Decision, type OutboundMessage, type Policy, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import { SqliteRepositories } from './store.ts'
 import {GithubSource, PRIORITY_GRANTS_PER_POLL, WON_SLOT_KEY, publishBody, wonSlotReason, type GithubApi, type IssueState} from './source-github.ts'
 import { ghApi, ghCall, ghPulls } from './gh-api.ts'
@@ -31,16 +31,20 @@ import { herdrCli, type Herdr } from './herdr.ts'
 import { HerdrWorkers } from './herdr-workers.ts'
 import { cpus, totalmem } from 'node:os'
 import { capWorkerGroup, groupLimits, installShim, limitsBrief, limitsFor, scopesWork, type GroupLimits } from './worker-limits.ts'
+import { ageOf, networkChildOfWorker, type NetworkChildProbe } from './worker-stall.ts'
 import { reportTool, type ReportOrigin } from './report-tool.ts'
 import { chainRebaseLockTool } from './stack-tool.ts'
 import { LINKS_KEY, RebaseLocks, wakeStackAbove } from './stack.ts'
 import { pullEndText, receiptText, type PullReport, type ReportedRun } from './receipts.ts'
-import { archivePatch, isSaved, type PatchFailure, type SavedPatch } from './patch-archive.ts'
+import { archivePatch, isPublished, isSaved, publishThenArchive, type PatchFailure, type SavedPatch } from './patch-archive.ts'
 import { isListed } from './authors.ts'
 import { workerRole } from './worker-role.ts'
 import { createPanelServer } from './server.ts'
 import { checkoutRepository, guardExtension, prepareWorkspace, setupProblems } from './workspace.ts'
-import { briefFor, ghAccounts, loadSdk, policyOf, pullBrief, scopeOf, type RouterConfig, type SdkSurface } from './router.ts'
+import { briefFor, ghAccounts, loadSdk, paidBrief, policyOf, pullBrief, scopeOf, type RouterConfig, type SdkSurface } from './router.ts'
+import { parsePaidModelLabels } from './delegation.ts'
+import { mintBrief, mintPaidGrant, paidLaneEnv, readPaidSeat, type Mint } from './paid-mint.ts'
+import { paidPolicy, type Grant } from './paid-lane.ts'
 import { ghPushProbe, namedRepos, parseTokenMap, preflightRefusal, pushAccessCache, selectTokenFile, type PullMode } from './push-access.ts'
 import { escapeControlTokens, unescapeControlTokens } from './chatml.ts'
 
@@ -119,7 +123,11 @@ export const REGRANT_KEY = 'router:regrant'
 export const SWEEP_KEY = 'router:sweep'
 /** The sweep's read position: the moment its last pass read the board up to (see `Intake.sweep`'s cursor rule). */
 export const SWEEP_CURSOR_KEY = 'router:sweep:cursor'
-/** One sweep per issue per day. The sweep is a liveness lane, not a launcher: the judge's answer is not a promise. */
+/** Per-thread timestamp of the last sweep reevaluation, so quiet open issues cycle back through the judge. */
+export const SWEEP_REEVAL_KEY = 'router:sweep:reeval'
+/** Default cadence (minutes) for periodic judge reevaluation of quiet open issues. `PI_SUPERAGENT_SWEEP_REEVAL_MINUTES`; 0 disables. */
+export const SWEEP_REEVAL_DEFAULT_MINUTES = 60
+/** One sweep per issue per day when periodic reevaluation is disabled. */
 export const SWEEP_CAP = 1
 /**
  * Re-arms per issue per day, for an issue whose tickets have all ENDED (agent-inbox board rule, 2026-12-04: "if
@@ -143,14 +151,35 @@ export const wakeAtOf = (state: string, wakeAt: string | undefined, at: string, 
 export const sweepCount = (counters: RegrantCounters | undefined, day: string): number =>
   counters?.day === day ? Object.values(counters.perIssue).reduce((used, n) => used + n, 0) : 0
 /** `SweepResult.passed` counted per reason, first-seen order: the histogram the `sweep.passed` line carries. */
-export const sweepReasonCounts = (passed: SweepResult['passed'], rearmed = 0): Record<string, number> => {
+export const sweepReasonCounts = (passed: SweepResult['passed']): Record<string, number> => {
   const counts: Record<string, number> = {}
   for (const p of passed ?? []) counts[p.reason] = (counts[p.reason] ?? 0) + 1
-  // The re-arm count rides in the same histogram, so one grep of the pass line shows what the sweep restarted, and
-  // `rearmExhausted` shows what it stopped restarting. The line's shape is unchanged: `reasons={"k":n,...}`.
-  if (rearmed) counts.rearmed = rearmed
   return counts
 }
+/** Issues past the day's re-arm bound — the threads the lane stopped re-arming, in the `rearmExhausted=` token. */
+export const rearmExhaustedCount = (counters: RegrantCounters | undefined, day: string, bound = SWEEP_REARM_BOUND): number =>
+  counters?.day === day ? Object.values(counters.perIssue).filter(used => used >= bound).length : 0
+/** The `sweep.passed` fields: a re-arm returns `swept` (src/core/intake.ts:256-256) and emits `sweep.emitted`, so its counts come from the day's counters, never `out.rearmed`. */
+export const sweepPassFields = (out: SweepResult, day: string, rearms: RegrantCounters | undefined) => ({
+  day, skipped: out.skipped, passed: out.passed?.length ?? 0, reasons: sweepReasonCounts(out.passed),
+  rearmed: sweepCount(rearms, day), rearmExhausted: rearmExhaustedCount(rearms, day),
+})
+/** The `routing.coverage` fields: what the board is owed, and which threads owe a decision nobody recorded. */
+export const coverageFields = (report: CoverageReport) => ({
+  open: report.totals.open, decided: report.totals.decided, suppressed: report.totals.suppressed,
+  gaps: report.totals.gaps, unsaid: report.totals.unsaid,
+  gapThreads: report.gaps.slice(0, 8).map(row => `${row.thread}${row.verdict === 'unsaid' ? ' (unsaid)' : ''}`),
+  suppressedBy: report.rows.filter(row => row.cascade).slice(0, 8).map(row => `${row.thread}<-${row.cascade!.trigger}`),
+})
+/**
+ * Whether a sweep pass read the board, which is the only thing that moves the sweep's read position:
+ * `no-eligible-issue` walked every candidate; `no-slots` and `eval-busy` return before the board is read.
+ * A frozen position makes `liveActivity` permanent — activity is older than the cursor only if the cursor
+ * moves — and a worker parked `waiting` behind it is unreachable by the lane that recalls it (measured
+ * 2026-12-05, agent-inbox#1482: 427 passes, the position pinned at 03:02, 20 threads a pass skipped).
+ */
+export const sweepReadBoard = (skipped: SweepResult['skipped']): boolean =>
+  skipped === undefined || skipped === 'no-eligible-issue'
 export interface RegrantCounters { day: string, perIssue: Record<string, number>, cappedOn?: Record<string, string>,
   /** Threads whose deferral the day already said, so a board-wide backlog is not thousands of identical lines. */
   deferredOn?: Record<string, string> }
@@ -222,6 +251,8 @@ export interface ExtensionDeps {
   pullTiming?: { everyMs?: number }
   /** Tests replace the copy of a patch the worker's credential could not push; production writes a git bundle. */
   patchArchive?: (request: { ticketId: string; branch: string; workspace: string }) => Promise<SavedPatch | PatchFailure>
+  /** Tests hand the blocked-turn rule a child of their own; production reads the worker's own process tree. */
+  networkChildOf?: NetworkChildProbe
 }
 
 export interface RunningRouter {
@@ -339,6 +370,15 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   const cfg = deps.config
   const repos = new SqliteRepositories(`${cfg.dataDir}/tickets.db`)
   const log = openLog(cfg.dataDir)
+  // The mint writes here and the worker's guard reads the same file; a worker holds no token of its own (#1566).
+  const paidLedger = join(cfg.dataDir, 'paid-ledger.jsonl')
+  const paidSeat = readPaidSeat(process.env.PI_SUPERAGENT_PAID_SEAT_FILE ?? '')
+  // AC11: a lane that cannot name the seat it spends is delivered to workers as `off`, never as `on`.
+  const paidEnabled = process.env.PI_SUPERAGENT_PAID === 'on' && paidSeat.problems.length === 0
+  const paidDeliver = (): Record<string, string> => paidEnabled
+    ? { ...paidLaneEnv(process.env), PI_SUPERAGENT_PAID_LEDGER: paidLedger }
+    : (process.env.PI_SUPERAGENT_PAID === 'on' ? { PI_SUPERAGENT_PAID: 'off' } : {})
+  // The refusal rides into the tab as `off`, so the worker's trail says the lane was refused, not that it never existed.
   // The router owns health.json from its first moment: a router that has not polled yet is ready, and the
   // health check must find a file, not an absence.
   writeHealth(cfg.dataDir, null)
@@ -351,7 +391,12 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     maxWorkers: cfg.maxConcurrent ?? 4, tickMs: cfg.tickMs ?? 30_000,
     regrantCap: cfg.regrantCap ?? REGRANT_CAP, priorityRegrantCap: cfg.priorityRegrantCap ?? PRIORITY_REGRANT_CAP,
     regrantJudgeBacklog: cfg.regrantJudgeBacklog ?? REGRANT_JUDGE_BACKLOG,
+    paidLane: process.env.PI_SUPERAGENT_PAID === 'on'
+      ? (paidEnabled ? `on, seat ${paidSeat.login}` : `refused: ${paidSeat.problems.join('; ')}`) : 'off',
   })
+  if (process.env.PI_SUPERAGENT_PAID === 'on' && !paidEnabled) {
+    log.line('warn', 'paid.lane.refused', { reason: paidSeat.problems.join('; ') })
+  }
   const issueOf = (m: OutboundMessage): string | undefined =>
     m.channel.source === 'github' ? (m.channel.address as { issue?: string } | undefined)?.issue : undefined
   const repoOf = (m: OutboundMessage): string | undefined => (m.channel.address as { repo?: string } | undefined)?.repo
@@ -458,6 +503,13 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   github?.bootstrap()
   let paused = false
 
+  /** Whether a Decision's answer reached the ask's page: the refusal is the only answer with no post of its own, so it is the one the outbox is asked about. */
+  const answerReachedBoard = (decision: Decision | undefined): boolean => {
+    if (!decision || !isDecline(decision)) return true
+    const notice = declineMessage(decision, repos.triggers.get(decision.triggerIds[0] ?? ''))
+    return notice ? outbox.status(notice.id) === 'sent' : true
+  }
+
   /**
    * The ready sweep's pass, between intake and the judge: free slots, a judge with nothing queued, open asks nobody
    * is on (agent-inbox#963). One trigger per pass, one per issue per day; the judge decides the rest.
@@ -468,12 +520,23 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     const day = at.slice(0, 10)
     const counters = repos.kv.get<RegrantCounters>(SWEEP_KEY)
     const rearmCounters = repos.kv.get<RegrantCounters>(SWEEP_REARM_KEY)
+    const reevalAt = repos.kv.get<Record<string, string>>(SWEEP_REEVAL_KEY) ?? {}
+    const reevalMinutes = cfg.sweepReevalMinutes ?? SWEEP_REEVAL_DEFAULT_MINUTES
+    const reevalMs = reevalMinutes > 0 ? reevalMinutes * 60_000 : undefined
     const out = engine.sweepReady({
       slots: executor.capacity - executor.running,
       cursor: repos.kv.get<string>(SWEEP_CURSOR_KEY) ?? at,
       day,
       board: github.sweepBoard(),
       cooled: (thread, day) => regrantUsed(counters, thread, day) >= SWEEP_CAP,
+      ...(reevalMs ? {
+        reevalMs,
+        lastSweptAt: thread => reevalAt[thread],
+        markSwept: (thread, when) => {
+          const next = { ...reevalAt, [thread]: when }
+          repos.kv.set(SWEEP_REEVAL_KEY, next)
+        },
+      } : {}),
       // A worker parked `waiting` with a wake still ahead of it is watched; one whose wake has passed, or that never
       // got one, is idle work the pass may ask about again (agent-inbox#1127). The wake rides on its ticket, ended
       // or not — the merge that ends the ticket does not cancel the check the wake is for (#387).
@@ -497,13 +560,16 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         if (next) repos.kv.set(SWEEP_REARM_KEY, next)
       },
     })
-    // The position advances only over ground a pass read.
-    if (!out.skipped) repos.kv.set(SWEEP_CURSOR_KEY, at)
+    if (sweepReadBoard(out.skipped)) repos.kv.set(SWEEP_CURSOR_KEY, at)
+    // Every open issue owes a recorded decision, and a pass that leaves one with none says so on the log the panel
+    // reads: #1530 was answered three times in three minutes and read, from its board page, as never answered at all.
+    const coverage = routingCoverage({ board: github.sweepBoard(), thread: key => repos.threads.get(key),
+      decision: id => repos.decisions.get(id), now: at, spoken: answerReachedBoard })
+    if (coverage.totals.gaps + coverage.totals.suppressed + coverage.totals.unsaid > 0) log.line('info', 'routing.coverage', coverageFields(coverage))
     const thread = out.swept ?? out.reasked
     if (!thread) {
       // The sibling of `sweep.emitted`, so a pass that starts nobody explains itself in the same file (agent-inbox#1084).
-      log.line('info', 'sweep.passed', { day, skipped: out.skipped,
-        passed: out.passed?.length ?? 0, reasons: sweepReasonCounts(out.passed, out.rearmed ? 1 : 0) })
+      log.line('info', 'sweep.passed', sweepPassFields(out, day, rearmCounters))
       return
     }
     // Named on the panel's ticket row and in the log, because the question a sweep raises is "why is this running?".
@@ -532,10 +598,25 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   const evalThreadOf = (body: string): string => /\nThread (\S+)/.exec(body)?.[1] ?? ''
   // The numbers the 47-minute wedge on 2026-11-25 was read from by hand afterwards (agent-inbox#1022): 182
   // prompts, 80 runs, 69 settles, and no line in the trail that said "nothing has decided for 47 minutes".
-  const judgeStats = { prompts: 0, runs: 0, settled: 0 }
+  // `turnsFailed` is the verdict on a turn; `noDecision` is the same count under the name health.json published first.
+  const judgeStats = { prompts: 0, absorbed: 0, runs: 0, settled: 0, turnsFailed: 0, noDecision: 0 }
+  /** pi's event names are not the counter names: this is the one mapping, so a new event cannot be silently uncounted. */
+  const ACTIVITY_KEY = { prompt: 'prompts', absorbed: 'absorbed', run_end: 'runs', settled: 'settled' } as const
+  /** Turns that ended with no decision, in a row, and when the streak began: 2026-12-11's 6h03m drought was 294 of these against 0 decisions. */
+  let consecutiveNoDecision = 0
+  let noDecisionStreakSince = 0
   /** The last decision the engine recorded, and the evals delivered since. Together they are the stall. */
-  let lastDecisionAt = Date.now()
-  let lastDecisionKind = ''
+  // Persisted because the 2026-12-11 20:43Z restart reset the clock to boot, and health read `lastDecisionAgeSec: 90` beside a 4h drought.
+  const DECISION_CLOCK_KEY = 'router:judge-last-decision'
+  const carriedDecision = repos.kv.get<{ at: string; kind: string }>(DECISION_CLOCK_KEY)
+  let lastDecisionAt = carriedDecision ? (Date.parse(carriedDecision.at) || Date.now()) : Date.now()
+  let lastDecisionKind = carriedDecision?.kind ?? ''
+  /** The last judgement the judge ANSWERED, persisted, so a restart does not restart its age. */
+  const LAST_DECISION_KEY = 'router:last-decision'
+  // An eval closed `unavailable` is the engine tidying a row, not triage answering: it stamped the clock through the 6h03m silence while health read `ok`.
+  const storedDecision = repos.kv.get<{ at: string; kind: string }>(LAST_DECISION_KEY)
+  let lastAnswerAt = storedDecision ? Date.parse(storedDecision.at) : 0
+  let lastAnswerKind = storedDecision?.kind ?? ''
   let deliveriesSinceDecision = 0
   /** Judgements the operator's pane answered with no judge open, and when that began. A pane decides in a minute,
    *  so it leaves no eval owed for `judgeStallMs` — the only condition that reopened a judge (agent-inbox#1390). */
@@ -566,13 +647,32 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       judge = await openJudge(sdk, {
         cwd: cfg.dataDir, tools: [decideTool], ...(cfg.judgeThinking ? { thinking: cfg.judgeThinking } : {}), log,
         ...(cfg.judgeReadyMs ? { readyTimeoutMs: cfg.judgeReadyMs } : {}),
-        // A session that takes a prompt and starts no run answers nothing: feed it nothing, hand its evals back,
-        // and let the next judge be asked. This is the wedge of 2026-11-25, which nothing noticed for 47 minutes.
+        ...(cfg.judgeExtensions?.length ? { extensionPaths: cfg.judgeExtensions } : {}),
+        ...(cfg.judgeRetries === undefined ? {} : { maxRetries: cfg.judgeRetries }),
+        ...(cfg.judgeRetryDelayMs === undefined ? {} : { retryDelayMs: cfg.judgeRetryDelayMs }),
+        ...(cfg.judgeSettleGraceMs === undefined ? {} : { settleGraceMs: cfg.judgeSettleGraceMs }),
+        // A session that takes a prompt and starts no run answers nothing: feed it nothing, hand its evals back (#1022).
         onUnready: reason => reapJudge(reason),
-        onActivity: what => {
-          judgeStats[what === 'prompt' ? 'prompts' : what === 'run_end' ? 'runs' : 'settled'] += 1
-          // Proof the judge works: the reopen allowance is whole again, and the pane is no longer carrying triage.
-          if (what === 'run_end') { judgeReopens = 0; reopenSaid = false; paneFallbackSince = 0 }
+        onActivity: what => { judgeStats[ACTIVITY_KEY[what]] += 1 },
+        // `agent_end` was the proof the judge works, and a turn the gateway cuts fires `agent_end` and never settles: proof is a turn that settled and decided (#239).
+        onTurn: turn => {
+          if (turn.decided && turn.settled) {
+            // Only a turn that decided refills the allowance: on 2026-12-11 it stayed whole for 6h03m while the lane answered nothing.
+            judgeReopens = 0; reopenSaid = false; paneFallbackSince = 0
+            consecutiveNoDecision = 0; noDecisionStreakSince = 0
+            return
+          }
+          judgeStats.turnsFailed += 1; judgeStats.noDecision += 1
+          consecutiveNoDecision += 1
+          noDecisionStreakSince ||= Date.now() // measured from the streak's first failure, so set once
+          log.line('warn', 'judge.turn_failed', {
+            ms: turn.ms, settled: turn.settled, code: turn.failure?.code ?? '',
+            reason: !turn.settled ? 'no agent_settled' : 'no ticket_decide',
+            turnsFailed: judgeStats.turnsFailed, consecutive: consecutiveNoDecision,
+            eval: assessor.inFlightEval ?? '', judgeReopens,
+          })
+          // The reap is the release path: it hands the in-flight eval and the queue back, and the deadline requeues them.
+          if (consecutiveNoDecision >= JUDGE_REOPENS) reapJudge(`${consecutiveNoDecision} consecutive runs ended with no decision`)
         },
         // A turn that ended without ticket_decide holds the one in-flight slot until the eval's deadline;
         // free it now, and the engine's expiry requeues the eval.
@@ -638,6 +738,15 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     lastDecisionAt = Date.now()
     lastDecisionKind = kind
     deliveriesSinceDecision = 0
+    // The streak measures the absence of decisions, so any decision ends it, whoever answered.
+    consecutiveNoDecision = 0
+    noDecisionStreakSince = 0
+    repos.kv.set(DECISION_CLOCK_KEY, { at: new Date(lastDecisionAt).toISOString(), kind })
+    if (kind === 'unavailable') return
+    lastAnswerAt = Date.now()
+    lastAnswerKind = kind
+    // Persisted: a restart reset the age to zero, and the first stall window after every restart was blind.
+    repos.kv.set(LAST_DECISION_KEY, { at: new Date(lastAnswerAt).toISOString(), kind })
   }
   /** The Evals the engine still waits on, and the age of the oldest: the clock a judge stall belongs on. */
   const unansweredEvals = (now: number): { ageMs: number; count: number } => {
@@ -653,21 +762,42 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     }
     return { ageMs, count }
   }
-  /** The judge's state in one object, for the panel, `/api/state` and health.json. */
-  const judgeState = (): Record<string, unknown> => ({
-    session: judge?.sessionId ?? '',
-    ready: judge?.ready === true,
-    wedged: judge?.wedged === true,
-    prompts: judgeStats.prompts, runs: judgeStats.runs, settled: judgeStats.settled,
-    queued: judgeQueue.length,
-    paneFallbacks,
-    paneFallbackAgeSec: paneFallbackSince ? Math.max(0, Math.round((Date.now() - paneFallbackSince) / 1000)) : 0,
-    lastDecisionAt: new Date(lastDecisionAt).toISOString(),
-    lastDecisionAgeSec: Math.max(0, Math.round((Date.now() - lastDecisionAt) / 1000)),
-    deliveriesSinceDecision,
-    ...unansweredFields(),
-    stalled: judgeStallAt > 0,
+  /** One reading of both clocks, each with the age of the instant it prints; the recorded one is stamped by an expiring eval (#1700). */
+  const judgeClocks = (now: number): {
+    answered: { at: string; kind: string; ageSec: number } | null
+    recorded: { at: string; kind: string; ageSec: number }
+  } => ({
+    answered: lastAnswerAt
+      ? { at: new Date(lastAnswerAt).toISOString(), kind: lastAnswerKind, ageSec: Math.max(0, Math.round((now - lastAnswerAt) / 1000)) }
+      : null,
+    recorded: { at: new Date(lastDecisionAt).toISOString(), kind: lastDecisionKind, ageSec: Math.max(0, Math.round((now - lastDecisionAt) / 1000)) },
   })
+  /** The judge's state in one object, for the panel, `/api/state` and health.json: ages of one instant. */
+  const judgeState = (): Record<string, unknown> => {
+    const now = Date.now()
+    const clocks = judgeClocks(now)
+    return {
+      session: judge?.sessionId ?? '',
+      ready: judge?.ready === true,
+      wedged: judge?.wedged === true,
+      prompts: judgeStats.prompts, absorbed: judgeStats.absorbed, runs: judgeStats.runs, settled: judgeStats.settled,
+      noDecision: judgeStats.noDecision,
+      consecutiveNoDecision,
+      noDecisionAgeSec: noDecisionStreakSince ? Math.max(0, Math.round((now - noDecisionStreakSince) / 1000)) : 0,
+      decisionClockCarried: !!carriedDecision,
+      queued: judgeQueue.length,
+      paneFallbacks,
+      paneFallbackAgeSec: paneFallbackSince ? Math.max(0, Math.round((now - paneFallbackSince) / 1000)) : 0,
+      lastDecisionAt: clocks.recorded.at,
+      lastDecisionKind: clocks.recorded.kind,
+      lastDecisionAgeSec: clocks.recorded.ageSec,
+      lastAnswerAt: clocks.answered?.at ?? '',
+      lastAnswerKind: clocks.answered?.kind ?? '',
+      deliveriesSinceDecision,
+      ...unansweredFields(now),
+      stalled: judgeStallAt > 0,
+    }
+  }
 
   let engine!: Engine
   let executorRef: PiExecutor | undefined
@@ -780,6 +910,19 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   // The release rule, in one place: a settled report frees the agent, whoever filed it. It lived twice — in
   // this callback and in the silence sweep, which files through the domain and so never reached this code —
   // and the second copy is what freed the 6 tickets that the first one could not see (measured 2026-11-09).
+  /**
+   * Say a watchdog's ask on the ticket's own thread, not only on the panel: measured 2026-12-09
+   * (pi-superagent#234), the one report a hung worker made posted no comment, so on GitHub the ticket read
+   * as a fleet that had stopped working on it, and the panel — the only place it spoke — is one screen on the box.
+   */
+  const sayOnThread = (ticketId: string, id: string, text: string): void => {
+    const ticket = repos.tickets.get(ticketId)
+    const channel = ticket?.channels[0]
+    if (!ticket || ticket.ended || !channel) return
+    outbox.send({ id, channel, kind: 'notice', ticketId, text })
+  }
+  const latestAssignmentOf = (ticketId: string) => repos.tickets.get(ticketId)?.assignments.at(-1)
+
   const releaseIfWaiting = (ticketId: string, assignmentId: string, state: string): void => {
     const ticket = repos.tickets.get(ticketId)
     if (!ticket || ticket.ended) return
@@ -855,11 +998,23 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   // ticket's own workspace, 2026-12-05: the janitor deleted it and the finished patch went to an ad-hoc archive
   // directory no receipt names. The state directory is not swept, so the copy goes there (agent-inbox#1304).
   const productionPatchArchive = (req: { ticketId: string; branch: string; workspace: string }): Promise<SavedPatch | PatchFailure> =>
-    archivePatch({
-      checkouts: checkoutsIn(req.workspace), branch: req.branch,
-      dir: join(cfg.dataDir, 'patches', req.ticketId),
-    })
+    publishThenArchive({ checkouts: checkoutsIn(req.workspace), branch: req.branch, ticketId: req.ticketId },
+      cfg.githubTokenFile ? { tokenFile: cfg.githubTokenFile, ticket: req.ticketId, api: ghCall(accounts.pulls) } : undefined,
+      () => join(cfg.dataDir, 'patches', req.ticketId),
+      error => log.line('warn', 'patch.publish_failed', { ticket: req.ticketId, branch: req.branch, error }))
   const savePatch = deps.patchArchive ?? productionPatchArchive
+
+  const LOCAL_PATCH = 'router:local-patch'
+  const localPatches = (): Record<string, string> => repos.kv.get<Record<string, string>>(LOCAL_PATCH) ?? {}
+  const notePatch = (ticketId: string, saved: SavedPatch): SavedPatch => {
+    const rows = localPatches()
+    const file = isPublished(saved) ? undefined : saved.file
+    if (rows[ticketId] === file) return saved
+    if (file) rows[ticketId] = file
+    else delete rows[ticketId]
+    repos.kv.set(LOCAL_PATCH, rows)
+    return saved
+  }
 
   // One message per assignment, ending and text; a failed launch drops the text, since it retries every poll.
   // `patch` is the copy in flight: the receipt names its path, so the receipt goes out when the copy answers.
@@ -921,7 +1076,9 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       ? savePatch({ ticketId: ticket.id, branch: run.branch, workspace: `${cfg.worktreeRoot}/${ticket.id}` })
         .then(saved => {
           if (isSaved(saved)) {
-            log.line('info', 'patch.archived', { ticket: ticket.id, branch: run.branch, file: saved.file, sha: saved.sha.slice(0, 12) })
+            notePatch(ticket.id, saved)
+            log.line('info', isPublished(saved) ? 'patch.published' : 'patch.local_only',
+              { ticket: ticket.id, branch: run.branch, where: isPublished(saved) ? saved.url : saved.file, sha: saved.sha.slice(0, 12) })
             return saved
           }
           log.line('warn', 'patch.archive_failed', { ticket: ticket.id, branch: run.branch, error: saved.error })
@@ -1090,6 +1247,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
 
   const closer = new IssueCloser({
     tickets: repos.tickets, kv: repos.kv, pullApi, home, log, pendingCheck: ticketId => !!wakes()[ticketId],
+    undelivered: ticketId => !!localPatches()[ticketId],
     ...(githubApi?.closeIssue ? { closeIssue: (issue: number) => githubApi.closeIssue!(issue) } : {}),
     flushReplies: async () => { outbox.flush(); await outbox.drained() },
     ...(cfg.keepIssuesOpen ? { keepIssuesOpen: true } : {}),
@@ -1444,6 +1602,50 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
 
   // The person's own words, verbatim and in order: fresh workers rebuilt the plan from the original request and a skim
   // of the thread, and kept missing the later instructions that replaced it (operator, 2026-11-13).
+  // Lane A's ask is a person's sentence, so the mint reads the same human speech `personWords` delivers, newest
+  // last: a machine's comment and the router's own writing are not an authorization (agent-inbox#1566, AC15).
+  const paidAsks = (ticket: Ticket): string[] => {
+    const machine = new Set([cfg.githubSelf ?? cfg.self, ...(cfg.bots ?? [])])
+    const ids = new Set([...(ticket.origin?.triggerIds ?? []), ...ticket.inputs.flatMap(input => input.kind === 'trigger' ? [input.triggerId] : [])])
+    return [...ids].flatMap(id => {
+      const trigger = repos.triggers.get(id)
+      const author = String(trigger?.meta?.author ?? trigger?.actor?.id ?? '')
+      if (!trigger?.human || !['issue', 'comment', 'review'].includes(String(trigger.meta?.via ?? 'comment')) || isListed(author, machine)) return []
+      return [{ at: trigger.at, text: trigger.text }]
+    }).sort((a, b) => a.at.localeCompare(b.at)).map(w => w.text)
+  }
+
+  // Lane A's mint, run once per assignment: the brief is rendered before the launch, and both read this answer.
+  // The mint is the router's, because a worker that could mint its own grant could spend its own money; it is
+  // keyed to the assignment, so a relaunch resumes the delegation it bought and a later worker inherits none.
+  const paidMints = new Map<string, Mint>()
+  const paidMintFor = (ticket: Ticket, assignment: Assignment): Mint | undefined => {
+    const key = `${ticket.id}/${assignment.id}`
+    const seen = paidMints.get(key)
+    if (seen) return seen
+    const thread = ticket.channels[0]?.thread ?? ticket.id
+    const labels = github?.paidLabels(thread) ?? []
+    if (!labels.length || !cfg.allowDelegation) return undefined
+    const mint = mintPaidGrant(paidLedger, {
+      // The thread, not the internal id: a ticket accepted before its first poll keeps a hash the person cannot
+      // read, and the id rewrite must not move the ask a grant is recorded against (agent-inbox#1450).
+      ticket: thread, session: assignment.id, labels, asks: paidAsks(ticket),
+      seatLogin: paidSeat.login, policy: paidPolicy(process.env), now: new Date().toISOString(),
+      ...(process.env.PI_SUPERAGENT_PAID_GRANTS_PER_TICKET_DAY
+        ? { perTicketDay: Number(process.env.PI_SUPERAGENT_PAID_GRANTS_PER_TICKET_DAY) } : {}),
+    })
+    // One entry per assignment, and the router runs for weeks: the last few hundred are what a brief and a
+    // launch of the same assignment can both read, which is the whole reason the answer is kept.
+    if (paidMints.size > 400) paidMints.delete(paidMints.keys().next().value as string)
+    paidMints.set(key, mint)
+    if (mint.ok) {
+      log.line('info', mint.minted ? 'paid.grant' : 'paid.grant.resumed', {
+        ticket: thread, grant: mint.grant.id, model: mint.grant.model, capUsd: mint.grant.capUsd,
+      })
+    } else log.line('warn', 'paid.grant.refused', { ticket: thread, reason: mint.reason })
+    return mint
+  }
+
   const personWords = (ticket: Ticket): string => {
     const machine = new Set([cfg.githubSelf ?? cfg.self, ...(cfg.bots ?? [])])
     // The request it was accepted from, then everything that reached it since.
@@ -1478,7 +1680,10 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
 
   // One credential per target repository, and one probe of what it can do: measured 2026-12-01, five tickets on a
   // personal repository ran to completion and then stalled at a push the deployment already knew was refused.
+  // A clone carries its owner's credential: without it a personal-repo push takes the gh login and the worker reports a patch for a person (agent-inbox#1506).
   const tokenRules = parseTokenMap(cfg.workerTokenMap)
+  const credentialHelper = process.env.PI_SUPERAGENT_CREDENTIAL_HELPER?.trim()
+    || join(process.env.HOME ?? '', '.pi/agent/scripts/git-credential-owner')
   const targetRepo = (ticket: Ticket): string | undefined => {
     const channel = ticket.channels[0]
     const repo = channel?.source === 'github' ? (channel.address as { repo?: string } | undefined)?.repo : undefined
@@ -1511,11 +1716,14 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   }
 
   const executor = new PiExecutor(engine, {
-    launch: async ({ ticket, report }) => {
+    launch: async ({ ticket, assignment, report }) => {
       const channel = ticket.channels[0]
       // A ticket with no workspace is the ticket's failure, with the command's own output as the summary.
       const tokenFile = selectTokenFile(targetRepo(ticket), tokenRules, cfg.workerTokenFile)
       const token = tokenFile ? workerToken(tokenFile, (event, fields) => log.line('warn', event, fields)) : undefined
+      // The paid-model grants ride on the ticket's labels, read off the poll that listed the issue (#1566).
+      const paidLabels = github?.paidLabels(channel?.thread ?? ticket.id) ?? []
+      const paidGrant = paidMintFor(ticket, assignment)
       const workspace = prepareWorkspace({
         root: cfg.worktreeRoot, ticketId: ticket.id, stateDir: cfg.dataDir,
         ...(cfg.prepare ? { prepare: cfg.prepare } : {}),
@@ -1523,7 +1731,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       })
       // In asks-only mode the watched repository is the ask board: cloning it put a checkout with no code in
       // it in front of every worker, and a ticket naming no repository then ran for a day in an empty directory.
-      if (cfg.githubRepo && !cfg.prepare && !cfg.watchRepoIsAsks) await checkoutRepository(workspace, cfg.githubRepo, ticket.id)
+      if (cfg.githubRepo && !cfg.prepare && !cfg.watchRepoIsAsks) await checkoutRepository(workspace, cfg.githubRepo, ticket.id, credentialHelper)
       if (herdrWorkers) {
         return herdrWorkers.launch({
           ticket, thread: channel?.thread ?? ticket.id, workspace: workspace.dir, report,
@@ -1533,6 +1741,16 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
             ...(token && tokenFile ? { PI_SUPERAGENT_WORKER_TOKEN_FILE: tokenFile } : {}),
             ...(cfg.blockedCommands?.length ? { PI_SUPERAGENT_BLOCKED: cfg.blockedCommands.join(',') } : {}),
             ...(cfg.allowDelegation ? { PI_SUPERAGENT_ALLOW_DELEGATION: '1' } : {}),
+            ...(paidLabels.length && cfg.allowDelegation ? {
+              PI_SUPERAGENT_PAID_MODEL: '1',
+              PI_SUPERAGENT_PAID_MODEL_GRANTS: paidLabels.join(','),
+              PI_SUPERAGENT_TICKET: ticket.id,
+              ...(cfg.paidModelLimitUsd ? { PI_SUPERAGENT_PAID_MODEL_LIMIT_USD: String(cfg.paidModelLimitUsd) } : {}),
+            } : {}),
+            // The lane's keys ride on the router's answer, not the worker's; the seat token stays in a file no
+            // worker reads (G9). The grant id and its session key ride only with a minted grant.
+            ...paidDeliver(),
+            ...(paidGrant?.ok ? { PI_SUPERAGENT_PAID_GRANT: paidGrant.grant.id, PI_SUPERAGENT_WORKER_SESSION: assignment.id } : {}),
             // The board's repository, whose issues only the router closes: the worker role refuses a closing keyword for one.
             ...(cfg.githubRepo ? { PI_SUPERAGENT_HOME_REPO: cfg.githubRepo } : {}),
             // The judge reads the ticket's own page, so it needs the number the router already knows. A
@@ -1540,6 +1758,11 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
             ...((channel?.address as { issue?: string } | undefined)?.issue && channel?.source === 'github'
               ? { PI_SUPERAGENT_ISSUE: (channel.address as { issue: string }).issue } : {}),
             ...(cfg.claimsFile ? { PI_SUPERAGENT_CLAIMS_FILE: cfg.claimsFile } : {}),
+            // The merge surface (agent-inbox#1430): this ticket's work lands by merging a pull request, so a
+            // `ready` report has to cite the merge as GitHub reads it — the test line, green checks at the head,
+            // and the arming. The mode is the preflight's own answer (push allowed means it lands as a pull
+            // request); a ticket that lands as a patch and a receipt has no merge to cite and gets no gate.
+            ...(modes.get(ticket.id) === 'pull-request' ? { PI_SUPERAGENT_MERGE_SURFACE: 'true' } : {}),
             // The chain lock's keeper is this router's own store, and the worker opens it directly (agent-inbox#1315):
             // named by directory, never by a copy of the data — the file is the lock.
             PI_SUPERAGENT_STATE: cfg.dataDir,
@@ -1601,8 +1824,16 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   }, {
     worktreeFor: ticket => `${cfg.worktreeRoot}/${ticket.id}`,
     preflight,
-    briefFor: ticket => {
+    briefFor: (ticket, assignment) => {
       const left = notesLeft()[ticket.id]
+      // The paid grant the board gave this ticket, in the worker's own brief: a cap it cannot read is a cap it
+      // breaks, and the sentence it may send is the one line the worker must not compose for itself (AC9, AC15).
+      const paidBriefFor = (t: typeof ticket): string => {
+        const labels = github?.paidLabels(t.channels[0]?.thread ?? t.id) ?? []
+        const ceiling = labels.length && cfg.allowDelegation ? paidBrief(parsePaidModelLabels(labels), cfg.paidModelLimitUsd) : ''
+        const mint = paidMintFor(t, assignment)
+        return [ceiling, mint ? mintBrief(mint) : ''].filter(Boolean).join('\n')
+      }
       const words = personWords(ticket) + (left
         ? `\n\nNotes the last worker on this ticket left for whoever continues it (private, never posted):\n${left.notes}` : '')
       // A worker started after a failed attempt shares that attempt's workspace, and must look before redoing it.
@@ -1611,6 +1842,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         ? `\nA previous worker on this ticket stopped (${before.summary}); anything it changed is still in the workspace, so check it before starting over.`
         : '')
         + (limits && limitBin ? `\n${limitsBrief(limits, grouped ? group : undefined)}` : '')
+        + (paidBriefFor(ticket) ? `\n${paidBriefFor(ticket)}` : '')
       const address = ticket.channels[0]?.source === 'github' ? ticket.channels[0].address as { issue?: string; repo?: string } : undefined
       const issue = address?.issue
       const repo = address?.repo ?? cfg.githubRepo
@@ -1650,6 +1882,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     },
     ...(cfg.maxConcurrent ? { maxConcurrent: cfg.maxConcurrent } : {}),
     launchBlocked: () => diskCritical,
+    networkChildOf: deps.networkChildOf ?? networkChildOfWorker,
     // The label is the operator saying "this one next", and it rides the poll's own board read: no new GitHub request.
     priorityOf: ticket => github?.isPriority(ticket.channels[0]?.thread ?? '') === true,
     priorityPerTick: PRIORITY_GRANTS_PER_POLL,
@@ -1676,10 +1909,30 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       // One open ticket per thread: its messages belong to its worker. The judge once accepted a second
       // ticket on a thread whose first ticket was right there in its prompt.
       const thread = assessor.threadOf(a.evalId)
+      const candidate = assessor.candidateOf(a.evalId)
       const owner = a.kind === 'accept' && thread
         ? repos.tickets.open().find(t => t.channels.some(c => `${c.source}:${c.thread}` === thread))
         : undefined
       if (owner) {
+        const isReeval = candidate?.triggers.some(t => t.meta?.reeval === true) === true
+        const latest = owner.assignments.at(-1)
+        const parked = latest?.state === 'ended' && latest.endedReason === 'released'
+          && !executor.workers().some(w => w.ticketId === owner.id)
+        if (isReeval && parked) {
+          freshness.disturb(owner.id)
+          engine.note(owner.id, `Judge reevaluation resumed this parked ticket: ${(a.reason ?? a.note ?? 'work can proceed now').slice(0, 600)}`)
+          try { engine.retryTicket(owner.id) }
+          catch (error) {
+            log.line('warn', 'eval.reeval_resume_refused', { eval: a.evalId, thread, ticket: owner.id, error: String(error).slice(0, 200) })
+            assessor.decide(a.evalId, { kind: 'ignore', reason: { code: 'routed', values: { ticket: owner.id } } })
+            ackRefusals.delete(a.evalId)
+            return text(`ignored: ${owner.id} is not retryable`)
+          }
+          log.line('info', 'eval.reeval_resumed', { eval: a.evalId, thread, ticket: owner.id, reason: (a.reason ?? '').slice(0, 300) })
+          assessor.decide(a.evalId, { kind: 'ignore', reason: { code: 'routed', values: { ticket: owner.id } } })
+          ackRefusals.delete(a.evalId)
+          return text(`resumed ${owner.id}`)
+        }
         log.line('warn', 'eval.accept_overruled', { eval: a.evalId, thread, ticket: owner.id })
         a.kind = 'ignore' as AssessmentOutcome['kind']
         a.reason = `${thread} already has open ticket ${owner.id}; its worker gets this thread's messages`
@@ -1891,7 +2144,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     }
     for (const id of duplicateLiveTickets(repos.tickets.open(), executor.workers())) {
       log.line('warn', 'ticket.duplicate_swept', { ticket: id })
-      try { engine.stopTicket(id, 'duplicate live ticket on the same thread; the older ticket keeps the job') } catch {
+      try { engine.stopTicket(id, 'duplicate live ticket on the same thread; the older ticket keeps the job', 'duplicate') } catch {
         // A ticket that refuses to stop (already ended between the scan and here) is the outcome we wanted.
       }
     }
@@ -2006,23 +2259,68 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       if (executor.workers().some(w => w.ticketId === stopped.id)) continue
       engine.wake(stopped.id)
     }
-    // Quiet for 15 minutes: a question on the panel, and the worker stays bound. Silence is a long command as often as a
-    // hang, and a released worker's late report is never read (2026-11-11: 6 of 10 traced releases lost one, 4 `ready`).
-    for (const quiet of executor.quiet(cfg.workerQuietMinutes ?? 15)) {
-      engine.report(quiet.ticketId, {
+    // A turn silent while the worker's own tree sits on an `ssh` is blocked on a connection whose far side will
+    // never answer, not work: agent-inbox#1688 measured one `ssh` alive 3 h 32 m after its command answered.
+    const stalled = new Map(executor.blockedOnChild(cfg.workerStallMinutes ?? cfg.workerQuietMinutes ?? 15,
+      cfg.workerStallReportMinutes ?? 60).map(s => [s.ticketId, s]))
+    for (const [ticketId, run] of stalled) {
+      log.line('info', 'worker.stalled', {
+        ticket: ticketId, session: run.sessionId, child: run.child.comm, command: run.child.command,
+        childPid: run.child.pid, childAgeSeconds: run.child.ageSeconds,
+        quietSeconds: run.quietSeconds, stallReports: run.stallReports, said: run.due,
+      })
+      const assignment = latestAssignmentOf(ticketId)
+      if (!assignment || !run.due) continue
+      engine.report(ticketId, {
         state: 'blocked',
-        summary: `the worker sent no event for ${Math.round(quiet.quietSeconds / 60)} minutes in ${quiet.workspace}`,
+        summary: `the worker has been inside \`${run.child.command}\` for ${ageOf(run.child.ageSeconds)} with no output from it`,
+        question: 'reply here, or stop it on the panel; the work it launched on the far side is unaffected',
+      } as never)
+      sayOnThread(ticketId, `stall:${assignment.id}:${run.stallReports}`,
+        `Blocked: this ticket's worker has been inside \`${run.child.command}\` for ${ageOf(run.child.ageSeconds)} `
+        + 'with no output. A connection in that state has usually printed its result already and is holding a '
+        + 'pipe the far side will never close, so the command it launched runs on untouched. '
+        + 'Nothing is stopped: its session, tab and workspace are kept, and a report it files later still lands. '
+        + 'Reply here to steer it. On the panel, retry starts a fresh worker on the same workspace; stop ends the ticket for good.')
+    }
+    // Quiet for 15 minutes: a question on the panel AND on the thread, and the worker stays bound. Silence is a long
+    // command as often as a hang, and a released worker's late report is never read (2026-11-11: 6 of 10 traced
+    // releases lost one, 4 `ready`). It reached the panel only until 2026-12-09: pi-superagent#234.
+    for (const quiet of executor.quiet(cfg.workerQuietMinutes ?? 15)) {
+      const assignment = latestAssignmentOf(quiet.ticketId)
+      if (!assignment) continue
+      // `quiet()` has already spent this silent stretch, so skipping here is what stops a second comment.
+      if (stalled.has(quiet.ticketId)) continue
+      const summary = `the worker sent no event for ${Math.round(quiet.quietSeconds / 60)} minutes in ${quiet.workspace}`
+      engine.report(quiet.ticketId, {
+        state: 'blocked', summary,
         question: 'steer it, stop it, or accept the work it has done',
       } as never)
+      sayOnThread(quiet.ticketId, `quiet:${assignment.id}:${createHash('sha1').update(summary).digest('hex').slice(0, 12)}`,
+        `Quiet: this ticket's worker has sent no event for ${Math.round(quiet.quietSeconds / 60)} minutes in ${quiet.workspace}. `
+        + 'Nothing is stopped: its session, tab and workspace are kept, and a report it files later still lands. '
+        + 'Reply here to steer it. On the panel, retry starts a fresh worker on the same workspace; stop ends the ticket for good.')
     }
     // The operator's deadline, not the router's: report and let a person decide. A worker mid-legitimate
-    // work must never be terminated by a clock the router owns, so this speaks and does not kill.
-    for (const late of executor.overdue(cfg.workerDeadlineHours ?? 6)) {
+    // work must never be terminated by a clock the router owns, so this speaks and does not kill. It speaks for a
+    // leased run too, and again every repeat window: the lease frees the lane by clearing `busy`, and a once-per-run
+    // report keyed on `busy` is the blind spot pi-superagent#234 was filed for.
+    for (const late of executor.overdue(cfg.workerDeadlineHours ?? 6, cfg.workerDeadlineRepeatMinutes ?? 60)) {
+      const assignment = latestAssignmentOf(late.ticketId)
+      if (!assignment) continue
+      // The blocked rule speaks for this run, and the deadline resumes the moment its child goes away.
+      if (stalled.has(late.ticketId)) continue
       engine.report(late.ticketId, {
         state: 'blocked',
         summary: `the worker has run ${Math.round(late.ageSeconds / 3600)} hours in ${late.workspace} without finishing`,
         question: 'accept the work, steer it, or stop it on the panel',
       } as never)
+      sayOnThread(late.ticketId, `deadline:${assignment.id}:${late.deadlineReports}`,
+        `Overdue: this ticket's worker has run ${Math.round(late.ageSeconds / 3600)} hours in ${late.workspace} without finishing`
+        + (late.leased ? ', and its slot has been leased to the queue' : '') + '. '
+        + 'Nothing is stopped: this deadline speaks and never kills, and it repeats every '
+        + `${cfg.workerDeadlineRepeatMinutes ?? 60} minutes while the worker runs. `
+        + 'Reply here to steer it. On the panel, retry starts a fresh worker on the same workspace; stop ends the ticket for good.')
     }
     // Idle slot reclamation (agent-inbox#1085): a parked worker quiet past the threshold is not work in
     // progress. Measured 2026-11-28: one sat `busy: false` for 58 minutes while 20 asks starved, and a
@@ -2060,11 +2358,20 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
           + '\n\nThe workspace and every change in it are kept. Comment here to redirect it.' })
     }
     // The lease takes the slot, not the worker: a run silent this long leaves the lane, keeps its session, and
-    // reclaims the slot on its next event, so the queue drains behind a worker a person has not answered.
+    // reclaims the slot on its next event, so the queue drains behind a worker a person has not answered. It says so
+    // on the thread: a leased worker is the state every later watchdog rule used to go deaf to, so the person who can
+    // answer is the one who has to see it (pi-superagent#234).
     for (const leased of executor.lease(cfg.workerLeaseMinutes ?? 20)) {
       log.line('info', 'worker.leased', {
         ticket: leased.ticketId, agent: leased.watch, quietMinutes: Math.round(leased.quietSeconds / 60),
       })
+      const assignment = latestAssignmentOf(leased.ticketId)
+      if (!assignment) continue
+      sayOnThread(leased.ticketId, `lease:${assignment.id}:${leased.leases}`,
+        `Leased: this ticket's worker went quiet for ${Math.round(leased.quietSeconds / 60)} minutes mid-turn, so its worker slot `
+        + 'went back to the queue. Nothing is stopped: its session, tab, workspace and every change in it are kept, and a '
+        + 'report it files later still lands. Reply here to steer it. On the panel, retry starts a fresh worker on the '
+        + 'same workspace; stop ends the ticket for good.')
     }
     outbox.flush()
     // The disk floor is checked every beat, and swept only when breached: the startup pass only runs at startup.
@@ -2422,9 +2729,14 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   /** The clock the engine stamps its Evals with, which is the only one their ages can be measured against. */
   const engineNowMs = (): number => Date.parse(deps.now ? deps.now() : new Date().toISOString())
   /** The same measurement the alarm reads, published to the panel, `/api/state` and health.json. */
-  const unansweredFields = (): { unanswered: number; unansweredAgeSec: number } => {
+  const unansweredFields = (now = Date.now()): { unanswered: number; unansweredAgeSec: number; lastAnswerAgeSec: number; turnsFailed: number } => {
     const { ageMs, count } = unansweredEvals(engineNowMs())
-    return { unanswered: count, unansweredAgeSec: Math.max(0, Math.round(ageMs / 1000)) }
+    return {
+      unanswered: count, unansweredAgeSec: Math.max(0, Math.round(ageMs / 1000)),
+      // -1 is "no judgement answered since boot" for a machine reader; the alert's prose says it in words.
+      lastAnswerAgeSec: lastAnswerAt ? Math.max(0, Math.round((now - lastAnswerAt) / 1000)) : -1,
+      turnsFailed: judgeStats.turnsFailed,
+    }
   }
   /** When the current stall began, 0 while the judge is deciding. */
   let judgeStallAt = 0
@@ -2432,30 +2744,42 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   let judgeHealth: Record<string, unknown> | null = null
   /** One alert per issue per day: the poll beats every 30 s, and 480 alerts a day teach nobody to read them. */
   const JUDGE_ALERT_KEY = 'router:judge-alert'
-  const alertStall = (ageSec: number): void => {
+  const alertStall = (now: number, unansweredMs: number, streakMs: number): void => {
     const day = (deps.now ? deps.now() : new Date().toISOString()).slice(0, 10)
     const said = repos.kv.get<{ day: string; issue?: number }>(JUDGE_ALERT_KEY)
     if (said?.day === day) return
     if (!githubApi) { log.line('warn', 'judge.stall_unreportable', { reason: 'no github source' }); return }
     const s = judgeState()
+    const clocks = judgeClocks(now)
+    const answeredSec = clocks.answered?.ageSec ?? 0
+    const oldestSec = Math.round(unansweredMs / 1000)
+    // The headline is the longest of the stall's clocks, and the clause naming it belongs on the line printing that
+    // number: an expiring eval stamps the recorded clock, and a starved eval out-ages the last answer (#1700).
+    const stallSec = Math.max(answeredSec, clocks.recorded.ageSec, oldestSec, Math.round(streakMs / 1000))
+    const minutes = Math.round(stallSec / 60)
+    const measures = (sec: number): string => (sec === stallSec ? ' — the clock the minutes above measure.' : '.')
     const body = [
-      `**The judge has decided nothing for ${Math.round(ageSec / 60)} minutes**, and ${s.unanswered} eval(s) are still waiting for its answer.`,
+      `**The judge has decided nothing for ${minutes} minutes**, and ${s.unanswered} eval(s) are still waiting for its answer.`,
       '',
-      `- Last decision: \`${s.lastDecisionAt}\` (${lastDecisionKind || 'none since boot'}), ${s.lastDecisionAgeSec}s ago.`,
+      clocks.answered
+        ? `- Last judgement answered: \`${clocks.answered.at}\` (${clocks.answered.kind || 'unknown'}), ${clocks.answered.ageSec}s ago${measures(answeredSec)}`
+        : '- Last judgement answered: none since this router booted, so the minutes above measure the oldest of the stall\u2019s clocks.',
+      `- Last decision the engine recorded: \`${clocks.recorded.at}\` (${clocks.recorded.kind || 'none since boot'}), ${clocks.recorded.ageSec}s ago. An eval expiring on its own deadline records \`unavailable\` and stamps this clock, so it is not proof of an answer.`,
       `- Prompts fed to the judge: ${s.prompts}, runs that ended: ${s.runs}, turns that settled: ${s.settled}, queued: ${s.queued}.`,
+      `- Runs that ended with no decision: ${s.noDecision}, ${s.consecutiveNoDecision} in a row, ${s.noDecisionAgeSec}s since the streak began. A turn the model lane kills still answers run_end, which is why the runs above are not proof.`,
       `- Judge session \`${s.session || 'none'}\`: ready=${s.ready}, wedged=${s.wedged}.`,
       `- Evals delivered since the last decision: ${s.deliveriesSinceDecision}.`,
-      `- Oldest eval the judge owes an answer to: ${s.unansweredAgeSec}s, with ${s.unanswered} unanswered.`,
+      `- Oldest eval the judge owes an answer to: ${oldestSec}s, with ${s.unanswered} unanswered${measures(oldestSec)}`,
       '',
       JUDGE_STALL_ALERT_TAIL,
     ].join('\n')
-    const title = `fleet: the judge decided nothing for ${Math.round(ageSec / 60)} minutes (${cfg.githubRepo ?? 'no repo'})`
+    const title = `fleet: the judge decided nothing for ${minutes} minutes (${cfg.githubRepo ?? 'no repo'})`
     const saidOn = cfg.alertIssue
       ? githubApi.postComment(cfg.alertIssue, body).then(() => cfg.alertIssue)
       : githubApi.createIssue?.(title, body) ?? Promise.reject(new Error('this github api cannot file an issue'))
     void saidOn.then(issue => {
       repos.kv.set(JUDGE_ALERT_KEY, { day, issue })
-      log.line('info', 'judge.stall_reported', { issue, day, ageSec })
+      log.line('info', 'judge.stall_reported', { issue, day, stallSec })
     }).catch((error: unknown) => log.line('warn', 'judge.stall_report_failed', { error: String(error).slice(0, 200) }))
   }
   const noteJudge = (now: number): void => {
@@ -2463,7 +2787,13 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     const { ageMs: unansweredMs, count: unanswered } = unansweredEvals(engineNowMs())
     // Measured 2026-11-30 (#1281): the old rule — last decision older than the threshold, and something delivered
     // since — alarmed in the tick a quiet board's first new eval arrived, 44 s before the judge answered it.
-    const stalled = !paused && unansweredMs > judgeStallMs
+    // The streak is the second clock, and immune to that: on 2026-12-11 every eval was released by its own deadline, so `unansweredMs` sat at 0 and this slept 6h03m.
+    const streakMs = noDecisionStreakSince ? now - noDecisionStreakSince : 0
+    // The third is the age of the last judgement ANSWERED. The answered clock grants the eval its readiness grace first: the age of the last answer alone is the #1281 false alarm.
+    const answerMs = lastAnswerAt ? now - lastAnswerAt : 0
+    const owed = cfg.judgeReadyMs ?? 120_000
+    const stalled = !paused && (unansweredMs > judgeStallMs || streakMs > judgeStallMs
+      || (unanswered > 0 && answerMs > judgeStallMs && unansweredMs > owed))
     if (!stalled) {
       if (judgeStallAt) log.line('info', 'judge.stall_cleared', { afterMs: now - judgeStallAt, kind: lastDecisionKind })
       judgeStallAt = 0
@@ -2474,34 +2804,45 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         // Triage is running, and this block reading `ok` is how 17 hours of pane fallback read as a working fleet.
         ? { state: 'error', detail: `no judge session: ${paneFallbacks} judgement(s) answered in the operator's pane for ${Math.round((now - paneFallbackSince) / 60_000)} min`,
             at: new Date(now).toISOString(), lastDecisionAgeSec: ageSec, deliveriesSinceDecision, wedged: judge?.wedged === true,
-            paneFallbacks, ...unansweredFields() }
+            paneFallbacks, noDecision: judgeStats.noDecision, consecutiveNoDecision, ...unansweredFields() }
         : { state: 'ok', detail: lastDecisionKind ? `last decision ${lastDecisionKind}` : 'no decision since boot',
             at: new Date(now).toISOString(), lastDecisionAgeSec: ageSec, deliveriesSinceDecision, wedged: judge?.wedged === true,
-            paneFallbacks, ...unansweredFields() }
+            paneFallbacks, noDecision: judgeStats.noDecision, consecutiveNoDecision, ...unansweredFields() }
       return
     }
     const first = !judgeStallAt
     if (first) {
       judgeStallAt = now
       lastJudgeReport = now
-      alertStall(ageSec)
+      alertStall(now, unansweredMs, streakMs)
     } else if (now - lastJudgeReport < judgeStallReportMs) return
     const s = judgeState()
-    const detail = `no answer for ${Math.round(unansweredMs / 60_000)} min on ${unanswered} eval(s) the judge owes`
+    const alarmByStreak = streakMs > unansweredMs
+    const alarmByAnswer = unansweredMs <= judgeStallMs && !alarmByStreak
+    const detail = unansweredMs > judgeStallMs
+      ? `no answer for ${Math.round(unansweredMs / 60_000)} min on ${unanswered} eval(s) the judge owes`
+      : alarmByStreak
+        ? `${s.consecutiveNoDecision} run(s) ended with no decision for ${Math.round(streakMs / 60_000)} min`
+        : `no judgement answered for ${Math.round(answerMs / 60_000)} min (last one ${lastAnswerKind}), on ${unanswered} eval(s) the judge owes`
     log.line('error', 'judge.stalled', {
       ageSec, thresholdSec: Math.round(judgeStallMs / 1000), detail,
       unansweredSec: Math.round(unansweredMs / 1000), unanswered,
+      lastAnswerSec: Math.round(answerMs / 1000), lastAnswerKind,
       prompts: s.prompts, runs: s.runs, settled: s.settled, queued: s.queued,
+      noDecision: s.noDecision, consecutiveNoDecision, streakSec: Math.round(streakMs / 1000),
       session: s.session, ready: s.ready, wedged: s.wedged,
       evaluating: repos.threads.active().filter(t => t.evaluating).length, running: executor.running, cap: executor.capacity,
     })
     lastJudgeReport = now
     judgeHealth = { state: 'error', detail, at: new Date(now).toISOString(), lastDecisionAgeSec: ageSec,
       deliveriesSinceDecision, prompts: s.prompts, runs: s.runs, settled: s.settled, session: s.session, wedged: s.wedged,
-      paneFallbacks, ...unansweredFields() }
+      noDecision: s.noDecision, consecutiveNoDecision, paneFallbacks, ...unansweredFields() }
     // Recover before waking a person: the reaped session's evals go back, and a session that answers is opened.
     if (first) {
-      if (judge) reapJudge(`no answer for ${Math.round(unansweredMs / 60_000)} min on ${unanswered} eval(s)`)
+      const reason = alarmByAnswer
+        ? `no judgement answered for ${Math.round(answerMs / 60_000)} min on ${unanswered} eval(s)`
+        : `no answer for ${Math.round(unansweredMs / 60_000)} min on ${unanswered} eval(s)`
+      if (judge) reapJudge(reason)
       reopenJudge(detail)
     }
   }
@@ -2927,6 +3268,8 @@ export interface SweepPressure {
   merged?: (ticketId: string) => boolean
   /** Per-ticket scratch (`<ticket>/.tmp`) cap in bytes; 0 switches the cap pass off. */
   scratchCapBytes?: number
+  /** Work-directory mtime, `undefined` when the janitor deleted it mid-sweep; injectable so a test can race it. */
+  mtimeOf?: (path: string) => number | undefined
 }
 
 /** Per-ticket scratch cap. One live ticket's `.tmp` held 17 GB, three quarters of the box's floor (2026-11-28). */
@@ -3188,16 +3531,20 @@ export async function sweepWorktrees(root: string, open: ReadonlySet<string> | (
   names = names.filter(name => !report.straysRemoved.includes(name))
   const lent = lenders(root, dirs)
   const borrowedFrom = (name: string): boolean => { if (!lent.has(name)) return false; report.lent++; return true }
+  const mtimeOf = pressure.mtimeOf ?? mtimeIfPresent
   const settled = dirs
     .filter(name => !isOpen(name))
-    .map(name => ({ name, at: statSync(join(root, name)).mtimeMs }))
+    .map(name => ({ name, at: mtimeOf(join(root, name)) }))
+    .filter((e): e is { name: string, at: number } => e.at !== undefined)
     .sort((a, b) => b.at - a.at)
   for (const [index, entry] of settled.entries()) {
     const dir = join(root, entry.name)
     const checkouts = checkoutsIn(dir)
     if (index < keep) { if (checkouts.length) report.checkouts++; continue }
     if (!checkouts.length) {
-      if (readdirSync(dir).length === 0) report.empty++; else report.bare++
+      const contents = contentsIfPresent(dir)
+      if (contents === undefined) continue // gone beside the sweep: nothing to count, nothing to delete
+      if (contents.length === 0) report.empty++; else report.bare++
     }
     const mergedPull = pressure.merged?.(entry.name) === true
     if (await holdsWork(checkouts, pressure.pushed, dir, mergedPull)) { report.keptWork++; report.keptWorkIds.push(entry.name); continue }
@@ -3287,6 +3634,16 @@ export async function sweepWorktrees(root: string, open: ReadonlySet<string> | (
 
 function safeMtime(path: string): number {
   try { return statSync(path).mtimeMs } catch { return 0 }
+}
+
+/** Its mtime, or `undefined` when the path cannot be statted: a directory the janitor just took is skipped, not fatal. */
+function mtimeIfPresent(path: string): number | undefined {
+  try { return statSync(path).mtimeMs } catch { return undefined }
+}
+
+/** Its entries, or `undefined` when the directory cannot be read: the janitor took it after this pass listed it — the ENOENT that ended a low-disk pass on 2026-12-10 (agent-inbox#1618). */
+function contentsIfPresent(dir: string): string[] | undefined {
+  try { return readdirSync(dir) } catch { return undefined }
 }
 
 /** `du -sk`: a 30 GB tree in milliseconds; a vanished or unreadable dir counts as free, so it is never the reason to delete a neighbour. */
@@ -3450,6 +3807,9 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const workerQuietMinutes = positiveNumber('PI_SUPERAGENT_WORKER_QUIET_MINUTES', env.PI_SUPERAGENT_WORKER_QUIET_MINUTES)
   const workerLeaseMinutes = zeroableNumber('PI_SUPERAGENT_WORKER_LEASE_MINUTES', env.PI_SUPERAGENT_WORKER_LEASE_MINUTES)
   const deadlineHours = positiveNumber('PI_SUPERAGENT_WORKER_DEADLINE_HOURS', env.PI_SUPERAGENT_WORKER_DEADLINE_HOURS)
+  const deadlineRepeatMinutes = positiveNumber('PI_SUPERAGENT_WORKER_DEADLINE_REPEAT_MINUTES', env.PI_SUPERAGENT_WORKER_DEADLINE_REPEAT_MINUTES)
+  const stallMinutes = zeroableNumber('PI_SUPERAGENT_WORKER_STALL_MINUTES', env.PI_SUPERAGENT_WORKER_STALL_MINUTES)
+  const stallReportMinutes = positiveNumber('PI_SUPERAGENT_WORKER_STALL_REPORT_MINUTES', env.PI_SUPERAGENT_WORKER_STALL_REPORT_MINUTES)
   const idleParkMinutes = positiveNumber('PI_SUPERAGENT_WORKER_IDLE_PARK_MINUTES', env.PI_SUPERAGENT_WORKER_IDLE_PARK_MINUTES)
   const wakeDefaultHours = positiveNumber('PI_SUPERAGENT_WAKE_DEFAULT_HOURS', env.PI_SUPERAGENT_WAKE_DEFAULT_HOURS)
   const spinTurns = positiveNumber('PI_SUPERAGENT_WORKER_SPIN_TURNS', env.PI_SUPERAGENT_WORKER_SPIN_TURNS)
@@ -3457,10 +3817,15 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const freshnessHours = positiveNumber('PI_SUPERAGENT_FRESHNESS_REDISPATCH_HOURS', env.PI_SUPERAGENT_FRESHNESS_REDISPATCH_HOURS)
   const regrantCap = positiveNumber('PI_SUPERAGENT_REGRANT_CAP', env.PI_SUPERAGENT_REGRANT_CAP)
   const sweepEvalBound = positiveNumber('PI_SUPERAGENT_SWEEP_EVAL_BOUND', env.PI_SUPERAGENT_SWEEP_EVAL_BOUND)
+  const sweepReevalMinutes = zeroableNumber('PI_SUPERAGENT_SWEEP_REEVAL_MINUTES', env.PI_SUPERAGENT_SWEEP_REEVAL_MINUTES)
   const priorityRegrantCap = positiveNumber('PI_SUPERAGENT_PRIORITY_REGRANT_CAP', env.PI_SUPERAGENT_PRIORITY_REGRANT_CAP)
   const regrantJudgeBacklog = positiveNumber('PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG', env.PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG)
   const workerMemoryGb = positiveNumber('PI_SUPERAGENT_WORKER_MEMORY_GB', env.PI_SUPERAGENT_WORKER_MEMORY_GB)
   const judgeReadyMs = positiveNumber('PI_SUPERAGENT_JUDGE_READY_MS', env.PI_SUPERAGENT_JUDGE_READY_MS)
+  const judgeExtensions = (env.PI_SUPERAGENT_JUDGE_EXTENSIONS ?? '').split(',').map(s => s.trim()).filter(Boolean)
+  const judgeRetries = zeroableNumber('PI_SUPERAGENT_JUDGE_RETRIES', env.PI_SUPERAGENT_JUDGE_RETRIES)
+  const judgeSettleGraceMs = positiveNumber('PI_SUPERAGENT_JUDGE_SETTLE_GRACE_MS', env.PI_SUPERAGENT_JUDGE_SETTLE_GRACE_MS)
+  const judgeRetryDelayMs = positiveNumber('PI_SUPERAGENT_JUDGE_RETRY_DELAY_MS', env.PI_SUPERAGENT_JUDGE_RETRY_DELAY_MS)
   const judgeStallMs = positiveNumber('PI_SUPERAGENT_JUDGE_STALL_MS', env.PI_SUPERAGENT_JUDGE_STALL_MS)
   const judgeStallReportMs = positiveNumber('PI_SUPERAGENT_JUDGE_STALL_REPORT_MS', env.PI_SUPERAGENT_JUDGE_STALL_REPORT_MS)
   const alertIssue = positiveNumber('PI_SUPERAGENT_ALERT_ISSUE', env.PI_SUPERAGENT_ALERT_ISSUE)
@@ -3493,18 +3858,25 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(claimsFile ? { claimsFile } : {}),
     ...(workerStartMs ? { workerStartMs } : {}),
     ...(judgeReadyMs === undefined ? {} : { judgeReadyMs }),
+    ...(judgeRetries === undefined ? {} : { judgeRetries }),
+    ...(judgeSettleGraceMs === undefined ? {} : { judgeSettleGraceMs }),
+    ...(judgeRetryDelayMs === undefined ? {} : { judgeRetryDelayMs }),
     ...(judgeStallMs === undefined ? {} : { judgeStallMs }),
     ...(judgeStallReportMs === undefined ? {} : { judgeStallReportMs }),
     ...(alertIssue === undefined ? {} : { alertIssue: Math.floor(alertIssue) }),
     ...(workerQuietMinutes === undefined ? {} : { workerQuietMinutes }),
     ...(workerLeaseMinutes === undefined ? {} : { workerLeaseMinutes }),
     ...(deadlineHours === undefined ? {} : { workerDeadlineHours: deadlineHours }),
+    ...(deadlineRepeatMinutes === undefined ? {} : { workerDeadlineRepeatMinutes: deadlineRepeatMinutes }),
+    ...(stallMinutes === undefined ? {} : { workerStallMinutes: stallMinutes }),
+    ...(stallReportMinutes === undefined ? {} : { workerStallReportMinutes: stallReportMinutes }),
     ...(idleParkMinutes === undefined ? {} : { workerIdleParkMinutes: idleParkMinutes }),
     ...(wakeDefaultHours === undefined ? {} : { wakeDefaultHours }),
     ...(spinTurns === undefined ? {} : { workerSpinTurns: Math.floor(spinTurns) }),
     ...(reportCap === undefined ? {} : { reportCap: Math.floor(reportCap) }),
     ...(regrantCap === undefined ? {} : { regrantCap: Math.floor(regrantCap) }),
     ...(sweepEvalBound === undefined ? {} : { sweepEvalBound: Math.floor(sweepEvalBound) }),
+    ...(sweepReevalMinutes === undefined ? {} : { sweepReevalMinutes }),
     ...(priorityRegrantCap === undefined ? {} : { priorityRegrantCap: Math.floor(priorityRegrantCap) }),
     ...(regrantJudgeBacklog === undefined ? {} : { regrantJudgeBacklog: Math.floor(regrantJudgeBacklog) }),
     workerLimits: {
@@ -3520,12 +3892,14 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(env.PI_SUPERAGENT_PREPARE ? { prepare: env.PI_SUPERAGENT_PREPARE } : {}),
     ...(env.PI_SUPERAGENT_BLOCKED ? { blockedCommands: env.PI_SUPERAGENT_BLOCKED.split(',').map(s => s.trim()).filter(Boolean) } : {}),
     ...(env.PI_SUPERAGENT_ALLOW_DELEGATION === '1' ? { allowDelegation: true } : {}),
+    ...(Number(env.PI_SUPERAGENT_PAID_MODEL_LIMIT_USD) > 0 ? { paidModelLimitUsd: Number(env.PI_SUPERAGENT_PAID_MODEL_LIMIT_USD) } : {}),
     ...(env.PI_SUPERAGENT_SDK_PATH ? { sdkPath: env.PI_SUPERAGENT_SDK_PATH } : {}),
     // Workers always run in herdr tabs; the in-process path is for tests.
     workers: 'herdr',
     ...(env.PI_SUPERAGENT_HERDR_BIN ? { herdrBin: env.PI_SUPERAGENT_HERDR_BIN } : {}),
     ...(env.PI_SUPERAGENT_HERDR_WORKSPACE ? { herdrWorkspace: env.PI_SUPERAGENT_HERDR_WORKSPACE } : {}),
     ...(env.PI_SUPERAGENT_JUDGE_THINKING ? { judgeThinking: env.PI_SUPERAGENT_JUDGE_THINKING } : {}),
+    ...(judgeExtensions.length ? { judgeExtensions } : {}),
     // githubSelf has no default: when the operator and the agent share an account, the reply marker
     // identifies the agent, and naming the shared account here would drop every comment the operator writes.
     ...(env.PI_SUPERAGENT_GITHUB_REPO ? { githubRepo: env.PI_SUPERAGENT_GITHUB_REPO } : {}),

@@ -32,6 +32,17 @@ export class HerdrError extends Error {
   constructor(readonly code: string, message: string) { super(message) }
 }
 
+/**
+ * The herdr agent the router runs under, and the name no launch may take: an eval worker's pane wore it and
+ * the router's bare-name start check refused to start the router for 20 minutes (agent-inbox#1451).
+ */
+export const routerAgentName = (env: NodeJS.ProcessEnv = process.env): string =>
+  (env.PI_SUPERAGENT_SESSION ?? 'superagent').trim().toLowerCase() || 'superagent'
+
+/** Does this name claim the router's seat? herdr keeps names lowercased, so the compare has to. */
+export const claimsRouterAgentName = (name: string, routerName = routerAgentName()): boolean =>
+  name.trim().toLowerCase() === routerName.trim().toLowerCase()
+
 export function herdrCli(bin = 'herdr', timeoutMs = 60_000): Herdr {
   // Every call is time-limited: launches run one at a time, so a herdr that stops answering held every launch
   // behind it, for good.
@@ -87,6 +98,12 @@ export function herdrCli(bin = 'herdr', timeoutMs = 60_000): Herdr {
     },
     async paneRun(paneId, command) { await call(['pane', 'run', paneId, command]) },
     async agentStart(o) {
+      // The only door to `herdr agent start`, so the guard is on the door and every launch path inherits it.
+      if (claimsRouterAgentName(o.name)) {
+        throw new HerdrError('router_agent_name',
+          `herdr agent start: "${o.name}" is the router's own agent name (PI_SUPERAGENT_SESSION). A pane under it`
+          + ' blocks the router, so no worker may be launched under it.')
+      }
       const r = await call(['agent', 'start', o.name, '--kind', o.kind, '--pane', o.pane, '--timeout', String(o.timeoutMs), '--', ...o.args],
         o.timeoutMs + 30_000)
       return (r as { agent: AgentInfo }).agent

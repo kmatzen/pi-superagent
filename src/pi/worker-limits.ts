@@ -18,6 +18,9 @@ export interface WorkerLimitSettings {
 }
 
 export const SCOPE_SLICE = 'pi-superagent.slice'
+/** The prefix names a worker's scope, and the blocked-turn probe reads that scope to find the run's children. */
+export const SCOPE_PREFIX = 'pi-superagent-worker-'
+export const scopeUnit = (sessionId: string): string => `${SCOPE_PREFIX}${sessionId}.scope`
 const GiB = 1024 ** 3
 
 export interface GroupLimits {
@@ -79,7 +82,7 @@ export function shimScript(limits: WorkerLimits): string {
     'self=$(cd "$(dirname "$0")" && pwd)',
     'real=$(PATH=$(printf %s "$PATH" | tr ":" "\\n" | grep -vxF "$self" | paste -sd: -) command -v pi) \\',
     '  || { echo "pi-superagent: no pi on PATH outside $self" >&2; exit 127; }',
-    'unit="pi-superagent-worker-$(basename "${PI_SUPERAGENT_WORKER_DIR:-$$}")"',
+    'unit="' + SCOPE_PREFIX + '$(basename "${PI_SUPERAGENT_WORKER_DIR:-$$}")"',
     `exec env XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope --quiet --collect --slice=${SCOPE_SLICE} --unit="$unit" \\`,
     `  -p MemoryMax=${limits.memoryMaxBytes} -p MemorySwapMax=0 -p OOMPolicy=continue \\`,
     `  -p TasksMax=${limits.tasksMax} -p CPUQuota=${limits.cpuPercent}% \\`,
@@ -107,7 +110,7 @@ export function scopesWork(run: typeof execFileSync = execFileSync): boolean {
 export function stopWorkerScope(sessionId: string, run: typeof execFileSync = execFileSync): void {
   if (process.platform !== 'linux' || typeof process.getuid !== 'function') return
   try {
-    run('systemctl', ['--user', 'stop', `pi-superagent-worker-${sessionId}.scope`], {
+    run('systemctl', ['--user', 'stop', scopeUnit(sessionId)], {
       env: { ...process.env, XDG_RUNTIME_DIR: `/run/user/${process.getuid()}` }, stdio: 'ignore', timeout: 15_000,
     })
   } catch { /* no such scope */ }

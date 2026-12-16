@@ -4,6 +4,10 @@ import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { execFile, execFileSync } from 'node:child_process'
 import { checkoutDirs, describeCredentials, findEmbeddedGitCredentials } from './git-credentials.ts'
+import {
+  appendLedger, authorizeDelegation, checkFleetSpend, ledgerPath, PAID_CAPABLE_TOOLS, paidAsk, readLedger,
+  spendCapOf, type PaidGrant,
+} from './delegation.ts'
 
 export interface WorkspaceRequest {
   root: string
@@ -59,9 +63,28 @@ export function prepareWorkspace(request: WorkspaceRequest): PreparedWorkspace {
 
 const run = promisify(execFile)
 
+/**
+ * git consults the host section's helpers on a fetch and sends them no `path=`, so an owner-prefixed section in
+ * global config (`credential.https://github.com/<owner>/.helper`) is never consulted — measured with GIT_TRACE on
+ * git 2.55 (macOS) and 2.43 (Linux). The clone is where the repository is known, so its local host section is where
+ * the owner's token belongs; without it every push from a personal-repo ticket takes the gh login and the worker
+ * reports a patch for a person to push (agent-inbox#1506).
+ */
+export function routeOwnerCredential(dir: string, repo: string, helper: string | undefined): void {
+  const owner = repo.split('/')[0]
+  // git config writes to the repo it finds by walking up: a non-clone workspace wrote this into an ancestor's config, and exits 128 with none.
+  if (!owner || !helper || !existsSync(helper) || !existsSync(join(dir, '.git'))) return
+  // The empty value is git's clear sentinel: it drops the inherited gh login; --replace-all because the key is a multivar, and a resume's plain `config key ''` dies at rc=5.
+  execFileSync('git', ['-C', dir, 'config', '--replace-all', 'credential.https://github.com.helper', ''], { stdio: 'ignore' })
+  execFileSync('git', ['-C', dir, 'config', '--add', 'credential.https://github.com.helper', `!${helper} ${owner}`], { stdio: 'ignore' })
+}
+
 /** Publish only a complete checkout. Resumed workers keep their branch, edits and any legacy workspace. */
-export async function checkoutRepository(workspace: PreparedWorkspace, repo: string, ticketId: string) {
-  if (readdirSync(workspace.dir).length) return
+export async function checkoutRepository(workspace: PreparedWorkspace, repo: string, ticketId: string, credentialHelper?: string) {
+  if (readdirSync(workspace.dir).length) {
+    routeOwnerCredential(workspace.dir, repo, credentialHelper)
+    return
+  }
   // An enterprise-managed account name carries an underscore: the watched board's own account is one, and a
   // stricter owner pattern refused to clone it, so no worker could start.
   const [owner, name] = repo.split('/')
@@ -79,6 +102,7 @@ export async function checkoutRepository(workspace: PreparedWorkspace, repo: str
     if (leaked.length) {
       throw new WorkspaceError('git-credential-in-url', `refusing to hand ${repo} to ${ticketId}: the clone's git config carries a credential`, describeCredentials(stage, leaked))
     }
+    routeOwnerCredential(stage, repo, credentialHelper)
     renameSync(stage, workspace.dir)
   } catch (error) {
     // A guard's refusal is its own reason: wrapping it in `prepare-failed` hides the credential from the log.
@@ -123,6 +147,16 @@ const writable = (dir: string): boolean => {
   try { mkdirSync(dir, { recursive: true, mode: 0o700 }); return existsSync(dir) } catch { return false }
 }
 
+/** A paid model costs the operator money, and a label on the ask is what buys it, for one ask and one ceiling. */
+export interface PaidModelPolicy {
+  grants: readonly PaidGrant[]
+  stateDir: string
+  ticket: string
+  at?: () => string
+  /** `PI_SUPERAGENT_PAID_MODEL_LIMIT_USD`. */
+  spendCapUsd?: number
+}
+
 /**
  * The part of the worker's boundary pi can enforce: a tool call is allowed, or refused with a reason.
  * A PATH shim cannot reach a worker's shell through the SDK today, so the rule lives at the tool call,
@@ -132,6 +166,9 @@ export interface ToolCallPolicy {
   blocked: readonly string[]
   workspace: string
   allowDelegation?: boolean
+  paidModel?: PaidModelPolicy
+  /** Paid delegations this session has been granted; a restart re-reads the ceiling from the ledger, not here. */
+  paidModelSpend?: number
 }
 
 export type ToolCall = { toolName: string; args: Record<string, unknown> }
@@ -166,9 +203,48 @@ export function longWait(command: string): string | undefined {
   return undefined
 }
 
+/** A bundle was how a worker handed over work no GitHub ever received, and the box deleted it (agent-inbox#1504). */
+export function bundleWrite(command: string): string | undefined {
+  if (!/\bgit\b[^\n;|&]*\bbundle\s+create\b/.test(command)) return undefined
+  return 'a git bundle is not how work leaves this box: push the branch, forking the repository if its upstream will '
+    + 'not take your push, and report the pull request. When nothing you can push to exists, report blocked naming the '
+    + 'grant you lack. The router publishes a branch you commit here, so a bundle buys nothing (agent-inbox#1504).'
+}
+
 export function decideToolCall(call: ToolCall, policy: ToolCallPolicy): { deny: string } | undefined {
   if (!policy.allowDelegation && DELEGATION_TOOLS.includes(call.toolName)) {
     return { deny: `${call.toolName} is closed to a ticket worker: work outside this session has no mandate, no workspace bound, and no report` }
+  }
+  if (PAID_CAPABLE_TOOLS.includes(call.toolName)) {
+    const paid = paidAsk(call.toolName, call.args)
+    // Fail-closed: a paid model on a ticket with no grant policy is refused, not assumed to have meant a free one.
+    if (!paid.paid) return undefined
+    const grant = policy.paidModel
+    if (!grant) {
+      return { deny: `no paid delegation is authorised on this ticket, and ${call.toolName} names a paid model: ${paid.problem ?? 'the money it costs is undeclared'}` }
+    }
+    const cap = spendCapOf(grant.spendCapUsd)
+    const at = (grant.at ?? (() => new Date().toISOString()))()
+    if (paid.problem) {
+      return { deny: `refused, fail-closed: ${call.toolName} names a paid model the cap cannot bound — ${paid.problem}` }
+    }
+    const ledger = readLedger(grant.stateDir)
+    const ask = paid.ask!
+    const spend = checkFleetSpend(ledger.events, ask.estUsd, at, cap)
+    if (!spend.allow && spend.reason) return { deny: spend.reason }
+    const decision = authorizeDelegation({
+      grants: grant.grants, events: ledger.events, ask, ticket: grant.ticket, tool: call.toolName, at,
+      spendCapUsd: cap, ...(ledger.unreadable ? { unreadableLedger: ledger.unreadable } : {}),
+    })
+    if (!decision.allow && decision.reason) return { deny: decision.reason }
+    // Charged before the child runs, so a child killed mid-run has spent its money; an unwritable ledger refuses.
+    try {
+      appendLedger(decision.charged!, grant.stateDir)
+    } catch (error) {
+      return { deny: `refused: the paid-delegation ledger at ${ledgerPath(grant.stateDir)} cannot be written, and the cap is enforced against it — ${(error as Error).message}` }
+    }
+    policy.paidModelSpend = (policy.paidModelSpend ?? 0) + ask.estUsd
+    return undefined
   }
   if (call.toolName === 'bash') {
     const command = String(call.args.command ?? '')
@@ -178,7 +254,9 @@ export function decideToolCall(call: ToolCall, policy: ToolCallPolicy): { deny: 
       if (re.test(command)) return { deny: `${name} is blocked for ticket workers; the operator's identity is not yours to use` }
     }
     const wait = longWait(command)
-    return wait ? { deny: wait } : undefined
+    if (wait) return { deny: wait }
+    const bundle = bundleWrite(command)
+    return bundle ? { deny: bundle } : undefined
   }
   if (call.toolName === 'edit' || call.toolName === 'write') {
     const path = String(call.args.path ?? '')

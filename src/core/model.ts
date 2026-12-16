@@ -60,6 +60,7 @@ export interface TriggerDisposition {
   acked?: string[]
   /** Intake dropped it as a restatement of an ask this Thread's last Decision answered; `of` names that Decision. */
   repeat?: { of: string; kind: DecisionKind }
+  cascade?: CascadeRecord
   at: string
 }
 /**
@@ -69,6 +70,18 @@ export interface TriggerDisposition {
  */
 export const askSignature = (trigger: Pick<Trigger, 'threads' | 'actor' | 'human' | 'text'>): string =>
   key(threadKey(trigger.threads[0]!), trigger.actor.id, String(trigger.human), trigger.text)
+
+/** The ask minus its Thread — the key that sees one payload arriving on many Threads, which `askSignature` cannot. */
+export const payloadSignature = (trigger: Pick<Trigger, 'actor' | 'human' | 'text'>): string =>
+  key(trigger.actor.id, String(trigger.human), trigger.text)
+
+export interface CascadeRecord {
+  rule: 'cascadeDependency'
+  /** The Thread whose Decision already answered this exact payload. */
+  trigger: string
+  decisionId: string
+  at: string
+}
 
 /** What deciding a follow-up's owners reads: the stored tickets, Threads and dispositions, as the Store and the core keep them. */
 export interface FollowupRecords {
@@ -203,6 +216,10 @@ export interface Thread {
    * against. A Decision the judge never saw (`unavailable`) clears it, so an ask the queue never delivered is judged again.
    */
   decided?: { at: string; evalId: string; decisionId: string; kind: DecisionKind; signatures: string[] }
+  /** The {@link payloadSignature}s ever delivered here, newest last; what a sibling's copy is matched against. */
+  payloads?: string[]
+  cascades?: { day: string; used: number }
+  cascaded?: CascadeRecord
   /**
    * Source-native attributes needed by channels or readers (for example a Feishu thread id). Its Source may also describe
    * the thread for people: `label`, a display name, and `facts`, a {@link ThreadFacts} map.
@@ -308,7 +325,7 @@ export type TicketEndBy = 'executor' | 'human' | 'router'
  * (`Tickets.wake`). Measured 2026-11-10: with only `human` to record, the closure stop shut every door the
  * notices promised, and a reopened issue with a fresh reply in it answered nothing.
  */
-export type TicketStopKind = 'operator' | 'loop' | 'conversation'
+export type TicketStopKind = 'operator' | 'loop' | 'conversation' | 'duplicate'
 /** How a ticket ended: with its result, with its pull request merged or closed unmerged, with nothing to do, or stopped by a person. */
 export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'stopped'
 /** A question for a person; `triggerId` is the human message that raised it, whose conversation it goes back to. */
@@ -359,16 +376,12 @@ export interface Execution { name: string; directory: string; assignment: string
 
 /** Whether a ticket is open: it has not ended. */
 export const liveTicket = (ticket: Pick<Ticket, 'ended'>): boolean => !ticket.ended
-/**
- * Whether this ended ticket was stopped by an act that withdrew the Mandate: any stop but the conversation one,
- * which ended the thread, not the work (a person's message there resumes the ticket). One predicate is every
- * door — intake's resume rule, `wake`, `attachable`, and the owner rule that keeps a reached message out of
- * Eval — and it reads the same facts the formal model's I1 does (`state = "stopped" /\
- * stopKind # "conversation"`): the `by` field records whose act it was, never whether the door is open. Stops
- * recorded before `kind` existed carry no kind and read as withdrawn, which is what they were.
- */
+export const stoppedAsDuplicate = (ticket: Pick<Ticket, 'ended'>): boolean =>
+  ticket.ended?.outcome === 'stopped' && (ticket.ended.kind === 'duplicate' || Boolean(ticket.ended.reason?.startsWith('duplicate live ticket on the same thread')))
 export const mandateWithdrawn = (ticket: Pick<Ticket, 'ended'>): boolean =>
   ticket.ended?.outcome === 'stopped' && ticket.ended.kind !== 'conversation'
+export const threadMandateWithdrawn = (ticket: Pick<Ticket, 'ended'>): boolean =>
+  mandateWithdrawn(ticket) && !stoppedAsDuplicate(ticket)
 /** How a ticket ended. */
 export const ticketOutcome = (ticket: Pick<Ticket, 'ended'>): TicketOutcome | undefined => ticket.ended?.outcome
 export const runningAssignment = (ticket: Ticket): Assignment | undefined => ticket.assignments.find(assignment => assignment.state === 'running')

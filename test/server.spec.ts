@@ -193,6 +193,35 @@ describe('the panel and the API', () => {
     f.running.stop()
   })
 
+  it('the operator retries a stalled ticket, and only a stalled one', async () => {
+    // pi-superagent#234: `retryTicket` was in core and was the right lever for a hung worker, and the panel offered
+    // only stop — which ends the ticket and withdraws its mandate, so the sanctioned answer destroyed the ticket.
+    const f = await boot(true)
+    const [open] = (await f.api('/api/tickets', '1')).json() as unknown as Array<{ id: string }>
+    const retry = (body: unknown, token = panelSecret(f.dir)) => fetch(`http://127.0.0.1:${f.port}/api/tickets/${open!.id}/retry`, {
+      method: 'POST', headers: { host: `127.0.0.1:${f.port}`, 'x-superagent-request': '1', 'x-superagent-token': token, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    const early = await retry({})
+    expect(early.status, 'a worker that is doing its job is not retried out of its slot').toBe(409)
+    expect(String((await early.json() as { error?: string }).error)).toContain('Only an open ticket can be retried')
+    f.report()!.execute('r1', { state: 'blocked', summary: 'the builder has no prover', question: 'install lean 4?' })
+    await new Promise(r => setTimeout(r, 30))
+    const res = await retry({ reason: 'the worker hung inside one command' })
+    expect(res.status).toBe(200)
+    expect((await res.json() as { retried?: string }).retried, 'the route answers with the ticket it moved').toBe(open!.id)
+    const t = (await f.api(`/api/ticket?id=${open!.id}`, '1')).json() as { ended?: unknown; assignments: Array<{ endedReason?: string }> }
+    expect(t.ended, 'retry keeps the ticket: it is stop that ends it').toBeUndefined()
+    expect(t.assignments.at(-2)!.endedReason, 'the stalled assignment ended as retried').toBe('retried')
+    await new Promise(r => setTimeout(r, 60))
+    expect(f.running.workers().map(w => w.ticketId), 'a fresh worker runs the same ticket').toEqual([open!.id])
+    const missing = await fetch(`http://127.0.0.1:${f.port}/api/tickets/nope/retry`, { method: 'POST', headers: { host: `127.0.0.1:${f.port}`, 'x-superagent-request': '1', 'x-superagent-token': panelSecret(f.dir) } })
+    expect(missing.status).toBe(404)
+    const noToken = await retry({}, 'wrong')
+    expect(noToken.status, 'a POST needs the panel secret, like stop').toBe(403)
+    f.running.stop()
+  })
+
   it('the operator ends the wait on a pull request nobody can close, named any way they have it on screen', async () => {
     // The fork's duplicate stays open forever: GitHub answers "read-only" to a close there, so no poll will ever free the ticket.
     const f = await boot(true)
@@ -383,7 +412,7 @@ describe('the panel worker screen', () => {
 
   it('links the worker screen from every open ticket', async () => {
     const ticket = {
-      id: 't1', title: 'Do the thing', channels: [{ source: 'github', thread: 'o/r#7' }], assignments: [],
+      id: 't1', title: 'Do the thing', channels: [{ source: 'github', thread: 'o/r#7' }], assignments: [], inputs: [],
     } as never
     const s = await serve(source({ repos: { tickets: { list: () => [ticket], get: () => ticket }, threads: { list: () => [] }, decisions: { byThread: () => [] }, triggersOfThread: () => [], triggers: { disposition: () => undefined }, edges: { list: () => [] }, kv: { get: () => undefined, set: () => {} } } }))
     const page = await (await fetch(`http://127.0.0.1:${s.port}/`, { headers: { host: '127.0.0.1' } })).text()
@@ -430,8 +459,9 @@ describe('the panel behind a reverse proxy', () => {
 })
 
 describe('what the panel says a person is needed for', () => {
+  // `inputs` is part of every ticket the domain writes, and the panel's retry lever reads it (core `canRetry`).
   const ticket = (summary: string, question: string) => ({
-    id: 't1', title: 'Fix the mirror', channels: [{ source: 'github', thread: 'o/r#924' }],
+    id: 't1', title: 'Fix the mirror', channels: [{ source: 'github', thread: 'o/r#924' }], inputs: [],
     assignments: [{ state: 'running', report: { state: 'blocked', summary, question, at: new Date().toISOString() } }],
     attention: { question },
   }) as never
@@ -459,23 +489,61 @@ describe('what the panel says a person is needed for', () => {
     expect(html).toContain('/worker?ticket=t9')
     expect(html.match(/\/worker\?ticket=/g)?.length ?? 0).toBeGreaterThan(0)
     await s.close()
+    // A run the lease took off the lane is not "parked": the operator who reads that word sees an idle worker
+    // and stops looking, while the run is hung mid-command (#234).
+    const leasedPanel = await serve(source({ workers: () => [{ ticketId: 't9', sessionId: 's9', workspace: '/work/t9', startedAt: 'x', lastEventAt: 'y', events: 4, quietSeconds: 12, ageSeconds: 60, watch: 'o/r#9', busy: false, leased: true }] }))
+    const leasedHtml = await (await fetch(`http://127.0.0.1:${leasedPanel.port}/`, { headers: { host: '127.0.0.1' } })).text()
+    expect(leasedHtml).toContain('leased (slot freed)')
+    expect(leasedHtml, 'and not the word that tells the operator to look away').not.toContain('>parked<')
+    await leasedPanel.close()
     const ask = await page(ticket('the prover is missing', 'install Lean?'))
     expect(ask).toContain('/worker?ticket=t1')
   })
 })
 
 describe('what the panel offers for a ticket it says needs a person', () => {
-  it('links the thread and gives one-click stop', async () => {
+  it('links the thread and gives one-click retry beside stop', async () => {
     const t = {
-      id: 't7', title: 'Resolve merge conflict', channels: [{ source: 'github', thread: 'o/r#2249', address: { repo: 'o/r', issue: '2249' } }],
+      id: 't7', title: 'Resolve merge conflict', channels: [{ source: 'github', thread: 'o/r#2249', address: { repo: 'o/r', issue: '2249' } }], inputs: [],
       assignments: [{ state: 'running', report: { state: 'blocked', summary: 'the merge is a wash', question: 'leave it closed?', at: new Date().toISOString() } }],
       attention: { question: 'leave it closed?' },
     } as never
     const s = await serve(source({ repos: { tickets: { list: () => [t], get: () => t }, threads: { list: () => [] }, decisions: { byThread: () => [] }, triggersOfThread: () => [], triggers: { disposition: () => undefined }, edges: { list: () => [] }, kv: { get: () => undefined, set: () => {} } } }))
     const html = await (await fetch(`http://127.0.0.1:${s.port}/`, { headers: { host: '127.0.0.1' } })).text()
     expect(html, 'the ask points at the thread it is about').toContain('github.com/o/r/')
-    expect(html.match(/data-ticket="t7"/g)?.length ?? 0, 'both the ask row and the open row can stop it').toBe(2)
+    // Two rows (the ask and the open-ticket table) x two levers (retry and stop) = four handles on this ticket.
+    expect(html.match(/data-ticket="t7"/g)?.length ?? 0, 'both rows offer both levers').toBe(4)
+    expect(html, 'retry is a button, beside stop, not a sentence telling the operator to curl').toContain('class="retry" data-ticket="t7"')
     expect(html).toContain('/api/tickets/')
+    await s.close()
+  })
+
+  it('says why stop is the last-resort lever, where the operator reads it before clicking', async () => {
+    const t = {
+      id: 't8', title: 'Fix the mirror', channels: [{ source: 'github', thread: 'o/r#234' }], inputs: [],
+      assignments: [{ state: 'running', report: { state: 'blocked', summary: 'the worker sent no event for 960 minutes in /work/t8', question: 'steer it?', at: new Date().toISOString() } }],
+      attention: { question: 'steer it?' },
+    } as never
+    const s = await serve(source({ repos: { tickets: { list: () => [t], get: () => t }, threads: { list: () => [] }, decisions: { byThread: () => [] }, triggersOfThread: () => [], triggers: { disposition: () => undefined }, edges: { list: () => [] }, kv: { get: () => undefined, set: () => {} } } }))
+    const html = await (await fetch(`http://127.0.0.1:${s.port}/`, { headers: { host: '127.0.0.1' } })).text()
+    expect(html, 'what retry does').toContain('starts a fresh worker on the same workspace')
+    expect(html, 'and that stop is final, in the words a person acts on').toContain('that is final')
+    expect(html).toContain('new work needs a fresh accept')
+    expect(html, 'the confirm dialog says the same before the click lands').toContain('This one is final')
+    await s.close()
+  })
+
+  it('offers retry only where core says the ticket is stalled', async () => {
+    // A ticket on a run, with no blocked report and no failed delivery, is working: the lever must not invite an
+    // operator to recycle a worker out of its slot, and the route refuses it (core `canRetry`).
+    const working = {
+      id: 't9', title: 'Build it', channels: [{ source: 'github', thread: 'o/r#9' }], inputs: [],
+      assignments: [{ state: 'running', report: { state: 'waiting', summary: 'on the build', at: new Date().toISOString() } }],
+    } as never
+    const s = await serve(source({ repos: { tickets: { list: () => [working], get: () => working }, threads: { list: () => [] }, decisions: { byThread: () => [] }, triggersOfThread: () => [], triggers: { disposition: () => undefined }, edges: { list: () => [] }, kv: { get: () => undefined, set: () => {} } } }))
+    const html = await (await fetch(`http://127.0.0.1:${s.port}/`, { headers: { host: '127.0.0.1' } })).text()
+    expect(html).not.toContain('class="retry" data-ticket="t9"')
+    expect(html, 'stop is still there for a ticket on a run').toContain('class="stop" data-ticket="t9"')
     await s.close()
   })
 })

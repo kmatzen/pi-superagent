@@ -66,6 +66,27 @@ describe('the herdr client', () => {
     expect(h.calls()[0]).toBe('agent start sa-gh1-ab12 --kind pi --pane w1:p9 --timeout 120000 -- --session-id abc')
   })
 
+  // agent-inbox#1451: a pane registered under the router's own name made `superagent start` read the router as
+  // already running, and the fleet launched nothing for 20 minutes. This client is the only door to a start.
+  it('refuses to start an agent under the router name, and never asks herdr', async () => {
+    const h = fakeHerdr()
+    const start = (name: string) => herdrCli(h.bin).agentStart({ name, kind: 'pi', pane: 'w1:p9', timeoutMs: 1000, args: [] })
+    await expect(start('superagent')).rejects.toMatchObject({ code: 'router_agent_name' })
+    await expect(start(' SuperAgent ')).rejects.toMatchObject({ code: 'router_agent_name' })
+    expect(h.calls(), 'the refusal lands before herdr, so the name is never claimed').toEqual([])
+    await expect(start('sa-gh1-ab12')).resolves.toMatchObject({ name: 'sa-gh1-ab12' })
+  })
+
+  it('guards the name the deployment gave the router, not only the default one', async () => {
+    const h = fakeHerdr()
+    const start = (name: string) => herdrCli(h.bin).agentStart({ name, kind: 'pi', pane: 'w1:p9', timeoutMs: 1000, args: [] })
+    process.env.PI_SUPERAGENT_SESSION = 'router-main'
+    try {
+      await expect(start('router-main')).rejects.toMatchObject({ code: 'router_agent_name' })
+      await expect(start('superagent')).resolves.toMatchObject({ name: 'superagent' })
+    } finally { delete process.env.PI_SUPERAGENT_SESSION }
+  })
+
   it('an agent herdr does not know is undefined; any other failure is an error with its code', async () => {
     const h = fakeHerdr()
     const herdr = herdrCli(h.bin)

@@ -3,17 +3,45 @@ import { ghCall } from './gh-api.ts'
 import { issuePage, makeJudge, MAX_JUDGE_REFUSALS, piJudge, reportReviewer, type JudgeVerdict } from './report-judge.ts'
 import {appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync} from 'node:fs'
 import { basename, join } from 'node:path'
-import { reportTool } from './report-tool.ts'
+import { reportTool, type AsyncReportTool } from './report-tool.ts'
 import { chainRebaseLockTool } from './stack-tool.ts'
+import {
+  checksState, mergeEvidenceTool, mergeSurfaceProblems, MERGE_SURFACE_READING, MERGE_SURFACE_REFUSED,
+  MERGE_SURFACE_UNREADABLE, pullEvidenceReader, trunkChecksState, CI_STATE, type EvidenceProblem, type GhPull,
+} from './merge-evidence.ts'
 import { openRebaseLocks } from './stack.ts'
-import { guardExtension } from './workspace.ts'
+import { guardExtension, type ToolCallPolicy } from './workspace.ts'
+import { parsePaidModelLabels } from './delegation.ts'
+import { declaredChildShape, declaredCostUsd, paidGuard } from './paid-lane.ts'
+import { COST_FIELD } from './delegation.ts'
 import { NOT_ENGLISH, nonEnglish, publishedText } from './english.ts'
 import { PUBLISH_REFUSED, runOnProblems } from './firstpost.ts'
 import { closesBoardIssue, closingRefused } from './closing.ts'
 import { escapeToolResultContent } from './chatml.ts'
 
+/** The worker's guard policy from the launch env; no state dir means no paid policy, which is no grant. */
+export function workerToolPolicy(env: NodeJS.ProcessEnv): ToolCallPolicy {
+  const base: ToolCallPolicy = {
+    blocked: (env.PI_SUPERAGENT_BLOCKED ?? '').split(',').map(s => s.trim()).filter(Boolean),
+    workspace: env.PI_SUPERAGENT_WORKSPACE ?? process.cwd(),
+    allowDelegation: env.PI_SUPERAGENT_ALLOW_DELEGATION === '1',
+  }
+  const stateDir = env.PI_SUPERAGENT_STATE?.trim()
+  if (env.PI_SUPERAGENT_PAID_MODEL !== '1' || !stateDir) return base
+  const limit = Number(env.PI_SUPERAGENT_PAID_MODEL_LIMIT_USD ?? '')
+  return {
+    ...base,
+    paidModel: {
+      grants: parsePaidModelLabels((env.PI_SUPERAGENT_PAID_MODEL_GRANTS ?? '').split(',').map(s => s.trim()).filter(Boolean)),
+      stateDir,
+      ticket: env.PI_SUPERAGENT_TICKET?.trim() || basename(stateDir),
+      ...(Number.isFinite(limit) && limit > 0 ? { spendCapUsd: limit } : {}),
+    },
+  }
+}
+
 export interface WorkerPi {
-  registerTool(tool: ReturnType<typeof reportTool>): void
+  registerTool(tool: ReturnType<typeof reportTool> | AsyncReportTool): void
   on(event: string, handler: (event?: unknown) => unknown): unknown
   sendUserMessage(content: string, options?: { deliverAs?: 'steer' | 'followUp' }): Promise<void> | void
 }
@@ -57,6 +85,21 @@ export const SILENT_NUDGE_FILE = 'zz-self-nudge.json'
 /** Nudges one worker gets for the outcome it forgot; past that, the next silence files the failure. */
 export const MAX_SELF_NUDGES = 2
 
+/** Resumes for a provider-cut call before the watchdog counts the silence as the worker's; exhaustion falls back to the nudge. */
+export const PROVIDER_ABORT_RESUMES = 3
+
+/** Sent in place of the nudge when the provider, not the worker, ended the run. */
+export const PROVIDER_ABORT_RESUME = 'Your last model call was cut short by the provider (a connection abort, not your doing), so your turn ended with no output. '
+  + 'Resume the work you were in the middle of, and call ticket_report when it is done.'
+
+/** Provider-cut assistant message (pi records it as `stopReason: "aborted"`, no content). Not the settle's
+ *  `aborted` flag: that also fires for a person's cancel in the tab, where resuming is the wrong answer, and
+ *  pi's own auto-retry cannot reach this class (pi-ai's `isRetryableAssistantError` accepts only `"error"`). */
+export function providerAbortedMessage(message: unknown): boolean {
+  const m = message as { role?: string; stopReason?: string; content?: unknown } | undefined
+  return m?.role === 'assistant' && m.stopReason === 'aborted'
+}
+
 /** Written when a person types in the worker's tab: the router keeps a freed tab its person is still using. */
 export const PERSON_FILE = 'person.json'
 
@@ -73,7 +116,11 @@ const rolesHeld = (): Set<string> => {
   return (host[ROLES_HELD] ??= new Set<string>())
 }
 
-export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, startGraceMs = START_GRACE_MS, deps: { judge?: (draft: { state: string; summary: string; question?: string | null }) => Promise<JudgeVerdict> } = {}): boolean {
+export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, startGraceMs = START_GRACE_MS, deps: {
+  judge?: (draft: { state: string; summary: string; question?: string | null }) => Promise<JudgeVerdict>
+  /** GitHub as this role speaks it. A test names one that answers from a canned page; production leaves the shell's. */
+  gh?: (args: string[], stdin?: string) => Promise<string>
+} = {}): boolean {
   const dir = env.PI_SUPERAGENT_WORKER_DIR
   if (env.PI_SUPERAGENT_ROLE !== 'worker' || !dir) return false
   // true, not false: this pi is a worker, and the caller must not go on to start a router in it.
@@ -126,26 +173,95 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     const held = heldClaims()
     if (held.length) return { block: true, reason: unwatched(held) }
   })
+  // The merge surface (agent-inbox#1430). The fleet's merge order ends with `arm auto-merge and PROVE the
+  // arming`, and a `ready` report on a ticket whose work merges is where that claim becomes a board fact. It
+  // lived in a prompt, which is a wish: a report reading "auto-merge armed, CI green" over a pull request that
+  // is neither reached the board, and the ticket closed as merged. The merge floor makes it expensive — a stacked
+  // link merged on a base that moved under it lands a diff no CI ever saw together (#1427) — so the claim gets a
+  // source. The three facts are read from GitHub, and the report is held while they are read: the tool_call hook
+  // is synchronous, so this is the report judge's shape, and the worker is told to call again in a moment.
+  let mergeRead: { key: string; settled: boolean; problems: EvidenceProblem[]; failed: boolean } | undefined
+  const mergeGate = (state: string, pullRequests: readonly string[]): { block?: string } => {
+    if (state !== 'ready' || env.PI_SUPERAGENT_MERGE_SURFACE !== 'true' || !pullRequests.length) return {}
+    const key = pullRequests.join(',')
+    if (!mergeRead || mergeRead.key !== key) {
+      mergeRead = { key, settled: false, problems: [], failed: false }
+      mergeSurfaceProblems(pullRequests, pullEvidence.read).then(
+        problems => { if (mergeRead?.key === key) { mergeRead.problems = problems; mergeRead.settled = true } },
+        error => {
+          // A gate whose own read failed must not read as "the merge is proven", and must not pass the claim:
+          // say what failed, and ask again once GitHub answers.
+          append('merge_evidence.jsonl', { verdict: 'gate-unreadable', pulls: key, reason: text(error) })
+          if (mergeRead?.key === key) { mergeRead.failed = true; mergeRead.settled = true }
+        })
+      return { block: MERGE_SURFACE_READING }
+    }
+    if (!mergeRead.settled) return { block: MERGE_SURFACE_READING }
+    if (mergeRead.failed) return { block: MERGE_SURFACE_UNREADABLE(key) }
+    const problems = mergeRead.problems
+    mergeRead = undefined // the verdict is spent: a re-report asks GitHub again, it does not reuse an old read
+    return problems.length ? { block: MERGE_SURFACE_REFUSED(problems) } : {}
+  }
+  pi.on('tool_call', (event?: unknown) => {
+    const call = event as { toolName?: string; input?: Record<string, unknown> }
+    if (call.toolName !== 'ticket_report') return
+    const pulls = Array.isArray(call.input?.pullRequests)
+      ? (call.input!.pullRequests as unknown[]).filter((p): p is string => typeof p === 'string') : []
+    const blocked = mergeGate(String(call.input?.state ?? ''), pulls)
+    if (blocked.block) return { block: true, reason: blocked.block }
+  })
+  
   // The report judge (operator, 2026-12-03: judges, not word counts) reads the issue page as the operator
-  // does and blocks a report that leaves them unable to act. On by default; PI_REPORT_JUDGE=off retires it,
-  // and a judge that cannot run lets the report through with the reason said out loud.
-  // The report judge (operator, 2026-12-03: judges, not word counts) reads the issue page as the operator
-  // reads it and returns a report that leaves them unable to act. On by default; PI_REPORT_JUDGE=off retires
-  // it. The hook is synchronous, so a draft is held while the page is read and the judge answers on the
-  // worker's next call; a judge that cannot run lets the report through.
-  // The report judge (operator, 2026-12-03: judges, not word counts) reads the issue page the way the operator
   // reads it and returns a report that leaves them unable to act. The hook is synchronous, so a draft is held
   // while the page is read; `held` is what keeps a worker that ends its turn mid-hold from losing the report.
   // Every judgement writes a receipt the fleet can count, and the issue number comes from the router: a page
   // read from a number scraped out of the mandate text can be the wrong ticket's page.
-  const gh = tokenFile ? ghCall({ tokenFile }) : undefined
+  const text = (e: unknown): string => e instanceof Error ? e.message : String(e)
+  // A pane with no token file speaks as the account `gh` is signed in as — the same identity a bare
+  // `gh pr create` in that pane used. The router names a token file when it has one; the judge keeps the
+  // token file as its door, as it did before this reader existed.
+  const gh = deps.gh ?? ghCall(tokenFile ? { tokenFile } : {})
+  const judgeGh = tokenFile || deps.gh ? gh : undefined
   const issue = env.PI_SUPERAGENT_ISSUE ? Number(env.PI_SUPERAGENT_ISSUE) : undefined
-  const judgeOn = env.PI_REPORT_JUDGE !== 'off' && (Boolean(deps.judge) || (Boolean(gh) && Boolean(issue)))
-  if (env.PI_REPORT_JUDGE !== 'off' && !(gh && issue)) {
-    append('judge.jsonl', { verdict: 'off', reason: gh ? 'no issue number reached the worker' : 'no worker token file' })
+  const ghJson = async (args: string[]): Promise<unknown> => JSON.parse(await gh(args) || 'null')
+  // The merge surface, read from GitHub (agent-inbox#1430): the test line the fleet's own order puts in the pull
+  // request body, the checks at the head GitHub graded, and the arming the API reports back. Every one is a read,
+  // so a report and its claim cannot disagree silently. The pull request is the one the report names; the
+  // ticket's repository is the fallback for a bare number.
+  const pullEvidence = pullEvidenceReader({
+    request: async (repo, number) => {
+      const pr = await ghJson(['api', `repos/${repo}/pulls/${number}`]) as GhPull | null
+      if (!pr || typeof pr.number !== 'number') return undefined
+      const sha = pr.head?.sha ?? ''
+      const ci = await checksState(repo, sha, ghJson)
+      return {
+        repo, number, headSha: sha, checksSha: sha, merged: pr.merged === true, draft: pr.draft === true,
+        ...(pr.mergeable !== undefined && pr.mergeable !== null ? { mergeable: pr.mergeable } : {}),
+        ...(pr.mergeable_state ? { mergeState: pr.mergeable_state } : {}),
+        ci,
+        // Read the trunk only where its answer decides the verdict: a head with checks needs no second read.
+        ...(ci === CI_STATE.none ? { trunkCi: await trunkChecksState(repo, ghJson) } : {}),
+        autoMergeArmed: pr.auto_merge !== undefined && pr.auto_merge !== null, body: pr.body ?? '',
+      }
+    },
+    ...(env.PI_SUPERAGENT_HOME_REPO ? { repo: env.PI_SUPERAGENT_HOME_REPO } : {}),
+    fail: (error, repo, number) => append('merge_evidence.jsonl', { verdict: 'unreadable', pull: `${repo}#${number}`, reason: text(error) }),
+  })
+  // The arming, in the order's own verbs — with the repository named on the command line, because a bare
+  // `gh pr merge` resolves against the checkout and arms whatever pull request that repository has (#1427).
+  const armAutoMerge = (repo: string, pr: number, mergeMethod: string) =>
+    gh(['pr', 'merge', String(pr), '--repo', repo, '--auto', `--${mergeMethod}`])
+  // The tool is the worker's own readback, so it is offered wherever GitHub is reachable: with a token file the
+  // router named, or the shell's own identity, which is what a bare `gh pr create` in that pane used.
+  if (tokenFile || deps.gh) {
+    pi.registerTool(mergeEvidenceTool(pullEvidence.read, { ...(env.PI_SUPERAGENT_HOME_REPO ? { repo: env.PI_SUPERAGENT_HOME_REPO } : {}) }, armAutoMerge))
+  }
+  const judgeOn = env.PI_REPORT_JUDGE !== 'off' && (Boolean(deps.judge) || (Boolean(judgeGh) && Boolean(issue)))
+  if (env.PI_REPORT_JUDGE !== 'off' && !(judgeGh && issue)) {
+    append('judge.jsonl', { verdict: 'off', reason: judgeGh ? 'no issue number reached the worker' : 'no worker token file' })
   }
   const review = reportReviewer(deps.judge ?? (judgeOn ? makeJudge(
-    () => issuePage(env.PI_SUPERAGENT_HOME_REPO ?? '', issue, gh!), piJudge(env.PI_SUPERAGENT_MODEL)) : undefined))
+    () => issuePage(env.PI_SUPERAGENT_HOME_REPO ?? '', issue, judgeGh!), piJudge(env.PI_SUPERAGENT_MODEL)) : undefined))
   // The chain rebase lock (agent-inbox#1315): a stacked chain has one, and the router's store is its keeper. The
   // worker opens that store directly — its `BEGIN IMMEDIATE` is what makes "the second worker is refused" true
   // across two processes, where a file in the worker's own directory could say nothing about the other one. No
@@ -210,11 +326,12 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     handedOver = false
     writeFileSync(join(dir, PERSON_FILE), JSON.stringify({ at: new Date().toISOString() }))
   })
-  guardExtension({
-    blocked: (env.PI_SUPERAGENT_BLOCKED ?? '').split(',').map(s => s.trim()).filter(Boolean),
-    workspace: env.PI_SUPERAGENT_WORKSPACE ?? process.cwd(),
-    allowDelegation: env.PI_SUPERAGENT_ALLOW_DELEGATION === '1',
-  })(pi as never)
+  guardExtension(workerToolPolicy(env))(pi as never)
+  // agent-inbox#1566: a delegation naming a paid model needs a human's grant, and the child shape Lane A admits
+  // is not one a worker can build, so the honest default is refusal. The seat's credential is a person's GitHub
+  // identity that every worker here can read, so the broker, not this hook, is what makes a refusal final.
+  // A paid call must also clear the money cap in workerToolPolicy above: two gates, and neither sees the other.
+  paidGuard(pi as never, env, { shape: declaredChildShape(env), estimateUsd: declaredCostUsd })
 
   /** A worker has no person at its keyboard. `ask_user_question` renders in the herdr tab and waits for a
    *  keystroke that never comes: the run sits, the router gets no report and no question, and the ticket
@@ -242,6 +359,9 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   let silentStreak = 0
   let nudges = 0
   let silentFiled = false
+  // The provider, not the worker, ended the last run: set by the aborted assistant message, cleared at agent_start.
+  let abortedRun = false
+  let resumes = 0
   const inflight = new Map<string, { file: string; text: string }>()
   // pi 1.5 marks a session busy only after its input handlers ran: a second send in one idle burst starts a
   // second run that pi kills on screen, never through this file, and the next settle deleted it unread (24
@@ -263,12 +383,21 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   pi.on('agent_start', () => {
     running = true
     starting = undefined
+    abortedRun = false
     append('events.jsonl', { type: 'turnStarted' })
   })
   pi.on('agent_settled', (event) => {
     // Filed here, before the settle: only this process knows the order of a run's events for certain.
     const silent = !reported
-    if (silent && handedOver) {
+    let resume = false
+    if (silent && abortedRun && !handedOver) {
+      if (resumes < PROVIDER_ABORT_RESUMES) resume = true
+      else append('events.jsonl', { type: 'providerAbortedExhausted', resumes })
+    }
+    if (resume) {
+      resumes += 1
+      append('events.jsonl', { type: 'providerAborted', resume: resumes })
+    } else if (silent && handedOver) {
       // A hand-over report frees this session and the router reads nothing after it, so this run is the worker's
       // own background task (a log tail, a finished remote build) waking a session that already answered: a nudge
       // buys a report nobody reads, and the round after files a false "finished without calling ticket_report"
@@ -294,10 +423,12 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     reported = false
     const aborted = Boolean((event as { aborted?: boolean } | undefined)?.aborted)
     append('events.jsonl', { type: 'turn', effects: turnEffects, ...(turnEffects ? {} : { reasoning: lastReasoning.slice(0, 4000) }) })
+    // The worker got back to work, so a later blip gets the full budget again.
+    if (turnEffects) resumes = 0
     turnEffects = false
     for (const [name, { file }] of inflight) {
-      // Aborted: the run gave the message back, so the next drain sends it to the idle session as its own turn.
-      if (aborted) continue
+      // Aborted, or cut short by the provider: the run gave the message back, so the next drain sends it again.
+      if (aborted || abortedRun) continue
       rmSync(file, { force: true })
       append('events.jsonl', { type: 'input_read', name })
     }
@@ -305,6 +436,8 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     running = false
     starting = undefined
     append('events.jsonl', { type: 'settled' })
+    // Last, after `running` is cleared: the send starts a new run, and mid-run sends steer (see the drain below).
+    if (resume) void Promise.resolve(pi.sendUserMessage(PROVIDER_ABORT_RESUME, { deliverAs: 'followUp' })).catch(() => {})
   })
   let lastActivity = 0
   const activity = (): void => {
@@ -320,6 +453,7 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   // A steer or follow-up joins the run without an agent_start, the router's only other sign of a read.
   pi.on('message_end', (event?: unknown) => {
     const message = (event as { message?: { role?: string; content?: unknown } } | undefined)?.message
+    if (providerAbortedMessage(message)) abortedRun = true
     if (message?.role === 'assistant') {
       const blocks = Array.isArray(message.content) ? message.content : []
       const text = blocks.map(part => (part as { type?: string; text?: string }).type === 'text' ? (part as { text?: string }).text ?? '' : '').join('\n').trim()

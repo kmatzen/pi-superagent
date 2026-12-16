@@ -323,9 +323,10 @@ that: "if someone is working on an issue, then fine. But if no one is, then the 
 - **An ended thread is eligible again**, through the same gate as a never-ticketed issue: past the cursor, in scope,
   not `waiting-on-human`, no live ticket, no mandate withdrawn, and no wake still ahead of it (`wakePending` keeps
   that skip, and `schedulesWake` is what keeps the appointment alive across the end).
-- **Bounded at two re-arms per issue per day** (`SWEEP_REARM_BOUND`, key `router:sweep:rearm`), so a hard issue
-  cannot loop a worker into a slot every pass. Past the bound the pass reports `rearmExhausted`, which shows up in
-  the `sweep.passed` histogram beside the other reasons. The bound is per day, so the issue moves again tomorrow.
+- **Bounded at two re-arms per issue per day** (`SWEEP_REARM_BOUND`, `src/core/intake.ts:80-80`, counter key
+  `router:sweep:rearm`, `src/pi/extension.ts:129-129`), so a hard issue cannot loop a worker into a slot every pass. Past
+  the bound the pass reports the `rearmExhausted` reason (`src/core/intake.ts:231-231`), which shows up in the
+  `sweep.passed` histogram beside the other reasons. The bound is per day, so the issue moves again tomorrow.
 - **It spends its own counter, not the day's one ask** (`router:sweep`), so re-arming an ended thread does not eat
   another issue's one ask of the day. Its trigger id carries the attempt (`sweep:<thread>:<day>:rearm:<n>`) because
   the engine dedups trigger ids forever, and a re-arm of an ask the judge answered the same day is a `repeat`.
@@ -339,8 +340,14 @@ does not close; every sweep step leaves the poll variables alone, so C1-C6 carry
 
 The panel says so: `swept` joins the load line (issues the sweep asked the judge about today), and a ticket opened
 by a swept ask shows `swept` in its `wonSlot` column, which is the answer to "why is this running?". The engine log
-says the other half: a pass that emits nothing writes `sweep.passed` with its `skipped` reason and the issues it
-went by counted per reason, so a `sweep.emitted` count of 0 answers for itself (agent-inbox#1084).
+says the other half: a pass that emits nothing (`skipped` at `src/core/intake.ts:63-63`, `SweepResult` at `src/core/intake.ts:58-72`) writes
+`sweep.passed` with its reason and the issues it went by counted per reason in first-met order (agent-inbox#1084),
+next to the day's re-arm tallies, `rearmed=` (re-arms spent today) and `rearmExhausted=` (issues past the
+`SWEEP_REARM_BOUND`, `src/core/intake.ts:80-80`, so the lane stopped putting them back in the lane). Both are read from
+the day's counter row by `sweepPassFields` (`src/pi/extension.ts:155-158`), because a pass that re-arms returns
+`swept` (`src/core/intake.ts:256-256`) and writes `sweep.emitted` instead — so a pass line that names no re-arm says the
+lane re-armed nothing today either, which is what separates a re-armed issue from one that never had a ticket
+(agent-inbox#1459).
 
 ## The park: a `waiting` end is work nobody is holding (2026-11-30, agent-inbox#1127)
 

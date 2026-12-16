@@ -98,7 +98,9 @@ if [ -f "$STATE/config.env" ]; then
   done < "$STATE/config.env"
 fi
 # Every pi session lives in herdr, the router included: it is the agent named $SESSION in this workspace,
-# next to the workers it starts. No herdr, no router: the health check retries until herdr is back.
+# next to the workers it starts -- unless a pane that is not the router already wears that name, when the router
+# takes a numbered one and records it in $ROUTER_PLACE (see agent_name_free). No herdr, no router: the health
+# check retries until herdr is back.
 SESSION="${SESSION_FLAG:-${PI_SUPERAGENT_SESSION:-superagent}}"
 HERDR_BIN="${PI_SUPERAGENT_HERDR:-$(command -v herdr || echo herdr)}"
 WORKSPACE_LABEL="${PI_SUPERAGENT_HERDR_WORKSPACE:-superagent}"
@@ -197,7 +199,87 @@ workspace_id() {
   "$HERDR_BIN" workspace list 2>/dev/null | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const w=(JSON.parse(d).result?.workspaces??[]).find(w=>w.label===process.argv[1]);process.stdout.write(w?w.workspace_id:"")})' "$WORKSPACE_LABEL"
 }
 herdr_up() { "$HERDR_BIN" workspace list >/dev/null 2>&1; }
-running() { "$HERDR_BIN" agent get "$SESSION" >/dev/null 2>&1; }
+
+# ---- whose pane is this? -------------------------------------------------------------------------
+# `running` used to be `herdr agent get "$SESSION"`, and any answer counted as the router. Measured
+# 2026-12-04 18:18Z (agent-inbox#1451): an eval worker's pane was registered under the router's own name, so
+# `start` refused with "already running: herdr agent superagent", exit 1, for 20 minutes -- the lane launched
+# nothing while the board counted two agents, and the operator cleared it by hand with `herdr agent rename`.
+# A name is a string any launcher on the box may pick, so it is no longer the proof. Ownership is proved by
+# four things this router owns, and any one of them is enough: the pane and tab ids `start` recorded in
+# $ROUTER_PLACE; the session uuid in $STATE/session-id, which pi writes into the session path herdr reports;
+# and the pane's cwd, which is $STATE only for the tab `start` opens (a worker pane is a ticket checkout).
+agent_json() { "$HERDR_BIN" agent get "$1" 2>/dev/null; }
+
+# The agent JSON on stdin names this router? argv: recorded pane, recorded tab, recorded session id, state dir.
+# Every clause demands its proof be non-empty, so a router that recorded nothing proves nothing by it.
+agent_is_ours() {
+  node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const a=(()=>{try{return JSON.parse(d)?.result?.agent}catch{return null}})();const [pane,tab,sid,st]=process.argv.slice(1);const sess=String(a?.agent_session?.value??a?.agent_session??"");const cwd=String(a?.cwd??""),fg=String(a?.foreground_cwd??"");const ours=!!a&&((pane!==""&&a.pane_id===pane)||(tab!==""&&a.tab_id===tab)||(sid!==""&&sess.includes(sid))||(st!==""&&(cwd===st||fg===st)));process.exit(ours?0:1)})' "$@"
+}
+
+# The proofs, read from what `start` wrote. The session id falls back to the file, because `start` writes it
+# before herdr is touched and a router booted by an older build has it while having recorded no pane.
+router_proofs() {
+  local sid="$SESSION_ID"
+  [ -n "$sid" ] || sid="$(cat "$STATE/session-id" 2>/dev/null | tr -dc 'A-Za-z0-9-')"
+  printf '%s\n%s\n%s\n' "$(place pane)" "$(place tab)" "$sid"
+}
+
+# The name this router's agent answers to: the one `start` recorded, else the configured one. A router that
+# found its name worn by a stranger started under a numbered name and recorded it here (agent_name_free).
+own_agent_name() { local n; n="$(place name)"; printf '%s\n' "${n:-$SESSION}"; }
+
+# Is the router's agent live? Ask under the recorded name, then the configured one, and take only an answer
+# carrying one of the router's proofs. A pane wearing the bare name and no proof is somebody else's session,
+# and the honest answer about the router is "not running" -- which is code 1, whose remedy is a start.
+running() {
+  local pane tab sid name prev='' json
+  { read -r pane; read -r tab; read -r sid; } < <(router_proofs)
+  for name in "$(own_agent_name)" "$SESSION"; do
+    [ -n "$name" ] && [ "$name" != "$prev" ] || continue
+    prev="$name"
+    json="$(agent_json "$name")" || continue
+    printf '%s' "$json" | agent_is_ours "$pane" "$tab" "$sid" "$STATE" && return 0
+  done
+  return 1
+}
+
+# Ask the router's own agent to exit, and only that one: in pi a second ctrl+c exits the session, so keystrokes
+# aimed at a pane that merely wears the router's name would end somebody else's work (agent-inbox#1451).
+own_agent_send_keys() {
+  local pane tab sid name json
+  { read -r pane; read -r tab; read -r sid; } < <(router_proofs)
+  for name in "$(own_agent_name)" "$SESSION"; do
+    json="$(agent_json "$name")" || continue
+    if printf '%s' "$json" | agent_is_ours "$pane" "$tab" "$sid" "$STATE"; then
+      "$HERDR_BIN" agent send-keys "$name" "$@"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Pick the name to start the router's agent under. Free, or already ours: the configured name. Worn by a
+# stranger: the next numbered name herdr will accept, so a pane that is not the router costs the router a
+# name and never costs it a start. The stranger keeps its session -- renaming or closing another session's
+# pane is the operator's call, which is exactly the hand-clear that ended #1451.
+agent_name_free() {
+  local base="$1" pane tab sid json name i
+  { read -r pane; read -r tab; read -r sid; } < <(router_proofs)
+  json="$(agent_json "$base")" || { printf '%s\n' "$base"; return 0; }
+  printf '%s' "$json" | agent_is_ours "$pane" "$tab" "$sid" "$STATE" && { printf '%s\n' "$base"; return 0; }
+  printf 'superagent: herdr agent %s is a pane that is not this router (%s); starting the router as a numbered name\n' \
+    "$base" "$(printf '%s' "$json" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{let a=null;try{a=JSON.parse(d)?.result?.agent}catch{}process.stdout.write(`pane ${a?.pane_id??"?"}, cwd ${a?.cwd??"?"}`)})' 2>/dev/null)" >&2
+  # herdr names are `[a-z][a-z0-9_-]{0,31}`, so the base is cut to leave room for the suffix.
+  base="${base:0:29}"
+  for i in 2 3 4 5 6 7 8 9; do
+    name="${base}-r${i}"
+    agent_json "$name" >/dev/null 2>&1 || { printf '%s\n' "$name"; return 0; }
+  done
+  echo "superagent: herdr agent $base and $base-r2 through $base-r9 are all panes that are not this router; free one of the names, then start" >&2
+  return 1
+}
+
 place() { [ -f "$ROUTER_PLACE" ] && sed -n "s/^$1=//p" "$ROUTER_PLACE"; }
 
 # ---- the engine, as distinct from its herdr tab -----------------------------------
@@ -217,6 +299,13 @@ pid_live() {
   state="$(ps -o state= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
   [ "${state#Z}" = "$state" ]
 }
+
+# Does this kernel record every process somewhere this script can read? Linux answers twice over (`Linux` from
+# uname, and a mounted /proc); macOS has no /proc, and a router there rewrites its process title, so `ps` shows
+# no environment for it either -- which is why the proofs below fall back to the pid the panel recorded. Named
+# rather than inline: a branch the Linux runner CI has cannot take is a branch nobody tests, and a suite can put
+# a kernel that answers `Darwin` on PATH (test/fixtures/no-proc-table) and take it.
+kernel_has_proc() { [ "$(uname -s 2>/dev/null)" = Linux ] && [ -d /proc ]; }
 
 # The pids running the router loop for this state directory. Two sources, split by what the box can say:
 #   * Linux: the process table, and only it. A pid the panel recorded is not proof of an engine here -- pids
@@ -245,7 +334,7 @@ pid_live() {
 #     the narrowest proof of ownership there, which is what made `restart` refuse to start our own fleet.
 engine_pids() {
   local found='' pid d comm argv0 env
-  if [ ! -d /proc ]; then
+  if ! kernel_has_proc; then
     pid='' ; [ -f "$STATE/panel.pid" ] && pid="$(tr -dc '0-9' < "$STATE/panel.pid")"
     [ -n "$pid" ] && pid_live "$pid" && printf '%s\n' "$pid"
     return 0
@@ -282,8 +371,43 @@ engine_pids() {
 }
 engine_list() { engine_pids | tr '\n' ' ' | sed 's/ *$//'; }
 # The panel is the engine's second fingerprint: a loop that has ended releases the port it bound.
-panel_busy() { nc -z 127.0.0.1 "$PANEL_PORT" 2>/dev/null; }
+# bash's own `/dev/tcp`, not `nc`: with no netcat every port reads free, `start` skips its kill loop, and a router comes up beside the stranger that owns the panel port.
+port_listening() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0
+  command -v nc >/dev/null 2>&1 && nc -z 127.0.0.1 "$1" 2>/dev/null
+}
+panel_busy() { port_listening "$PANEL_PORT"; }
 panel_listener_pids() { lsof -nP -a -ti "tcp:${PANEL_PORT}" -sTCP:LISTEN 2>/dev/null; }
+# Digits only, so a panel.pid written with a CRLF names a pid rather than a string that matches nothing.
+recorded_panel_pid() {
+  local p=''
+  [ -f "$STATE/panel.pid" ] && p="$(tr -dc '0-9' < "$STATE/panel.pid")"
+  printf '%s' "$p"
+}
+# True when the engine probe's whole answer is that recorded pid, on a box with nothing more to say about it.
+# Where the kernel records processes a pid on that list is an engine, proved by name and environment, and this
+# is false: starting over it runs a second router on the config the operator just changed (2026-11-23). Where
+# the kernel records nothing the record is the panel's own signature and the probe can name nothing else -- so
+# a start that refused here is a fleet that can never be started again once its herdr tab is lost.
+engines_are_the_recorded_panel() {
+  local pid
+  kernel_has_proc && return 1
+  [ -n "${RECORDED_PANEL_PID:-}" ] || return 1
+  for pid in $1; do [ "$pid" = "$RECORDED_PANEL_PID" ] || return 1; done
+  return 0
+}
+# End the process that recorded itself as the panel's owner, naming the pid: not `stop` ending a proven engine,
+# which is what the check above guards, but `start` taking the panel back. SIGTERM here; the port loop below
+# holds the rest of its 10 s and the SIGKILL. The short wait is for the kernel -- a panel's socket goes a
+# moment after the process that bound it, and the loop reads that port.
+clear_recorded_panel() {
+  local pid _
+  for pid in "$@"; do
+    printf 'took panel port %s back from the panel it recorded (pid %s)\n' "$PANEL_PORT" "$pid"
+    kill "$pid" 2>/dev/null || true
+  done
+  for _ in 1 2 3 4 5; do panel_busy || break; sleep 0.2; done
+}
 # What the running engine booted on, from its own ready file: the field that hid the fault in the report
 # (`router.start kept logging githubRepo= empty from the old boot`) is the field to print.
 engine_boot() {
@@ -446,6 +570,14 @@ reap_engine_tabs() {
   return 0
 }
 
+# The router's stable pi session id, from the kernel, then util-linux, then node: a missing uuidgen wrote an empty file, and an empty session id is a router on the session picker.
+new_session_id() {
+  if [ -r /proc/sys/kernel/random/uuid ]; then cat /proc/sys/kernel/random/uuid
+  elif command -v uuidgen >/dev/null 2>&1; then uuidgen | tr 'A-Z' 'a-z'
+  else node -e 'process.stdout.write(require("crypto").randomUUID())'
+  fi
+}
+
 start() {
   # A deployment that stores its credential in a world-readable URL is not a deployment to bring up: the
   # router's own workers are the readers. Refuse before herdr, the port and the tab, so the fix is the first
@@ -457,30 +589,34 @@ start() {
     return 1
   fi
   if running; then
-    echo "already running: herdr agent $SESSION" >&2
+    echo "already running: herdr agent $(own_agent_name)" >&2
     return 1
   fi
   # The tab is not the only way in, and herdr's answer is not the whole truth: with the engine alive and its
   # tab gone, `running` says nothing and a start here runs a SECOND router over the first, on the config the
   # operator has just changed. 2026-11-23 19:15: exactly this start, and the old engine kept the board repo.
+  # The pid that bound the panel, as the running router recorded it, is read first: the check below asks
+  # whether the probe's answer is that pid and nothing else, and a file read inside the kill loop changes
+  # shape when the process it names dies.
+  RECORDED_PANEL_PID="$(recorded_panel_pid)"
+  export RECORDED_PANEL_PID
   local engines; engines="$(engine_list)"
-  if [ -n "$engines" ]; then
+  if [ -n "$engines" ] && ! engines_are_the_recorded_panel "$engines"; then
     echo "the router was not started: an engine for $STATE is already running (pid $engines)$(running || printf ', with no herdr tab to show for it'); superagent restart stops it and proves it stopped first" >&2
     return 1
   fi
+  # What is left is a probe that could name only the panel's recorded owner. Free it here, where the loop
+  # below cannot reach it when the port has already gone quiet, and the port loop takes it when it has not.
+  [ -n "$engines" ] && clear_recorded_panel $engines
   rm -f "$STOP_MARKER"
-  # The pid that bound the panel, as the running router recorded it. Read once, before the loop: a file read
-  # inside the kill loop changes shape when the process it names dies.
-  RECORDED_PANEL_PID="$(cat "$STATE/panel.pid" 2>/dev/null)"
-  export RECORDED_PANEL_PID
   if [ -z "$SESSION_ID" ]; then
-    [ -f "$STATE/session-id" ] || uuidgen | tr 'A-Z' 'a-z' > "$STATE/session-id"
+    [ -s "$STATE/session-id" ] || new_session_id > "$STATE/session-id"
     SESSION_ID="$(cat "$STATE/session-id")"
   fi
   # A router that outlived its session may still hold the panel's port. Free it (SIGTERM, then SIGKILL
   # after 5 s) so the new panel binds where people look for it; workers never hold the port.
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    nc -z 127.0.0.1 "$PANEL_PORT" 2>/dev/null || break
+    panel_busy || break
     # Listeners only, and `-a` is load-bearing: without it lsof ORs the port match with the state match and
     # answers with every listening socket on the box. Clients are not the panel — measured 2026-11-09, a client
     # connected to the panel made `start` refuse with "belongs to a process that is not this router".
@@ -500,7 +636,7 @@ start() {
     done
     sleep 0.5
   done
-  if nc -z 127.0.0.1 "$PANEL_PORT" 2>/dev/null; then
+  if panel_busy; then
     # Name the port and the pid(s) holding it: "pid(s): 4242" reads as "something else on this box owns it",
     # where "refusing to start" alone reads as "the commit broke the start script".
     echo "superagent: port $PANEL_PORT is still busy after 10s (pid(s): $(lsof -ti "tcp:${PANEL_PORT}" 2>/dev/null | tr '\n' ' ')); refusing to start a session pi would crash on. Move it with PI_SUPERAGENT_PANEL_PORT." >&2
@@ -508,6 +644,8 @@ start() {
     return 1
   fi
   local ws; ws="$(workspace_id)"
+  # Chosen before the tab exists: a router whose every name is worn by a stranger must not leave a tab behind.
+  local agent_name; agent_name="$(agent_name_free "$SESSION")" || return 1
   if [ -z "$ws" ]; then
     local made; made="$("$HERDR_BIN" workspace create --label "$WORKSPACE_LABEL" --cwd "$STATE" --no-focus)" || return 1
     ws="$(printf '%s' "$made" | field result workspace workspace_id)"
@@ -533,10 +671,10 @@ start() {
   local pane_id tab_id
   pane_id="$(printf '%s' "$tab" | field result root_pane pane_id)"
   tab_id="$(printf '%s' "$tab" | field result tab tab_id)"
-  printf 'pane=%s\ntab=%s\nworkspace=%s\n' "$pane_id" "$tab_id" "$ws" > "$ROUTER_PLACE"
+  printf 'pane=%s\ntab=%s\nworkspace=%s\nname=%s\n' "$pane_id" "$tab_id" "$ws" "$agent_name" > "$ROUTER_PLACE"
   local out tries=0
   # A new tab's shell takes a moment to reach its prompt, and herdr starts an agent only at a prompt.
-  until out="$("$HERDR_BIN" agent start "$SESSION" --kind pi --pane "$pane_id" --timeout 120000 -- --session-id "$SESSION_ID" 2>&1)"; do
+  until out="$("$HERDR_BIN" agent start "$agent_name" --kind pi --pane "$pane_id" --timeout 120000 -- --session-id "$SESSION_ID" 2>&1)"; do
     if printf '%s' "$out" | grep -q agent_pane_busy && [ "$tries" -lt 30 ]; then tries=$((tries+1)); sleep 1; continue; fi
     # Waiting on a startup prompt is a router that exists: the operator answers it in its tab.
     if printf '%s' "$out" | grep -q agent_not_ready; then
@@ -567,8 +705,8 @@ stop() {
   if ! running && [ -z "$engines" ]; then echo "not running"; rm -f "$STOP_MARKER"; return 0; fi
   : > "$STOP_MARKER"
   # esc ends a running turn; in pi, ctrl+c clears the editor and a second ctrl+c exits.
-  "$HERDR_BIN" agent send-keys "$SESSION" esc >/dev/null 2>&1
-  "$HERDR_BIN" agent send-keys "$SESSION" ctrl+c ctrl+c >/dev/null 2>&1
+  own_agent_send_keys esc >/dev/null 2>&1
+  own_agent_send_keys ctrl+c ctrl+c >/dev/null 2>&1
   local waited=0
   while running && [ "$waited" -lt "$GRACE" ]; do sleep 1; waited=$((waited+1)); done
   local tab_id; tab_id="$(place tab)"
@@ -640,7 +778,7 @@ status() {
   # `kill`. Read from the guard's receipt, so the claim is the engine's record and not this script's hope.
   signals="$signals; $(guard_state)"
   if [ "$tab" -eq 1 ]; then
-    signals="$signals; tab: up (herdr agent $SESSION in workspace $WORKSPACE_LABEL)"
+    signals="$signals; tab: up (herdr agent $(own_agent_name) in workspace $WORKSPACE_LABEL)"
   else
     signals="$signals; tab: absent"
   fi
@@ -692,7 +830,7 @@ status() {
     return 4
   fi
   echo "$signals"
-  echo "running: herdr agent $SESSION in workspace $WORKSPACE_LABEL, state $STATE"
+  echo "running: herdr agent $(own_agent_name) in workspace $WORKSPACE_LABEL, state $STATE"
 }
 
 # A restart is mechanical, and `stop` writes the manual-stop marker as a matter of record. A start that then

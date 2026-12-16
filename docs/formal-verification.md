@@ -31,7 +31,11 @@ scripts/check-formal    # all three specifications, about five minutes
 The script needs a JDK (`brew install openjdk`, or point `JAVA` at one) and downloads `tla2tools.jar` to
 `~/.cache/tla2tools/` on first use. It exits 0 only when every specification is checked to completion.
 It exits 1 and prints the reason if Java is missing, a specification fails to parse, TLC finds a
-violation or a run ends early.
+violation or a run ends early. A `.cfg` can declare two things about itself, on `\*` comment lines TLC
+ignores: `\* SPEC <Module>` names the module it configures, which lets one model carry several
+configurations, and `\* EXPECT "<TLC's line>"` names the verdict it must produce, so a configuration
+whose result *is* a counterexample is checked in rather than quoted in prose — `TicketBudget-nofill.cfg`
+fails the run the day the stranded ticket stops reproducing.
 
 ## What each specification proves
 

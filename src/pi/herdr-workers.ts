@@ -7,7 +7,7 @@ import { PERSON_FILE } from './worker-role.ts'
 import { fileURLToPath } from 'node:url'
 import type { Ticket } from '../core/index.ts'
 import type { WorkerEvent, WorkerSession } from './executor.ts'
-import { HerdrError, type AgentInfo, type Herdr } from './herdr.ts'
+import { HerdrError, claimsRouterAgentName, routerAgentName, type AgentInfo, type Herdr } from './herdr.ts'
 import type { EngineLog } from './log.ts'
 import type { Reporter } from './report-tool.ts'
 
@@ -61,6 +61,19 @@ const lastWords = (text: string): string =>
 export const agentName = (thread: string, sessionId: string): string =>
   `sa-${thread.replace(/^card:/, '').replace(/^#/, 'gh').toLowerCase().replace(/[^a-z0-9-]+/g, '').slice(0, 22) || 'worker'}-${sessionId.slice(0, 4)}`
 
+/**
+ * Refuse a worker launch that would wear the router's own herdr agent name. The `sa-` prefix above makes that
+ * unreachable today; the check is here so a future caller, a thread id, or a name read from a record cannot
+ * take the router's seat — a pane under it is what stopped the router from starting (agent-inbox#1451).
+ */
+export const assertNotRouterAgentName = (name: string, routerName = routerAgentName()): string => {
+  if (claimsRouterAgentName(name, routerName)) {
+    throw new HerdrError('router_agent_name',
+      `refused to launch a worker as "${name}": that is the router's own herdr agent name, and a pane under it blocks the router`)
+  }
+  return name
+}
+
 const quote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`
 
 /** A cursor the disk truncated must not kill the router: on 2026-11-17 a full disk left a 0-byte `cursor.json`
@@ -101,6 +114,7 @@ export class HerdrWorkers {
     }
     if (resumable) return this.resume(resumable, input.report)
     const sessionId = randomUUID()
+    const name = assertNotRouterAgentName(agentName(input.thread, sessionId))
     const dir = join(this.root, sessionId)
     mkdirSync(join(dir, 'inbox'), { recursive: true })
     const workspace = await this.workspace()
@@ -111,7 +125,7 @@ export class HerdrWorkers {
       workspace, cwd: input.workspace, label: `${input.thread} · ${input.ticket.title}`.slice(0, 60),
       env: { ...input.env, PI_SUPERAGENT_ROLE: 'worker', PI_SUPERAGENT_WORKER_DIR: dir, PI_SUPERAGENT_WORKSPACE: input.workspace },
     })
-    const name = agentName(input.thread, sessionId)
+    // `name` was proved above, before the tab existed, so a refusal never leaves an orphan tab behind.
     // Written before pi starts: a router that dies mid-launch otherwise leaves a pi no later router can find.
     const record: WorkerRecord = {
       ticketId: input.ticket.id, sessionId, agent: name, paneId: tab.paneId, tabId: tab.tabId,

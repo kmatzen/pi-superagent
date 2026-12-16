@@ -7,6 +7,7 @@ import type { Decision, DecisionKind, Evaluation, Mandate, MandateBasis, Strengt
 import type { AssessmentOutcome, Candidate, Policy } from './ports.ts'
 import { said, type Reason } from './reasons.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
+import type { Replies } from './replies.ts'
 import type { Tickets } from './tickets.ts'
 
 /** An outcome for the Eval that holds a Trigger; `evalId` names the Eval it was judged for, so a later Eval refuses it. */
@@ -30,7 +31,7 @@ const OUTCOME_KINDS: ReadonlySet<string> = new Set(['accept', 'ignore', 'stop', 
  * Engine routes the main Session's decisions, people's replays, worker handbacks, and the pass's Eval work here.
  */
 export class Evals extends EnginePart {
-  constructor(options: EngineOptions, private readonly tickets: Tickets) { super(options) }
+  constructor(options: EngineOptions, private readonly tickets: Tickets, private readonly replies: Replies) { super(options) }
 
   /**
    * Expire a Thread's Eval past its deadline (see `expire`), unless processing is paused: then the Eval notes when the
@@ -335,6 +336,8 @@ export class Evals extends EnginePart {
   /** Record an Eval's Decision; the Thread's own Eval ends with it, while a gate-only one leaves the Thread's Eval going. */
   private finish(thread: Thread, evaluation: Evaluation, outcome: Finished): Decision {
     const decision = this.record(thread, evaluation, outcome)
+    // A refusal the asker cannot read is indistinguishable from no answer, so it is said on the ask's own page.
+    this.replies.announceDecline(decision, this.repo.triggers.get(evaluation.primary ?? decision.triggerIds[0] ?? ''))
     // Direct (gate-only) evaluations do not clear the thread's active evaluation.
     if (thread.evaluating?.id !== evaluation.id) return decision
     delete thread.evaluating; delete thread.expired

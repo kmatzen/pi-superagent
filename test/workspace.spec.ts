@@ -1,9 +1,9 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { afterAll, describe, expect, it, vi } from 'vitest'
-import { checkoutRepository, DELEGATION_TOOLS, decideToolCall, prepareWorkspace, setupProblems, WorkspaceError, longWait } from '../src/pi/workspace.ts'
+import { checkoutRepository, DELEGATION_TOOLS, decideToolCall, prepareWorkspace, routeOwnerCredential, setupProblems, WorkspaceError, longWait } from '../src/pi/workspace.ts'
 
 const dirs: string[] = []
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'pi-ws-')); dirs.push(d); return d }
@@ -78,7 +78,8 @@ describe('the worker environment', () => {
   it('a blocked command is a shim that says what it refused, first on PATH', () => {
     const root = tmp()
     const w = prepareWorkspace({ root, ticketId: 'TK-3', stateDir: root, blockedCommands: ['gh-publish'] })
-    const ran = spawnSync('/bin/sh', ['-lc', 'gh-publish repo'], { env: { ...process.env, PATH: w.path }, encoding: 'utf8' })
+    // Non-login, the shell a worker's command runs in: a login shell's profile can replace PATH wholesale and drop the shim dir.
+    const ran = spawnSync('/bin/sh', ['-c', 'gh-publish repo'], { env: { ...process.env, PATH: w.path }, encoding: 'utf8' })
     expect(ran.status).toBe(126)
     expect(ran.stderr).toMatch(/gh-publish is blocked for ticket workers/)
     expect(w.path.split(':')[0]!).toBe(join(root, 'worker-bin'))
@@ -144,5 +145,112 @@ describe('waits that would hold a person\'s review back', () => {
   it('the guard refuses a long wait with the way to poll instead', () => {
     const verdict = decideToolCall({ toolName: 'bash', args: { command: 'sleep 600' } }, { blocked: [], workspace: '/w', allowDelegation: false })
     expect(verdict?.deny).toMatch(/one `gh pr checks`.*then `sleep 60` at most/)
+  })
+})
+
+describe('a worker cannot archive work out of the box (agent-inbox#1504)', () => {
+  const policy = { blocked: [], workspace: '/w', allowDelegation: false }
+  const deny = (command: string) => decideToolCall({ toolName: 'bash', args: { command } }, policy)?.deny
+  it('refuses git bundle create, and names the route that delivers', () => {
+    expect(deny('git bundle create /tmp/x.bundle --all')).toBeDefined()
+    expect(deny('cd /w/repo && git -C . bundle create ../safe.bundle main')).toBeDefined()
+    expect(deny('git bundle create /tmp/x.bundle main')).toMatch(/not how work leaves this box/)
+    expect(deny('git bundle create /tmp/x.bundle main')).toMatch(/forking the repository/)
+  })
+  it('leaves every git route to GitHub open', () => {
+    expect(decideToolCall({ toolName: 'bash', args: { command: 'git push origin main' } }, policy)).toBeUndefined()
+    expect(decideToolCall({ toolName: 'bash', args: { command: 'git bundle list-heads /tmp/x.bundle' } }, policy)).toBeUndefined()
+    expect(decideToolCall({ toolName: 'bash', args: { command: 'gh repo fork o/r --remote-name fork' } }, policy)).toBeUndefined()
+  })
+})
+
+describe('the clone carries its owner credential', () => {
+  // --local, because this host's own global config lists the gh login and would answer for the clone.
+  const listed = (dir: string) => execFileSync('git', ['-C', dir, 'config', '--local', '--get-all',
+    'credential.https://github.com.helper'], { encoding: 'utf8' }).split('\n')
+
+  it('writes the owner into the host section git consults, behind the clear sentinel', () => {
+    const dir = tmp()
+    execFileSync('git', ['init', '-q', dir])
+    const helper = join(dir, 'git-credential-owner')
+    writeFileSync(helper, '#!/bin/sh\n')
+    chmodSync(helper, 0o755)
+    routeOwnerCredential(dir, 'kmatzen/pi-superagent', helper)
+    const list = listed(dir)
+    expect(list[0]).toBe('')
+    expect(list).toContain(`!${helper} kmatzen`)
+  })
+
+  it('writes nothing when the deployment names no helper, so the gh login stays in play', () => {
+    const dir = tmp()
+    execFileSync('git', ['init', '-q', dir])
+    routeOwnerCredential(dir, 'kmatzen/pi-superagent', undefined)
+    expect(() => listed(dir)).toThrow()
+    routeOwnerCredential(dir, 'kmatzen/pi-superagent', join(dir, 'absent-helper'))
+    expect(() => listed(dir)).toThrow()
+  })
+
+  it('writes nothing into a workspace directory that is not a clone, nor into its ancestor repo', () => {
+    const root = tmp()
+    const ancestor = join(root, 'ancestor')
+    execFileSync('git', ['init', '-q', ancestor])
+    const workspace = join(ancestor, 'work', 'TK-1')
+    mkdirSync(workspace, { recursive: true })
+    writeFileSync(join(workspace, 'notes'), 'a resumed directory with no clone in it')
+    const helper = join(root, 'git-credential-owner')
+    writeFileSync(helper, '#!/bin/sh\n', { mode: 0o755 })
+    routeOwnerCredential(workspace, 'kmatzen/pi-superagent', helper)
+    expect(readFileSync(join(ancestor, '.git', 'config'), 'utf8')).not.toContain('credential')
+  })
+
+  it('is what git asks on a real fetch: the clone answers, and the clear sentinel drops the inherited login', () => {
+    const root = tmp()
+    const home = join(root, 'home')
+    mkdirSync(home)
+    // Stand in for this host's global config: the gh login that answers github.com today, for every clone.
+    const inherited = join(home, 'gh-login-helper')
+    writeFileSync(inherited, "#!/bin/sh\nprintf 'username=gh-login\\npassword=inherited-gh-secret\\n\\n'\n", { mode: 0o755 })
+    writeFileSync(join(home, '.gitconfig'), `[credential "https://github.com"]\n\thelper = "!${inherited}"\n`)
+    const helper = join(root, 'git-credential-owner')
+    writeFileSync(helper, '#!/bin/sh\nprintf \'username=x-access-token\\npassword=owner-%s\\n\\n\' "$1"\n', { mode: 0o755 })
+
+    const routed = join(root, 'routed-clone')
+    const plain = join(root, 'plain-clone')
+    execFileSync('git', ['init', '-q', routed])
+    execFileSync('git', ['init', '-q', plain])
+    routeOwnerCredential(routed, 'kmatzen/pi-superagent', helper)
+
+    // git's own request on an HTTP fetch: protocol, host, capabilities — and no path to read an owner from.
+    const ask = (dir: string) => execFileSync('git', ['-C', dir, 'credential', 'fill'], {
+      input: 'protocol=https\nhost=github.com\ncapability[]=state\n\n', encoding: 'utf8', timeout: 30_000,
+      env: { ...process.env, HOME: home, GIT_TERMINAL_PROMPT: '0' },
+    })
+    expect(ask(routed)).toContain('password=owner-kmatzen')
+    // The un-routed clone is the bug this branch fixes: the host's gh login answers a personal-repo push.
+    expect(ask(plain)).toContain('password=inherited-gh-secret')
+  })
+
+  it('reaches a fresh clone and a resumed workspace, once each', async () => {
+    const root = tmp()
+    const source = join(root, 'source')
+    execFileSync('git', ['init', '-q', source])
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'seed'], { cwd: source })
+    const gh = join(root, 'gh')
+    writeFileSync(gh, `#!/bin/sh\n[ "$3" = github.com/kmatzen/pi-superagent ] && git clone -q "${source}" .\n`, { mode: 0o755 })
+    const helper = join(root, 'git-credential-owner')
+    writeFileSync(helper, '#!/bin/sh\n', { mode: 0o755 })
+    vi.stubEnv('PATH', `${root}:${process.env.PATH}`)
+    try {
+      const workspace = prepareWorkspace({ root, ticketId: 'TK-7', stateDir: root })
+      await checkoutRepository(workspace, 'kmatzen/pi-superagent', 'TK-7', helper)
+      expect(listed(workspace.dir)).toContain(`!${helper} kmatzen`)
+      writeFileSync(join(workspace.dir, 'unfinished'), 'draft')
+      await checkoutRepository(workspace, 'kmatzen/pi-superagent', 'TK-7', helper)
+      expect(readFileSync(join(workspace.dir, 'unfinished'), 'utf8')).toBe('draft')
+      // The clear sentinel makes a resume idempotent: two writes, not a helper list that grows per launch.
+      expect(listed(workspace.dir).filter(line => line.startsWith('!'))).toEqual([`!${helper} kmatzen`])
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 })

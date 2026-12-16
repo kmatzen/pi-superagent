@@ -2,6 +2,7 @@
 import { isListed } from './authors.ts'
 import { POST_STRUCTURE } from './firstpost.ts'
 import { mandateBar } from '../core/index.ts'
+import { PAID_MODEL_LIMIT_USD, type PaidGrant } from './delegation.ts'
 import type { PullMode } from './push-access.ts'
 import type { Policy, SourceScope, Ticket } from '../core/index.ts'
 import type { GhOptions } from './gh-api.ts'
@@ -59,6 +60,16 @@ export interface RouterConfig {
   /** Report a worker that has run this long without finishing. Reports; never kills. */
   workerDeadlineHours?: number
   /**
+   * How often the deadline report repeats while a worker stays over it (default 60 min). It must repeat: a
+   * leased run emits no event, so a once-per-run flag is never cleared and one report at 6 h is followed by
+   * silence (pi-superagent#234). Must be positive — every beat would post on the thread.
+   */
+  workerDeadlineRepeatMinutes?: number
+  /** A run silent this long with a network child (an `ssh` to a compute pod) at least that old in its tree is reported blocked on it, and Overdue stands down; 0 disables. */
+  workerStallMinutes?: number
+  /** How often that blocked report repeats while the same child is still there. Default 60 min. */
+  workerStallReportMinutes?: number
+  /**
    * Park a worker whose session is settled (not on a run) and quiet this long: its slot goes back to the
    * queue, its tab closes, its ticket gets a comment. Default 20 min. (agent-inbox#1085)
    */
@@ -85,6 +96,14 @@ export interface RouterConfig {
    * open; past it the session is wedged, so its evals go back for a retry and its tab is reaped.
    */
   judgeReadyMs?: number
+  /** Extension paths the judge loads by name — the fleet's model-lane provider, or the judge speaks to the ingress wall. */
+  judgeExtensions?: string[]
+  /** Times one ask is re-sent after a 504 gateway cut or a 429 relay-busy. Default 2; 0 turns the retry off. */
+  judgeRetries?: number
+  /** The wait before re-sending a request the gateway cut, when the failure names no `retryAfter`. Default 2000 ms. */
+  judgeRetryDelayMs?: number
+  /** How long to wait for pi's `agent_settled` after its `agent_end` before calling the turn cut. Default 5000 ms; pi's real gap is 1-6 ms. */
+  judgeSettleGraceMs?: number
   /** An eval the judge owes an answer to, unanswered this long, is a stalled judge (default 15 min). */
   judgeStallMs?: number
   /** How often one judge stall is repeated into the log and the board. Default 5 min. */
@@ -166,6 +185,10 @@ export interface RouterConfig {
   regrantJudgeBacklog?: number
   /** Evaluations in flight before the ready sweep stands down. `PI_SUPERAGENT_SWEEP_EVAL_BOUND`, default 2. */
   sweepEvalBound?: number
+  /** Minutes between judge reevaluations of quiet open issues (including blocked or previously ignored ones). `PI_SUPERAGENT_SWEEP_REEVAL_MINUTES`, default 60; 0 disables periodic reevaluation. */
+  sweepReevalMinutes?: number
+  /** What one day of paid delegations adds to. `PI_SUPERAGENT_PAID_MODEL_LIMIT_USD`, default 5. */
+  paidModelLimitUsd?: number
 }
 
 export interface SdkSurface {
@@ -180,7 +203,11 @@ export interface SdkSurface {
   }>
   SessionManager: { inMemory(cwd: string): unknown }
   /** pi's documented way to add an inline extension to a session or leave discovered resources out. */
-  DefaultResourceLoader: new (options: Record<string, unknown>) => { reload(): Promise<void> }
+  DefaultResourceLoader: new (options: Record<string, unknown>) => {
+    reload(): Promise<void>
+    /** pi's own verdict on the load: `extensions` is what it took, `errors` why the rest is missing. */
+    getExtensions?(): { extensions: unknown[], errors?: Array<{ path: string, error: string }> }
+  }
   getAgentDir(): string
 }
 
@@ -197,6 +224,24 @@ export const ghAccounts = (config: RouterConfig, onCall?: (args: readonly string
 export async function loadSdk(config: RouterConfig): Promise<SdkSurface> {
   const spec = config.sdkPath ?? '@earendil-works/pi-coding-agent'
   return await import(spec) as unknown as SdkSurface
+}
+
+/** Cap-and-tell for a paid grant: the ceiling, what a call must carry, and what is charged. */
+export const paidBrief = (grants: readonly PaidGrant[], spendCapUsd?: number): string => {
+  const cap = spendCapUsd !== undefined && spendCapUsd > 0 ? spendCapUsd : PAID_MODEL_LIMIT_USD
+  return [
+    'A paid model is a Copilot model that costs the operator money, and your ticket grants one by label, per ask:',
+    grants.map(g => `\`paid-model=${g.model}:${g.capUsd}\``).join(', '),
+    'That label authorizes exactly those models, for this ticket, up to that many dollars - a spend ceiling, not a',
+    "licence to delegate the rest of the issue. Your session's guard checks the ceiling before the child model starts,",
+    'and it is fail-closed: a paid delegation with no declared `maxCostUsd`, one over the cap, and any delegation while',
+    'the spend ledger is unreadable are all refused. Name one granted model, declare the money it costs',
+    '(`maxCostUsd` > 0), and every granted dollar is charged to this ticket for 24 hours, so the ceiling you see is what',
+    `is left. Paid delegations on this deployment add to at most $${cap.toFixed(2)} a day across every ticket. Free`,
+    'delegation is unchanged, `modelScope` stays the allowlist, and this grants no model outside it. The label is a',
+    "ceiling, not the lane: the paid lane's own guard gates the call as well, and its refusal names the ceiling a",
+    'person raises.',
+  ].join('\n')
 }
 
 export const briefFor = (ticket: Ticket, worktree: string): string => [
@@ -256,18 +301,23 @@ export const pullBrief = (closes?: string, mode: PullMode | boolean = 'pull-requ
   if (kind === 'patch-and-receipt') return [
     'Preflight checked your GitHub credential against the target repository: it can read that repository and commit to a',
     'checkout of it, but it cannot push, and it cannot open a pull request. Do not spend the run discovering this at the end.',
-    'So scope the work as a patch and a receipt, and finish it: work in the git checkout inside your workspace on a new',
-    'branch, commit the change there, and report ready with `branch` set to that branch name. A person with rights pushes it,',
-    'so the receipt must make that a single command: name the workspace path, the branch, and the exact',
-    '`git -C <workspace> push origin <branch>` to run. Put what changed and why in the commit message, since the patch',
-    'travels with no pull request to explain it. Say in the summary that a human pushes, so the ask is unmistakable.',
-    'A request that changes no repository, such as a question, an investigation or an operation, reports ready as it is.',
+    'Two routes deliver, and you choose one before you start. (1) Fork it: `gh repo fork <owner>/<repo> --remote-name fork`,',
+    'push your branch to the fork, and open a pull request against the target with `gh pr create --repo <owner>/<repo>`,',
+    'naming in its body the licence of any code you copied in. That is a normal delivery: report ready with its URL.',
+    '(2) When forking is refused, commit on a new branch in your workspace and report ready with `branch` set to that name:',
+    'the router pushes that branch to the target repository itself under `fleet/<ticket>/` and opens the pull request there,',
+    'so the ticket carries a real pull request in the repository that owns the code. When neither route can carry the change,',
+    'report blocked with the question naming the grant you lack.',
+    'Never a third route: a git bundle, a patch archive, a tarball, or a path on this box is not delivery — the box',
+    'deletes them, and a ready report naming one closes the ticket over work nobody can find (agent-inbox#1504).',
   ].join('\n')
   if (kind === 'no-github') return [
     'If the request changes code or files, work in the git checkout inside your workspace on a new branch and commit it',
-    'there. This worker has no GitHub access, so do not try to push or open a pull request: report ready with `branch` set',
-    'to the branch name, and say in the summary that the commits are in the ticket workspace. A request that changes no',
-    'repository, such as a question, an investigation or an operation, reports ready as it is.',
+    'there. This worker has no GitHub access, so do not try to push or open a pull request. Commits that live only on this',
+    'box are not delivered: report blocked with the question "Who will push branch <name> from ticket <id>?", and name',
+    'the branch and the workspace path in the summary so that person can act on it. Never a git bundle, a patch archive,',
+    'or a tarball in its place: the box deletes them, and the ticket closes over work nobody can find (agent-inbox#1504).',
+    'A request that changes no repository, such as a question, an investigation or an operation, reports ready as it is.',
   ].join('\n')
   return [
     'If the request changes code or files in a GitHub repository, work in a git checkout inside your workspace on a new branch,',
@@ -280,6 +330,9 @@ export const pullBrief = (closes?: string, mode: PullMode | boolean = 'pull-requ
     'shows that order with each one\'s state, and when one merges you hear about it to make the follow-on change the rest need.',
     'A review reaches you with its comments on the code numbered: answer every number, by changing the code or by saying',
     'why not, and in ticket_report list each number with what you did. A comment left unanswered is the review not done.',
+    'When the checkout you changed will not take your push, fork it and open the pull request from the fork; when no route',
+    'to GitHub exists, report blocked naming the grant you lack. Never a git bundle, a patch archive, or a path on this box',
+    'for a person to push: the box deletes those, and a ready report naming one closes the ticket over invisible work.',
     'Say who can merge from what you checked, not from what you assume. Read the repository first: '
     + '`gh pr view <url> --json state,mergedAt,autoMergeRequest`. Where auto-merge is enabled the fleet merges green '
     + 'pull requests: arm it with `gh pr merge <n> --auto` and the repository\'s merge method, prove the arming by '

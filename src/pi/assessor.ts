@@ -1,6 +1,6 @@
 /** The Assessor port: renders each Candidate and sends it to the judge, one at a time; the judge's
  *  `ticket_decide` call brings the answer back. */
-import { UserError, type Assessor, type AssessmentOutcome, type Candidate, type Engine } from '../core/index.ts'
+import { UserError, type Assessor, type AssessmentOutcome, type Candidate, type Engine, type Ticket } from '../core/index.ts'
 import { ACK_FORMAT } from './firstpost.ts'
 import { threadUrl } from './pulls.ts'
 
@@ -26,29 +26,42 @@ export interface AssessorOptions {
 /** What a judge sees is the trigger set and the strength; that is what an answer belongs to. */
 export const memoKey = (c: Candidate): string => `${[...c.triggers].map(t => t.id).sort().join('|')}|${c.strength}`
 
-export const renderCandidate = (c: Candidate): string => [
+export const renderCandidate = (c: Candidate): string => {
+  const ticketLine = (t: Ticket): string => {
+    const latest = t.assignments?.at(-1)
+    const rep = latest?.report
+    const status = t.ended ? `ended` : rep ? `open, latest report=${rep.state}: ${rep.summary.slice(0, 200)}` : 'open'
+    return `- ${t.id} ${t.title} (${status})`
+  }
+  const hasOpenParked = c.tickets.some(t => !t.ended && t.assignments?.at(-1)?.state === 'ended' && t.assignments?.at(-1)?.endedReason === 'released')
+  return [
   `Assess eval ${c.evalId} (policy ${c.policyVersion}, ${c.strength}).`,
   `Thread ${c.thread.key}`,
   ...c.triggers.map(t => `[${t.actor.id}${t.human ? '' : ' (not human)'} ${t.at}] ${t.text}`),
   ...(c.triggers.some(t => t.meta?.sweep === true)
     // The judge must know nobody spoke: "a person wants this" is the reason it accepts most GitHub candidates.
-    ? ['The ready sweep sent this, not a person: a worker slot is free and no ticket is on this thread. '
-      + 'accept is the answer when the issue is work an agent can take now; ignore when it needs a person first, '
-      + 'when its work is done, or when it is chatter. Name the rules you matched, e.g. rules: ["swept-ready-ask"].']
+    ? [hasOpenParked
+      ? 'The ready sweep sent this periodic reevaluation, not a person: a worker slot is free and an open ticket on this thread is parked with no running worker. '
+        + 'Reevaluate what should happen next: answer accept (with rules: ["swept-ready-ask"]) to resume the open ticket with a fresh worker when work can proceed now; '
+        + 'answer ignore when it still waits on a person or external blocker, or when its work is done.'
+      : 'The ready sweep sent this, not a person: a worker slot is free and no worker is on this thread. '
+        + 'accept is the answer when the issue is work an agent can take now; ignore when it needs a person first, '
+        + 'when its work is done, or when it is chatter. Name the rules you matched, e.g. rules: ["swept-ready-ask"].']
     // The merge floor's wake carries the login of whoever merged the link before, so the judge must know the router wrote it.
     : c.triggers.some(t => t.meta?.via === 'merge-floor')
       ? ['The merge floor sent this, from the router, not the person its author line names: a link in this stack '
         + 'landed, and the floor is a lease the router holds. accept is the answer for the work the wake names; '
         + 'nobody spoke here, and no person changed their mind in this text.']
       : []),
-  c.tickets.length ? `Tickets already on this thread:\n${c.tickets.map(t => `- ${t.id} ${t.title}${t.ended ? ' (ended)' : ' (open)'}`).join('\n')}` : 'No tickets on this thread yet.',
+  c.tickets.length ? `Tickets already on this thread:\n${c.tickets.map(ticketLine).join('\n')}` : 'No tickets on this thread yet.',
   'Answer with ticket_decide: accept (title, scope, bar, reason, acknowledgement for the asker, rules you matched, '
   + 'name, note for the worker), ignore (reason), stop (ticketId, reason), or unavailable (reason). '
   + 'The bar is the acceptance its worker is judged against: quote the one the ask states, and name one in a line '
   + 'when the ask states none — an accept that yields no bar is refused and no worker starts. '
   + 'Ignore is the answer for chatter, and for a request someone else already owns.\n'
   + `The acknowledgement is the first post on the asker's issue, and an accept is refused without it rendering in blocks: ${ACK_FORMAT}`,
-].join('\n')
+  ].join('\n')
+}
 
 /** GitHub threads carry only `#<issue>`; the judge should see the URL it describes and what counts as a request. */
 export const renderCandidateFor = (repo?: string) => (c: Candidate): string => {

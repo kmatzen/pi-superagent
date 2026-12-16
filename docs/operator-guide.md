@@ -81,6 +81,30 @@ You can also stop a ticket through the local panel API.
 curl -X POST -H 'x-superagent-request: 1' "http://127.0.0.1:8788/api/tickets/<id>/stop"
 ```
 
+**Stopping is final.** The stop withdraws the ticket’s mandate: intake skips later comments on
+that thread, the router’s own wake-up refuses the ticket, and the queue will not take it — new work
+on the same ask needs a fresh accept. A worker that has stalled, hung, or gone quiet is not a
+reason to stop: it is a reason to retry.
+
+### Retry a stalled ticket
+
+`retry` ends the stalled assignment and starts a fresh worker on the same workspace, with the
+ticket, its checkout and its history kept. The panel puts a **retry** button beside **stop** on any
+ticket core considers stalled: one whose worker last reported `blocked` or `failed` with no newer
+message from a person, or whose delivery to its worker failed. A ticket on a run refuses it, so the
+lever cannot recycle a worker out of its slot.
+
+```sh
+curl -X POST -H "x-superagent-request: 1" -H "x-superagent-token: $(cat ~/.pi/superagent/panel-token)" \
+  -H 'content-type: application/json' -d '{"reason":"the worker hung inside one command"}' \
+  http://127.0.0.1:8788/api/tickets/<id>/retry
+```
+
+This is the lever for the state in pi-superagent#234 — a worker silent for hours inside one tool
+call, whose slot the lease had already handed to the queue. Its ticket now says so on its own
+thread (the quiet, lease and deadline reports go to the thread, not only to the panel), and the
+answer that keeps the ticket is retry.
+
 ## Watch a worker
 
 To see the work itself, open the herdr tab labeled `#<issue> · <title>`. It’s an ordinary pi
@@ -359,6 +383,13 @@ decisions with `grep eval.decided ~/.pi/superagent/engine.log | tail`. For `kind
 reason before posting a clearer request. If the log stays at `judge.prompt` without a decision,
 restart the router with `superagent restart`.
 
+**An issue that reads as unanswered.** A refusal is an answer, and it is now posted on the issue: "Routing
+decision: not agent work right now", with the judge's reason, the rule it matched, and what reopens the
+question. It is said once per ask, so copies of the same text re-filed by the board do not post again; a
+restated ask, or a comment, puts it back to the judge. The sweep's `routing.coverage` log line counts the
+issue `unsaid` when a decision exists in the store and no word reached its page — that is the shape
+agent-inbox#1530 reached on 2026-12-07, and it is the shape that must not read as covered.
+
 **Someone else's issue gets no acknowledgement.** Check their GitHub author association, or look for
 their login in `PI_SUPERAGENT_ALLOWED` if you configured a list. The panel's count of filtered triggers rises
 by one for each request it dropped this way.
@@ -394,6 +425,15 @@ it, so `status` cannot ask herdr about it and `start` refuses to run a second on
 restart` takes it back: it kills the engine, proves the pid is gone and the panel port is free, then starts
 one. If it names a pid it could not stop, that process is yours to end by hand — the restart stopped, and
 started, nothing.
+
+**`start` says a pane is not this router, and boots as `superagent-r2`.** A pane registered under the router's
+name that carries none of its proofs — the pane and tab `start` recorded, the session id in
+`~/.pi/superagent/session-id`, the pane's working directory — is somebody else's session, so the router takes
+the next numbered name, records it in `~/.pi/superagent/router.herdr`, and starts. Measured 2026-12-04: an
+eval worker's pane was registered as `superagent`, and `start` answered `already running: herdr agent
+superagent` for 20 minutes while the lane launched nothing. The router does not rename or close the pane it
+found there: that is your call, with `herdr agent list` to see whose it is and `herdr agent rename` to move it.
+A numbered name is what a stranger at the bare name costs the router, and `status` prints the name it owns.
 
 **Status exits 2 and `health.json` names a `tick`.** The loop is not beating: a pass has been running longer
 than `PI_SUPERAGENT_TICK_STALL_MS`, and `tick.stage` names where it is parked (`poll`, `reconcile`,
@@ -469,7 +509,7 @@ on each poll and posts the launch failure once.
 
 ## The panel's write endpoints (2026-11-10)
 
-`POST /api/executor/pause`, `POST /api/tickets/<id>/stop` and `POST /api/tickets/<id>/abandon` need the panel
+`POST /api/executor/pause`, `POST /api/tickets/<id>/stop`, `POST /api/tickets/<id>/retry` and `POST /api/tickets/<id>/abandon` need the panel
 secret, because binding to
 `127.0.0.1` keeps out remote callers and keeps out nothing local. The router writes it to
 `panel-token` in the state directory (`0600`) at startup:
@@ -521,6 +561,18 @@ a worker that opens a pull request there opens it as that account, not as the bo
 `kmatzen/pi-superagent` documents it as "agent-authored, operator identity by request" — because the board can no
 longer tell an agent's pull request from the person's own typing by its author.
 
+The worker's `git push` needs that credential too, and `gh` does not hand it over. Measured 2026-12-07 with
+`GIT_TRACE` (git 2.55 macOS, 2.43 Linux): git consults the helpers of the **host** section,
+`credential.https://github.com.helper`, and sends a helper no `path=`, so a `credential.https://github.com/<owner>/`
+section in global config is never read, with or without `credential.useHttpPath` — two deployment rounds shipped
+that inert shape before it was measured. The clone is where the repository is known, so the router writes the
+routing into the clone's own local host section: git's empty clear, then `!<helper> <owner>`, so the host's gh
+login cannot answer that clone's pushes first. Applied to a fresh clone and to a resumed workspace, and writes
+nothing where no helper is configured, so a clone keeps gh's login rather than losing credentials; no global git
+setting is touched. `PI_SUPERAGENT_CREDENTIAL_HELPER` names the helper (default
+`~/.pi/agent/scripts/git-credential-owner`, which pi-harness installs and which takes its owner as an argument
+precisely because git sends no path to read).
+
 What bounds a worker is the guard in its own pi: the commands in `PI_SUPERAGENT_BLOCKED` are refused, and writes
 stay inside its workspace. Treat both as guardrails for an honest agent, not confinement: a name block is a
 pattern on the command text, so a worker that copies or renames a binary walks past it, and a symlink inside
@@ -528,3 +580,135 @@ its workspace defeats the write check (audit 2026-11-11). A per-worker `HOME` ex
 2026-11-11 and never reached a herdr worker; it is gone, and the router deletes `<state>/worker-homes` at
 startup. Plan on that trust: a ticket's text is prompt content, so only people you would hand your terminal to
 should be able to file work — that is what the intake scope decides, and the next section says who it is.
+
+## Spending money (2026-12-09, agent-inbox#1566)
+
+The fleet runs on free local capacity. A paid model is reachable only through **Lane A**, and Lane A is
+reasoning-only: it answers a question **you** wrote, and it carries no repository content. That boundary is the
+operator's decision of 2026-12-09 ("absolutely not" to proprietary code on a personal account), and it is enforced
+by taking the child's tools away, not by asking it to be careful: a request body composed by a process that holds
+the code cannot be sanitized on the way out.
+
+**You authorize one ask at a time, twice over.** The **label** `paid-model=<model>:<usd>` on the issue is the money
+and the model ceiling. The **comment** on that issue is the question, and the sentence after `paid-model:` is the
+whole of what may leave — your sentence, not the worker's:
+
+```text
+paid-model: Is a lock-free ring the right shape for this hand-off, given two writers?
+model: github-copilot/claude-sonnet-5.5
+cap: 0.50
+```
+
+`model` and `cap` are required in the comment, so a bare `paid-model:` line is not an authorization and grants
+nothing. The two authorizations have to agree: a label that names one model and a comment that names another mints
+nothing, and a comment that asks for more than the label caps mints nothing. A typo on a money authorization is not
+resolved by picking one of the two.
+
+**The mint, which is what makes a label one delegation.** When the router launches a worker on a labelled ticket it
+writes a `grant` record into the ledger before the tab exists: your sentence as the scope, the label's model and
+cap, `uses: 1`, and the session key of the assignment it is launching. Nothing else writes grants — a worker that
+could mint its own grant could spend its own money — and the key is the assignment, not the ticket:
+
+- the call that is authorized is the call the worker gets; a second paid call is refused `uses-spent`;
+- a relaunch of the same assignment resumes the delegation it bought and buys no second one;
+- a **second assignment** on a ticket that has already bought one is refused, and the refusal says that a label
+  buys a delegation, not a standing paid run (`PI_SUPERAGENT_PAID_GRANTS_PER_TICKET_DAY`, default 1, is the knob
+  for a ticket whose ask genuinely grew);
+- the grant dies with the assignment (8 hours, ceilinged at a day), so a later worker on the ticket inherits
+  nothing.
+
+The money is spent when the call is let through, not when it comes back: a delegation killed mid-flight has paid
+for what it ran, so the cap the next call reads is the one the last call reached.
+
+The worker's brief carries the mint's answer either way — the granted sentence, word for word, or the refusal with
+the authorization a person still owes — because a worker that discovers the rule by trying wastes the call it
+wanted.
+
+**The lane ships inert.** The account ceiling defaults to `$0`, so a merge cannot produce a bill, and every refusal
+names that you raise the ceiling. The caps, all in `config.env`:
+
+| Key | Default | Bounds |
+| --- | --- | --- |
+| `PI_SUPERAGENT_PAID` | off | the lane at all; unset is off, and `off` refuses on the next call |
+| `PI_SUPERAGENT_PAID_CAP_ACCOUNT_MONTH_USD` | `0` | the account per month — **the number that turns the lane on** |
+| `PI_SUPERAGENT_PAID_CAP_DAY_USD` | `10` | the fleet per day |
+| `PI_SUPERAGENT_PAID_CAP_ASSIGNMENT_USD` | `2` | one worker's run |
+| `PI_SUPERAGENT_PAID_CAP_DELEGATION_USD` | `0.5` | one delegation |
+| `PI_SUPERAGENT_PAID_LEDGER` | `$PI_SUPERAGENT_STATE/paid-ledger.jsonl` | the one ledger every grant, token, charge and refusal is written to |
+| `PI_SUPERAGENT_PAID_MODELS` | empty | which paid `provider/id` values are in scope |
+| `PI_SUPERAGENT_PAID_CONCURRENCY` | `1` | paid delegations at once, fleet-wide |
+| `PI_SUPERAGENT_PAID_GRANTS_PER_TICKET_DAY` | `1` | delegations one ticket may buy in a day — the number that makes a label one ask |
+
+Every one of those keys, and only those keys, is copied from the router's environment into the worker's tab, and
+only when a grant was minted for that assignment: the seat token stays in the seat file, which the broker reads and
+a worker never opens.
+
+One at a time, deliberately: the seat's rate limits are shared with the operator's own editor, so a paid burst is
+felt by a person, not only by a bill.
+
+**The credential, which is the part that makes a cap final.** The seat is the operator's own account, and on this
+host the credential file that holds it also carries a **refresh token** readable by the uid that runs every worker.
+A cap that a worker can renew around is a speed limit with no lock, so the paid session gets its own agent
+directory (`PI_CODING_AGENT_DIR`) and its provider key is `!node scripts/paid-broker.mjs` — a command that prints a
+short-lived access token for an unspent grant and prints nothing when there is none. No refresh token crosses to a
+worker. When the grant is spent or the token ages out, spending stops because there is no token, and nothing
+worker-side can renew it. A person logs into the seat on request; that is the control, not an inconvenience. Provision it with:
+
+```sh
+scripts/paid-seat-up.mjs --seat ~/.pi/superagent/paid-seat.json --agent-dir ~/.pi/superagent/paid-agent
+```
+
+It prints the login the lane will spend, writes `<agent-dir>/auth.json` at mode 0600 with
+`github-copilot.key = "!node …/scripts/paid-broker.mjs"`, replaces a literal credential it finds stored there, and
+refuses a seat file that carries a refresh token, names no login, holds no access token, or is readable by anyone
+but its owner. `--check` prints that plan and writes nothing.
+
+The router prints the seat it spends on every start (`router.start paidLane="on, seat kevin@example.com"`), and a
+lane that **cannot name its seat is not enabled**: with `PI_SUPERAGENT_PAID=on` and no nameable seat the router logs
+`paid.lane.refused` and hands every worker `PI_SUPERAGENT_PAID=off`. A lane that spends an account nobody can name
+is not auditable, so it does not spend.
+
+The off switch is the broker refusing (`PI_SUPERAGENT_PAID=off`), never a revoke: revoking the seat revokes the
+operator's own Copilot.
+
+**One ledger answers what we spent.** `$PI_SUPERAGENT_PAID_LEDGER` is append-only JSONL — `grant`, `token`,
+`charge`, `refuse`. Because the seat is one human identity, the ledger's account field is a constant, so
+`grant + ticket + session` is the only attribution that exists; every refusal is written there too, which is what
+makes "the guard is refusing more than it should" a query instead of a rumour.
+
+**What Lane A is not.** It is not the answer to "the local model is not good enough at our hard engineering":
+that work is code-carrying, and code-carrying delegation needs a paid account that the company itself buys, which
+is an open decision on agent-inbox#1566 and stays open. Ship Lane A for the reasoning it can do; do not record it
+as the capability that this ticket opened with.
+
+### The label the board reads: a per-ask money ceiling (2026-12-08)
+
+`PI_SUPERAGENT_ALLOW_DELEGATION` says a worker may hand work to a session of its own. It says nothing about what
+that session runs, and with a broad `modelScope` a worker can put a job on a model that bills the Copilot premium pool.
+
+One label answers the money question, per ask. Put `paid-model=<model>:<usd>` on the issue and the router gives that
+worker that model, for that ticket, up to that many dollars.
+
+- The label is not a licence for the rest of the issue: every delegation charges it.
+- No label means no paid delegation. `modelScope` stays the allowlist, and this grants nothing outside it.
+- The ceiling is enforced at the worker's `tool_call` hook, before the child model starts, and it is fail-closed.
+
+A delegation must name one granted model and declare the money it will cost (`maxCostUsd`, the subagent tool's own
+field). Refused, with the reason sent back to the model: a paid model no label names, an ask over the cap, a paid
+model the guard cannot price (one inside a workflow script), and any paid delegation while the ledger is unreadable.
+
+Charges land in `<state>/paid-delegations.jsonl` — a second ledger, beside Lane A's `paid-ledger.jsonl`, because it
+counts the money a label authorised, not the tokens a seat issued — and count for 24 hours per ticket and model, so
+a restarting worker inherits the spend and a child killed mid-run has spent its money. Every grant on the deployment
+adds to `PI_SUPERAGENT_PAID_MODEL_LIMIT_USD` (default 5) per day.
+
+The worker's brief states its grants, what is left, and what a call must carry: the cap it can read is the cap it
+respects.
+
+**A label is a ceiling, not a lane.** A paid delegation clears two guards in the worker's own pi, and a call has to
+clear both: the label cap, which says how much this ticket may spend, and Lane A's guard above, which says what may
+leave — your own question, in a child with no tools, from a seat no worker can renew. The label is the budget the
+board reads off the issue; Lane A's grant is the permission a person writes, and the router mints it into the ledger
+for the one assignment it is launching. With the lane off, the account ceiling at `$0`, a seat the router cannot
+name, or no comment grant for that assignment, a labelled ticket is still refused, and the refusal names the
+ceiling or the authorization a person owes.

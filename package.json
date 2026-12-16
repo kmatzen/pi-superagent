@@ -46,11 +46,13 @@
   "devDependencies": {
     "@types/node": "^22.0.0",
     "typescript": "^5.9.0",
-    "vitest": "^3.0.0"
+    "vitest": "^4.1.12"
   },
   "files": [
     "src",
     "scripts/superagent",
+    "scripts/paid-broker.mjs",
+    "scripts/paid-seat-up.mjs",
     "docs",
     "formal",
     "launchd",

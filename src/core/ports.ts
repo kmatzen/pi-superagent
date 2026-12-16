@@ -108,6 +108,8 @@ export interface DomainEvents {
   'trigger.requeued': { triggerId: string }
   /** Intake dropped a restatement of an ask the Thread's last Decision answered: no Eval, no ticket Input, no wake. */
   'trigger.repeat': { triggerId: string; threadKey: string; decisionId: string; kind: DecisionKind }
+  /** Intake swallowed a copy of a payload a sibling Thread answered, under the cascade rule; `trigger` names that Thread. */
+  'trigger.cascade': { triggerId: string; threadKey: string; rule: 'cascadeDependency'; trigger: string; decisionId: string; at: string }
   /** A person's follow-up that reached tickets and that an earlier version also queued for Eval left the queue. */
   'trigger.followup': { triggerId: string }
   'policy.changed': { from: string; to: string }
