@@ -2,6 +2,7 @@
 import { key } from './ids.ts'
 import { ruleMatched } from './coverage.ts'
 import { reasonText } from './reasons.ts'
+import type { Reason } from './reasons.ts'
 import type { ChannelRef, Decision, Trigger } from './model.ts'
 
 /** The id carries the ask's words, so a copy says it once and a restated ask is answered on its own (agent-inbox#1530). */
@@ -9,7 +10,17 @@ export const declineNoticeId = (threadKey: string, askText: string): string => k
 
 /** Not refusals of an ask: a ticket owns those asks, a refused command answers itself, and an unanswered queue answers nothing. */
 const NOT_AN_ASK: ReadonlySet<string> = new Set(['startedTicket', 'acceptedBefore', 'routed', 'forwarded', 'observed',
-  'stopUnknown', 'stopNotExplicit', 'noAdmissible', 'policyChanged', 'timeout'])
+  'stopUnknown', 'stopNotExplicit', 'noAdmissible', 'policyChanged', 'timeout', 'ownerOnThread'])
+
+/** The accept the Thread's own Ticket overrules: routed, not refused, so it owes no page (agent-inbox#1749 posted it, naming an exited worker). */
+export const ownerOnThread = (ticketId: string, workerLive: boolean): Reason => ({
+  code: 'ownerOnThread',
+  values: {
+    ticket: ticketId,
+    worker: workerLive ? 'its worker gets this thread\'s messages'
+      : 'no worker of it is running, so this ask starts nothing on its own',
+  },
+})
 
 export const isDecline = (decision: Decision): boolean => decision.kind === 'ignore' && !decision.ticketId
   && !decision.reason.some(reason => NOT_AN_ASK.has(reason.code))

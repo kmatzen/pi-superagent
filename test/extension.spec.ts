@@ -1086,7 +1086,11 @@ describe('the router extension', () => {
     await settle()
     const open = JSON.parse(invoke(f, 'tickets_open', {}).content[0]!.text) as unknown[]
     expect(open, 'one open ticket per thread').toHaveLength(1)
-    expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/eval\.accept_overruled .*thread=github:#500/)
+    const log = readFileSync(join(f.dir, 'engine.log'), 'utf8')
+    expect(log).toMatch(/eval\.accept_overruled .*thread=github:#500 .*worker=true/)
+    expect(log, 'the Decision names the Ticket that owns the Thread').toMatch(/eval\.decided .*already has Ticket/)
+    expect(f.feed.posts.filter(p => p.issue === 500 && p.body.includes('Routing decision')),
+      'the router does not answer its own overrule to the person (agent-inbox#1749)').toHaveLength(0)
   })
 
   it('a burst of evals opens one judge, not one per eval', async () => {
