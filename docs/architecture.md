@@ -121,8 +121,13 @@ decision, `assessor.ts` assembles the thread, messages, existing tickets and iss
 The session excludes extensions, skills and context files. The router overrides an acceptance if
 an open ticket already owns the thread. Every prompt is a readiness probe for the run it is owed: a
 session that accepts a prompt and starts no run is disposed, its evals go back for a retry, the
-router opens a fresh session in its place, and the watchdog in `extension.ts` publishes the age of
-the oldest eval awaiting an answer (`unansweredAgeSec`) beside the last decision's (`lastDecisionAgeSec`).
+router opens a fresh session in its place and feeds it every candidate the engine still owes an
+answer to — the one in flight, the queued ones, and the ones the operator's pane was handed and
+never answered. The reap-and-reopen tries are counted in a window
+(`PI_SUPERAGENT_JUDGE_REOPEN_WINDOW_MS`, 30 min) rather than over the process's life, so a burst of
+deaths cannot spend the recovery permanently. The watchdog in `extension.ts` publishes the age of
+the oldest eval awaiting an answer (`unansweredAgeSec`) beside the last decision's (`lastDecisionAgeSec`),
+and an eval expiring on its own deadline no longer stamps the second of them.
 `assessor.ts` holds one candidate in the session at a time and frees that slot on every path — an
 answer the engine refuses included — because a held slot queues every later ask behind it forever,
 and an eval whose candidate was never sent is expired as a jam by `evals.ts` after 15 minutes.
@@ -224,7 +229,7 @@ To start over, stop the router and delete the directory. On the next start, the 
 | A ticket with a pull request ends with it, as merged or closed | binding before the report, `threadClosed` | tests only |
 | A live agent's tab is never swept | the liveness check in `closeStaleTabs` | `Workers.tla` W2, W4 |
 | Dead workers' tabs do not pile up | the sweep and the linger close | `Workers.tla` W5 |
-| A judge that stops answering is noticed, reaped, and replaced | the per-prompt run probe, the stall on `unansweredAgeSec`, and the bounded reopen | tests only |
+| A judge that stops answering is noticed, reaped, replaced, and fed what it owes | the per-prompt run probe, the stall on `unansweredAgeSec`, and the reopen budget in `PI_SUPERAGENT_JUDGE_REOPEN_WINDOW_MS` | tests only |
 | An `engine` tab with no pi behind it does not survive a start | `closeDeadEngineTabs`, `reap_engine_tabs` | tests only |
 
 ## Related designs

@@ -150,9 +150,19 @@ A third failure shows up in neither word: the **judge** — the headless session
 takes a prompt and starts no run. Measured 2026-11-25: 182 prompts, 80 runs, 69 settles, and triage decided
 nothing for 47 minutes with `engine: up` the whole time. Every prompt the judge takes is watched for the run it
 owes: a session that starts none inside `PI_SUPERAGENT_JUDGE_READY_MS` (120 s) is disposed, its evals are
-re-asked, and the router opens a fresh session in its place — its own form of `superagent restart`, three attempts
-per healthy run. Only when those are spent do judgements fall back to the operator pane, and `superagent restart`
+re-asked, and the router opens a fresh session in its place — its own form of `superagent restart`. Only when the
+reopens in the current window are spent do judgements fall back to the operator pane, and `superagent restart`
 is the last resort.
+
+The recovery is bounded, and the bound is a window (`PI_SUPERAGENT_JUDGE_REOPEN_WINDOW_MS`, 30 minutes), not a
+lifetime allowance. A lifetime one self-destructs: measured 2026-12-15, four stalls in 19 minutes spent all three
+attempts, and because the budget refilled only on a turn that decided — which needs the session a reopen buys —
+the fleet ran with **no judge session for 4 h 54 m** and 64 judgements answered in your pane, until you restarted
+it (agent-inbox#1761). Two more parts of that outage are fixed with it: a session that opens is now fed every
+candidate the engine still owes an answer to, including the ones the pane was handed and never answered (they
+were dropped, which is why the panel read `queued: 0` with evals owed), and an eval expiring on its own deadline
+no longer stamps `lastDecisionAgeSec`, so that clock tells you when nothing has *answered* (it had been reading
+135-140 s of its 900 s threshold for hours while the last judgement grew 3 h 18 m older).
 
 The stall a person hears about is measured on the request, not the clock: the oldest eval the judge owes an answer
 to. Past `PI_SUPERAGENT_JUDGE_STALL_MS` (15 min) it fails `status` with a `judge` part (`no answer for 47 min
@@ -161,17 +171,37 @@ panel, writes `judge.stalled` to `engine.log` every five minutes, reaps and reop
 board comment per day. That part is a 4, so `remedy` leaves it alone. A quiet board never raises it: an idle fleet
 has no unanswered eval at any age, whatever the age of its last decision says — the old rule read that age, and a
 board idle for 26 minutes raised the alarm in the tick its first new eval arrived, 44 s before the judge answered
-it (agent-inbox#1281). `start` also closes the tabs a dead pi left
-behind: 10 labelled `engine` with no pi in them survived the restart that day, and each `start` added one.
+it (agent-inbox#1281). The age of the oldest owed eval is kept across a requeue, so recovery does not restart the
+clock it is measured on.
+
+A `judge` part that is not `ok` says which half is wrong, in the fields `health.json` and `/api/state` carry:
+`session`, `ready`, `asked` (prompts that session was fed), `sessionAgeSec`, and `recovery`
+(`ok` / `burst` / `exhausted`). `session: ""` with `asked: 0` and evals owed is the shape that read as a healthy
+router for 4 h 54 m on 2026-12-15: a session that has not run yet and no session at all both printed
+`ready=false, wedged=false`, so nothing distinguished them. That is `state: "error"` now, and it says
+`judge session none is not ready: fed 0 eval(s), 3 eval(s) owed, recovery=burst`.
+
+`start` also closes the tabs a dead pi left behind: 10 labelled `engine` with no pi in them survived the restart
+that day, and each `start` added one.
 
 The pane fallback has its own part, because answering from your own pane is not healthy triage and reads as
 healthy. A pane decides in about a minute, so no eval is ever owed for 15 minutes, so the stall rule above never
 fires — and the stall rule was the only thing that reopened a reaped session. Measured 2026-12-03: one reap at
 08:36, then 177 judgements answered in the operator's pane over 17 hours, `engine: up`, `health.json` green, and
-no `judge.reopen` line at all. Now the fallback asks for the session back itself, bounded by the same three
-attempts, and a pane that has carried triage past `PI_SUPERAGENT_JUDGE_STALL_MS` fails `status` with
+no `judge.reopen` line at all. Now the fallback asks for the session back itself, bounded by the same window, and
+a pane that has carried triage past `PI_SUPERAGENT_JUDGE_STALL_MS` fails `status` with
 `no judge session: 177 judgement(s) answered in the operator's pane for 1020 min`. `paneFallbacks` counts them on
-the panel and in `health.json`, and every `eval.deliver` line names the `thread=` it asked about.
+the panel and in `health.json`, and every `eval.deliver` line names the `thread=` it asked about. A card the pane
+was handed and never answered is not left there: the next session the router opens is fed it, and
+`judge.eval_requeued eval=… target=judge` says so.
+
+The handover is triggered by the ask itself. A judgement delivered to a lane with no session, a wedged one, or one
+that has taken prompts and reported no run past `PI_SUPERAGENT_JUDGE_READY_MS`, reaps that session, hands the card
+to your pane, and asks for the replacement there — it does not queue the card where no session will read it.
+`judge.owed_requeued count=N target=judge` names how many owed cards moved with it, and that count is said out
+loud because on 2026-12-15 it was always zero: 71 cards went to the pane, no line recorded a re-ask of a session,
+and a failed session open silenced `judge.reopen` for the rest of the process (the retry remembered its own
+failed attempt and refused to run again).
 
 Settings live in `~/.pi/superagent/config.env`. [`config.example.env`](../config.example.env), shipped
 with the package, explains each setting and its default. Restart to apply a change: the file's value wins over

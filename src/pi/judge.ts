@@ -20,6 +20,9 @@ export interface Judge {
   readonly ready: boolean
   /** The probe gave up: feed this session nothing more, and reap it. */
   readonly wedged: boolean
+  /** Prompts fed to THIS session: 0 while evals are owed is the fault itself, and no reap fixes it (agent-inbox#1761). */
+  readonly asked: number
+  readonly openedAt: number
   prompt(text: string): void
   dispose(): void
 }
@@ -242,6 +245,8 @@ export async function openJudge(sdk: SdkSurface, options: JudgeOptions): Promise
     sessionId: session.sessionId,
     get ready() { return ready },
     get wedged() { return wedged },
+    get asked() { return prompts },
+    openedAt: started,
     prompt: body => {
       // The session failed its probe: the eval it was for goes back to the engine, not into a wedged queue.
       if (wedged) {
