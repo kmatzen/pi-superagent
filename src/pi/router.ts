@@ -110,8 +110,10 @@ export interface RouterConfig {
   judgeStallReportMs?: number
   /** The window the judge's 3 reap-and-reopen tries are counted in, so they age out and recovery can run again. Default 30 min. */
   judgeReopenWindowMs?: number
-  /** Issue to post fleet alerts on. Unset, a stall files a new issue on the watched repository. */
   alertIssue?: number
+  alertRepo?: string
+  requireLabel?: string
+  labelRequiredFor?: ReadonlySet<string>
   /** 'herdr': each worker is its own pi session in a herdr tab. Unset, workers run in-process (tests only). */
   workers?: 'herdr'
   herdrBin?: string

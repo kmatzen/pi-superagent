@@ -107,6 +107,8 @@ export interface GithubSourceOptions {
   onOpen?: (open: readonly IssueState[]) => void
   /** Count of credentials masked on the way in, never the value: a silent mask is indistinguishable from no secret arriving. */
   onCredentialMasked?: (count: number, where: IngestSurface) => void
+  requireLabel?: string
+  labelRequiredFor?: ReadonlySet<string>
 }
 
 
@@ -176,9 +178,15 @@ export class GithubSource {
 
   paidLabels(thread: string): string[] { return this.paidByThread.get(thread) ?? [] }
 
+  private isAuthorizedIssue(issue: IssueState): boolean {
+    if (!this.options.requireLabel || !this.options.labelRequiredFor?.size) return true
+    if (!isListed(issue.author, this.options.labelRequiredFor)) return true
+    return !!issue.labels?.includes(this.options.requireLabel)
+  }
+
   /** The open issues of the last poll, as the sweep's board; empty before the first poll, which is the honest answer. */
   sweepBoard(): SweepCandidate[] {
-    return this.board.map(issue => ({
+    return this.board.filter(issue => this.isAuthorizedIssue(issue)).map(issue => ({
       thread: { source: 'github', id: `#${issue.issue}` },
       updatedAt: issue.updatedAt,
       priority: priorityOf(issue),
@@ -270,6 +278,7 @@ export class GithubSource {
     let priorityGrants = 0
     for (const issue of byPriorityThenOldest(open)) {
       const key = `#${issue.issue}`
+      if (!this.isAuthorizedIssue(issue)) continue
       if (!seen.has(key)) {
         seen.add(key)
         // Every open issue is a request, whoever opened it: agents file their work as the engine's own account.

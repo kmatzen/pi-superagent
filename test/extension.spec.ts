@@ -93,7 +93,7 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
                    freshnessMemoMs?: number; pullEveryMs?: number; openPulls?: number[];
                    maxConcurrent?: number; launchDrainMs?: number; tickStallMs?: number; tickStallReportMs?: number; tickAbandonMs?: number;
                    workerStartMs?: number; closeRecheckMs?: number; scopesWork?: boolean; groupCap?: boolean; clock?: () => number; sizeOf?: (dir: string) => Promise<number>;
-                   judgeReadyMs?: number; judgeStallMs?: number; judgeStallReportMs?: number; alertIssue?: number;
+                   judgeReadyMs?: number; judgeStallMs?: number; judgeStallReportMs?: number; alertIssue?: number; alertRepo?: string;
                    judgeSettleGraceMs?: number; evalTimeoutMs?: number; judgeReopenWindowMs?: number;
                    allowDelegation?: boolean;
                    patchArchive?: (req: { ticketId: string; branch: string; workspace: string }) => Promise<SavedPatch | PatchFailure> } = {}) {
@@ -103,7 +103,7 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
   // One ordered log of the writes to GitHub, so a test can pin the order a person reads the thread in.
   const calls: string[] = []
   const trackers: Array<{ issue: number; id: number; edit: boolean; body: string }> = []
-  const created: Array<{ title: string; body: string }> = []
+  const created: Array<{ title: string; body: string; repo?: string }> = []
   const api: GithubApi = options.githubApi ?? {
     // The fakes deliver everything and let the source's own rules do the filtering, as server.spec does.
     issues: async () => [...feed.issues],
@@ -117,7 +117,7 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
     postComment: async (issue, body, repo) => { calls.push(`post:${issue}`); feed.posts.push({ issue, body, ...(repo ? { repo } : {}) }) },
     closeIssue: async issue => { calls.push(`close:${issue}`); closes.push(issue) },
     // A fleet alert is an issue on the board: the test reads what a person would see without ssh.
-    createIssue: async (title, body) => { created.push({ title, body }); return 900 + created.length },
+    createIssue: async (title, body, repo) => { created.push({ title, body, ...(repo ? { repo } : {}) }); return 900 + created.length },
     // Apart from `calls`: the status comment is edited in place, and the call-order tests pin what a person is notified of.
     upsertComment: async (issue, id, body) => {
       const comment = id ?? 900 + trackers.length
@@ -163,6 +163,7 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
     ...(options.evalTimeoutMs === undefined ? {} : { evalTimeoutMs: options.evalTimeoutMs }),
     ...(options.judgeReopenWindowMs === undefined ? {} : { judgeReopenWindowMs: options.judgeReopenWindowMs }),
     ...(options.alertIssue === undefined ? {} : { alertIssue: options.alertIssue }),
+    ...(options.alertRepo ? { alertRepo: options.alertRepo } : {}),
     ...(options.allowDelegation ? { allowDelegation: true } : {}),
   }
   const workers: Spy[] = []
@@ -3838,6 +3839,15 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/judge\.stall_reported issue=7/)
     for (let i = 0; i < 5; i++) { await f.running.tick(); await settle() }
     expect(f.feed.posts.filter(p => p.issue === 7), 'the repeat is a log line, not a second comment').toHaveLength(1)
+  })
+
+  it('routes router-filed fleet alerts to alertRepo when configured, keeping them off the watched work board', async () => {
+    const f = fixture(true, undefined, undefined, undefined, { judgeFails: true, judgeStallMs: 250, alertRepo: 'org/fleet-infra' })
+    f.addComment('904', 'octocat', 'ship the build fix')
+    await f.running.tick()
+    await until(() => /judge\.stall_reported/.test(readFileSync(join(f.dir, 'engine.log'), 'utf8')), 3000)
+    expect(f.created).toHaveLength(1)
+    expect(f.created[0]!.repo).toBe('org/fleet-infra')
   })
 
   // agent-inbox#1390, measured on the fleet box 2026-12-03/04: the judge session was reaped at 08:36:11Z and every

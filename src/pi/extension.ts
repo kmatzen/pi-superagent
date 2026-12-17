@@ -456,6 +456,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   const github = githubApi
     ? new GithubSource(githubApi, {
         repo: cfg.githubRepo ?? '', self: cfg.githubSelf ?? cfg.self, bots: cfg.bots,
+        ...(cfg.requireLabel ? { requireLabel: cfg.requireLabel } : {}),
+        ...(cfg.labelRequiredFor ? { labelRequiredFor: cfg.labelRequiredFor } : {}),
         onOpen: (open) => { openBoard = open },
         // A mask the operator never hears about is a paste left unrevoked: log the count, never the value.
         onCredentialMasked: (count, where) => log.line('warn', 'github.ingest_credential_masked', { where, count }),
@@ -2635,8 +2637,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     const body = diskLowAlertBody(d, cfg.worktreeRoot)
     const title = `fleet: disk at ${d.freeGb} GB free, under the ${d.floorGb} GB floor (${cfg.githubRepo ?? 'no repo'})`
     const saidOn = cfg.alertIssue
-      ? githubApi.postComment(cfg.alertIssue, body).then(() => cfg.alertIssue)
-      : githubApi.createIssue?.(title, body) ?? Promise.reject(new Error('this github api cannot file an issue'))
+      ? githubApi.postComment(cfg.alertIssue, body, cfg.alertRepo).then(() => cfg.alertIssue)
+      : githubApi.createIssue?.(title, body, cfg.alertRepo) ?? Promise.reject(new Error('this github api cannot file an issue'))
     void saidOn.then(issue => {
       repos.kv.set(DISK_LOW_KEY, { day, issue })
       log.line('info', 'disk.low_reported', { issue, day, freeGb: d.freeGb })
@@ -2892,8 +2894,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     ].join('\n')
     const title = `fleet: the judge decided nothing for ${minutes} minutes (${cfg.githubRepo ?? 'no repo'})`
     const saidOn = cfg.alertIssue
-      ? githubApi.postComment(cfg.alertIssue, body).then(() => cfg.alertIssue)
-      : githubApi.createIssue?.(title, body) ?? Promise.reject(new Error('this github api cannot file an issue'))
+      ? githubApi.postComment(cfg.alertIssue, body, cfg.alertRepo).then(() => cfg.alertIssue)
+      : githubApi.createIssue?.(title, body, cfg.alertRepo) ?? Promise.reject(new Error('this github api cannot file an issue'))
     void saidOn.then(issue => {
       repos.kv.set(JUDGE_ALERT_KEY, { day, issue })
       log.line('info', 'judge.stall_reported', { issue, day, stallSec })
@@ -3967,6 +3969,10 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const judgeStallReportMs = positiveNumber('PI_SUPERAGENT_JUDGE_STALL_REPORT_MS', env.PI_SUPERAGENT_JUDGE_STALL_REPORT_MS)
   const judgeReopenWindowMs = positiveNumber('PI_SUPERAGENT_JUDGE_REOPEN_WINDOW_MS', env.PI_SUPERAGENT_JUDGE_REOPEN_WINDOW_MS)
   const alertIssue = positiveNumber('PI_SUPERAGENT_ALERT_ISSUE', env.PI_SUPERAGENT_ALERT_ISSUE)
+  const alertRepo = env.PI_SUPERAGENT_ALERT_REPO?.trim() || undefined
+  const requireLabel = env.PI_SUPERAGENT_REQUIRE_LABEL?.trim() || undefined
+  const labelRequiredForRaw = (env.PI_SUPERAGENT_LABEL_REQUIRED_FOR ?? '').split(',').map(s => s.trim()).filter(Boolean)
+  const labelRequiredFor = labelRequiredForRaw.length > 0 ? new Set(labelRequiredForRaw) : undefined
   const workerCpus = positiveNumber('PI_SUPERAGENT_WORKER_CPUS', env.PI_SUPERAGENT_WORKER_CPUS)
   const workerTasks = positiveNumber('PI_SUPERAGENT_WORKER_TASKS', env.PI_SUPERAGENT_WORKER_TASKS)
   return {
@@ -4003,6 +4009,9 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(judgeStallReportMs === undefined ? {} : { judgeStallReportMs }),
     ...(judgeReopenWindowMs === undefined ? {} : { judgeReopenWindowMs }),
     ...(alertIssue === undefined ? {} : { alertIssue: Math.floor(alertIssue) }),
+    ...(alertRepo ? { alertRepo } : {}),
+    ...(requireLabel ? { requireLabel } : {}),
+    ...(labelRequiredFor ? { labelRequiredFor } : {}),
     ...(workerQuietMinutes === undefined ? {} : { workerQuietMinutes }),
     ...(workerLeaseMinutes === undefined ? {} : { workerLeaseMinutes }),
     ...(deadlineHours === undefined ? {} : { workerDeadlineHours: deadlineHours }),
