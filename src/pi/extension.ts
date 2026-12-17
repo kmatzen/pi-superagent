@@ -586,15 +586,22 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   const judgeQueue: string[] = []
   /** Reap-and-reopen tries inside one window: past them the pane is the answer, and a person runs `superagent restart`. */
   const JUDGE_REOPENS = 3
+  /** The router's one clock: the injected `deps.now`, the clock the engine stamps its Evals with, the only one a test can move. */
+  const routerNowMs = (): number => Date.parse(deps.now ? deps.now() : new Date().toISOString())
   /** A lifetime reopen allowance self-destructs: 2026-12-15 spent 3 in 19 min and left no judge for 4 h 54 m. */
   const reopenWindowMs = cfg.judgeReopenWindowMs ?? 30 * 60_000
   const judgeReopenAt: number[] = []
-  const reopenTries = (now: number): number => {
+  // INVARIANT (kmatzen/pi-superagent#263): `judgeReopenAt` and `paneFallbackSince` are stamped by `routerNowMs()` and
+  // aged by nothing else — the readers take no clock argument, so a beat's `Date.now()` cannot age a stamp it did not
+  // make. 41 days apart that difference is negative, nothing ages out, `exhausted` is permanent, and only the suite
+  // can see it: on a box the beat's clock and the wall clock are one clock.
+  const reopenTries = (): number => {
+    const now = routerNowMs()
     while (judgeReopenAt.length > 0 && now - judgeReopenAt[0]! > reopenWindowMs) judgeReopenAt.shift()
     return judgeReopenAt.length
   }
-  const recoveryState = (now: number): 'ok' | 'burst' | 'exhausted' => {
-    const tries = reopenTries(now)
+  const recoveryState = (): 'ok' | 'burst' | 'exhausted' => {
+    const tries = reopenTries()
     return tries === 0 ? 'ok' : tries < JUDGE_REOPENS ? 'burst' : 'exhausted'
   }
   /** Set with the spent window's one line, so the refusals that follow are silent. */
@@ -665,7 +672,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   const feedPane = (body: string, reason: string): void => {
     const evalId = evalIdOf(body)
     paneFallbacks += 1
-    paneFallbackSince ||= Date.now()
+    paneFallbackSince ||= routerNowMs()
     if (evalId) fedToPane.set(evalId, body)
     while (fedToPane.size > PANE_MEMORY) {
       const evicted = fedToPane.keys().next().value as string
@@ -745,9 +752,11 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       if (cards.length) sayOwed(cards.length, 'pane', '', OWED_TO_PANE)
     }
   }
-  const reopenJudge = (reason: string, now = Date.now()): void => {
+  /** The window's stamp, on the clock `reopenTries` ages it by: the pairing #263 broke. */
+  const reopenJudge = (reason: string): void => {
     if (judge || judgeOpening) return
-    const tries = reopenTries(now)
+    const now = routerNowMs()
+    const tries = reopenTries()
     if (tries >= JUDGE_REOPENS) {
       // Said once, not once per judgement: the fallback path asks on every delivery (2026-11-24, 480 lines an hour).
       if (!reopenSaid) {
@@ -772,7 +781,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     if (now - live.openedAt < starveMs) return
     const asked = askStarved(live, `the session was fed nothing for ${Math.round((now - live.openedAt) / 1000)}s`)
     if (asked > 0) log.line('warn', 'judge.starved', { session: live.sessionId, asked,
-      ageSec: Math.round((now - live.openedAt) / 1000), recovery: recoveryState(now) })
+      ageSec: Math.round((now - live.openedAt) / 1000), recovery: recoveryState() })
   }
   /** Ask a session that was never asked before reaping it: four reaps of unfed sessions burned the budget on 2026-12-15. */
   const recoverJudge = (reason: string, now = Date.now()): void => {
@@ -784,7 +793,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       }
     }
     if (live) reapJudge(reason)
-    reopenJudge(reason, now)
+    reopenJudge(reason)
   }
   /** The window the readiness probe gives a session's first run; `noteJudge` and the delivery share it. */
   const JUDGE_READY_MS = 120_000
@@ -880,7 +889,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       wedged: judge?.wedged === true,
       asked: judge?.asked ?? 0,
       sessionAgeSec: judge ? Math.max(0, Math.round((now - judge.openedAt) / 1000)) : -1,
-      recovery: recoveryState(now),
+      recovery: recoveryState(),
       prompts: judgeStats.prompts, absorbed: judgeStats.absorbed, runs: judgeStats.runs, settled: judgeStats.settled,
       noDecision: judgeStats.noDecision,
       consecutiveNoDecision,
@@ -888,7 +897,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       decisionClockCarried: !!carriedDecision,
       queued: judgeQueue.length,
       paneFallbacks,
-      paneFallbackAgeSec: paneFallbackSince ? Math.max(0, Math.round((now - paneFallbackSince) / 1000)) : 0,
+      paneFallbackAgeSec: paneFallbackSince ? Math.max(0, Math.round((routerNowMs() - paneFallbackSince) / 1000)) : 0,
       lastDecisionAt: clocks.recorded.at,
       lastDecisionKind: clocks.recorded.kind,
       lastDecisionAgeSec: clocks.recorded.ageSec,
@@ -2833,8 +2842,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   // moved was the age of the last decision, and nothing published it. So publish it, and alarm on it.
   const judgeStallMs = cfg.judgeStallMs ?? 15 * 60_000
   const judgeStallReportMs = cfg.judgeStallReportMs ?? Math.max(300_000, tickMs)
-  /** The clock the engine stamps its Evals with, which is the only one their ages can be measured against. */
-  const engineNowMs = (): number => Date.parse(deps.now ? deps.now() : new Date().toISOString())
+  /** The clock the engine stamps its Evals with, and the only one their ages can be measured against: one reading. */
+  const engineNowMs = routerNowMs
   /** The same measurement the alarm reads, published to the panel, `/api/state` and health.json. */
   const unansweredFields = (now = Date.now()): { unanswered: number; unansweredAgeSec: number; lastAnswerAgeSec: number; turnsFailed: number } => {
     const { ageMs, count } = unansweredEvals(engineNowMs())
@@ -2908,7 +2917,9 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       judgeStallAt = 0
       // The age belongs in health.json every beat, not only with the alarm: a health job sets its own threshold,
       // and an operator sees the number climbing before anything is red.
-      const carried = paneFallbackSince > 0 && now - paneFallbackSince > judgeStallMs
+      // The pane-fallback age is stamped by `routerNowMs()`, so it is aged by it and not by the beat's `now` (#263).
+      const paneAgeMs = paneFallbackSince > 0 ? routerNowMs() - paneFallbackSince : 0
+      const carried = paneAgeMs > judgeStallMs
       const unready = unanswered > 0 && (judge === undefined
         ? true
         // Fed-and-stuck is the probe's shape; fed-NOTHING is the alert's, and both print `ready=false wedged=false`.
@@ -2917,15 +2928,15 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       const fields = { at: new Date(now).toISOString(), lastDecisionAgeSec: ageSec, deliveriesSinceDecision,
         wedged: judge?.wedged === true, session: judge?.sessionId ?? '', ready: judge?.ready === true,
         asked: judge?.asked ?? 0, sessionAgeSec: judge ? Math.max(0, Math.round((now - judge.openedAt) / 1000)) : -1,
-        recovery: recoveryState(now),
+        recovery: recoveryState(),
         paneFallbacks, noDecision: judgeStats.noDecision, consecutiveNoDecision, ...unansweredFields() }
       judgeHealth = carried
         // Triage is running, and this block reading `ok` is how 17 hours of pane fallback read as a working fleet.
-        ? { state: 'error', detail: `no judge session: ${paneFallbacks} judgement(s) answered in the operator's pane for ${Math.round((now - paneFallbackSince) / 60_000)} min`, ...fields }
+        ? { state: 'error', detail: `no judge session: ${paneFallbacks} judgement(s) answered in the operator's pane for ${Math.round(paneAgeMs / 60_000)} min`, ...fields }
         : unready
           // A session that will not run, with evals owed, is the failing part the stall clocks call young: after a
           // reap every owed eval is a fresh attempt, so 4 h 54 m with no session at all read `ok` on 2026-12-15.
-          ? { state: 'error', detail: `judge session ${judge?.sessionId ?? 'none'} is not ready: fed ${judge?.asked ?? 0} eval(s), ${unanswered} eval(s) owed, recovery=${recoveryState(now)}`, ...fields }
+          ? { state: 'error', detail: `judge session ${judge?.sessionId ?? 'none'} is not ready: fed ${judge?.asked ?? 0} eval(s), ${unanswered} eval(s) owed, recovery=${recoveryState()}`, ...fields }
           : { state: 'ok', detail: lastDecisionKind ? `last decision ${lastDecisionKind}` : 'no decision since boot', ...fields }
       return
     }
@@ -2954,7 +2965,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     })
     lastJudgeReport = now
     // The pane-carrying finding is the one a person acts on, and an age alone reads like a slow model lane.
-    const paneMin = paneFallbackSince > 0 ? Math.round((now - paneFallbackSince) / 60_000) : 0
+    const paneMin = paneFallbackSince > 0 ? Math.round((routerNowMs() - paneFallbackSince) / 60_000) : 0
     const healthDetail = paneFallbacks > 0 && paneFallbackSince > 0
       ? `no judge session: ${paneFallbacks} judgement(s) answered in the operator's pane`
         + `${paneMin > 0 ? ` for ${paneMin} min` : ''}, and ${detail}`
