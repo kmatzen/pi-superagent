@@ -12,8 +12,9 @@ const dirs: string[] = []
 const pids: number[] = []
 const SCRIPT = join(import.meta.dirname, '..', 'scripts', 'superagent')
 const FAKE = join(import.meta.dirname, 'fixtures', 'fake-herdr')
-// Ask for a port on a band only this file uses. 8899 was a fixed constant, and a five-day-old dev server
-// held it, so every spec here reddened behind one refusal; the band keeps the suite clear of the other one.
+// Ask the kernel for a port, not a number in a band: 8899 was a fixed constant a dev server held, and a band's
+// guessed number was taken between the free-check and the bind on the runner (EADDRINUSE, port 46144), so
+// `pickPanelPort` holds its probe bound until the peer suite registers one, then releases it for the child router.
 const PANEL_PORT = await pickPanelPort(2)
 chmodSync(FAKE, 0o755)
 
