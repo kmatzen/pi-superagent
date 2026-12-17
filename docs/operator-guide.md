@@ -416,7 +416,10 @@ restart the router with `superagent restart`.
 **An issue that reads as unanswered.** A refusal is an answer, and it is now posted on the issue: "Routing
 decision: not agent work right now", with the judge's reason, the rule it matched, and what reopens the
 question. It is said once per ask, so copies of the same text re-filed by the board do not post again; a
-restated ask, or a comment, puts it back to the judge. The sweep's `routing.coverage` log line counts the
+restated ask, or a comment, puts it back to the judge. A thread its own ticket owns is the exception, and that
+decision stays in the log: the ask is routed to the ticket, not refused, so the page gets no word. The one posted
+on agent-inbox#1749 on 2026-12-16 answered the router's own sweep ask to a person two minutes after that ticket
+reported itself done, and named a worker that had already exited. The sweep's `routing.coverage` log line counts the
 issue `unsaid` when a decision exists in the store and no word reached its page — that is the shape
 agent-inbox#1530 reached on 2026-12-07, and it is the shape that must not read as covered.
 
