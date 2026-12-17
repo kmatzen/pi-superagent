@@ -3898,7 +3898,8 @@ describe('the judge wedges (agent-inbox#1022)', () => {
     // The reopen is async, so one turn can land on the session already reaped (measured 2026-12-13).
     const end = JSON.parse(readFileSync(join(f.dir, 'health.json'), 'utf8')).judge
     expect(end.state, 'with the reopen budget spent, no session, and an eval owed, `ok` is the mask #1761 filed').toBe('error')
-    expect(end.recovery, 'a turn that decided refilled the reopen budget, so recovery can run again').not.toBe('exhausted')
+    // The refill belongs to a run that settles and decides (#1700); this scenario's last run decides nothing, so `ok` is the one reading it cannot earn.
+    expect(end.recovery, 'the pane carried the triage, so the budget is spent or spending: never `ok`').not.toBe('ok')
     expect(end.unanswered, 'with the eval it still owes').toBeGreaterThanOrEqual(1)
     expect(end.detail, 'in the words a person reads, naming the pane that carried triage')
       .toMatch(/answered in the operator's pane/)

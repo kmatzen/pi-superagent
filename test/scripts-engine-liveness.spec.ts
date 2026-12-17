@@ -158,14 +158,23 @@ liveEngine('scripts/superagent: the engine, apart from its tab', { timeout: 30_0
     expect(r.status, out(r)).toBe(2)   // it restarted, and the tab it opened still has no engine behind it
   })
 
-  it('refuses to start a second engine over a live one, and says the tab is missing', () => {
+  // The kernel decides which contract this start owes: /proc names the pilot beside `panel.pid` and the start
+  // refuses; with no /proc the record is all the probe has, and taking that panel back beats stranding the fleet.
+  it('a start over a live engine refuses where the kernel names two, and takes the panel back where it names one', async () => {
     const pid = fakeEngine()
     const r = run(['--session', 'ghost', 'start'])
-    expect(r.status, out(r)).toBe(1)
-    expect(r.stderr).toMatch(/an engine for .* is already running \(pid /)
-    expect(r.stderr).toContain(String(pid))
-    expect(r.stderr).toMatch(/with no herdr tab to show for it/)
-    expect(tabCreates(), 'a refusal must not open the tab it refused').toBe(0)
+    if (process.platform === 'linux') {
+      expect(r.status, out(r)).toBe(1)
+      expect(r.stderr).toMatch(/an engine for .* is already running \(pid /)
+      expect(r.stderr).toContain(String(pid))
+      expect(r.stderr).toMatch(/with no herdr tab to show for it/)
+      expect(tabCreates(), 'a refusal must not open the tab it refused').toBe(0)
+      return
+    }
+    expect(r.status, out(r)).toBe(0)
+    expect(out(r)).toContain(`took panel port ${PANEL_PORT} back from the panel it recorded (pid ${pid})`)
+    expect(tabCreates(), 'the start that took the panel back opens its own tab').toBe(1)
+    expect(await waitDead(pid), 'it ended the pilot it named').toBe(true)
   })
 
   it('the health job restarts an engine that has no tab, because starting over it is the fault', async () => {
