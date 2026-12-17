@@ -4244,6 +4244,28 @@ describe('the judge recovery heals itself (agent-inbox#1761)', () => {
       .toBeGreaterThan(3)
     expect(log, 'a budget that ages out never says it is spent').not.toMatch(/judge\.reopen_exhausted/)
   }, 30_000)
+
+  it('the reopen window ages by the clock that stamps it, so `exhausted` is not a life sentence', async () => {
+    // #263: stamped by `Date.now()`, aged by the beat's clock, so a fixture clock behind the wall clock can never
+    // out-age them. The window is short in router time, long in real time: only aging by the stamping clock moves it.
+    let now = Date.parse('2026-11-05T12:00:00Z')
+    const f = fixture(true, undefined, undefined, undefined,
+      { judgeReadyMs: 20, judgeStallMs: 60, judgeStallReportMs: 40, evalTimeoutMs: 120,
+        judgeReopenWindowMs: 5 * 60_000, clock: () => now })
+    for (let i = 0; i < 8; i++) {
+      f.addComment(`263${i}`, 'octocat', `and look at ${i} too`, new Date(now).toISOString())
+      await f.running.tick()
+      await settle()
+      await f.running.tick()
+      await settle()
+    }
+    expect((logOf(f.dir).match(/judge\.reopen /g) ?? []).length, 'the reopen allowance is spent').toBe(3)
+    expect(healthOf(f.dir).recovery, 'and health reads the state the scenario earned').toBe('exhausted')
+    // No decision and no restart between the two reads, so an unspent window is the only thing that spends `exhausted`.
+    now += 6 * 60_000
+    await f.running.tick()
+    expect(healthOf(f.dir).recovery, 'the window ages out on the clock that stamped it').not.toBe('exhausted')
+  }, 30_000)
 })
 
 // agent-inbox#1127: a worker that ends `waiting` says what it is waiting for. The rule that nobody had to name a
