@@ -1,7 +1,7 @@
 // The refusal is a routing decision, and #1530 proved a Decision the asker cannot read is a blank page: three
 // `ignore` judgements, 24 copies of the same ask dropped as restatements, and no word on its page overnight.
 import { describe, expect, it, vi } from 'vitest'
-import { Engine, MemoryRepositories, declineMessage, formatCoverage, routingCoverage } from '../src/core/index.ts'
+import { Engine, MemoryRepositories, declineMessage, formatCoverage, ownerOnThread, reasonText, routingCoverage } from '../src/core/index.ts'
 import type { Assessor, Candidate, ChannelRef, Decision, EngineOptions, Executor, Outcome, Policy, Trigger } from '../src/core/index.ts'
 
 const member = { source: 'github', id: 'matzen' }
@@ -107,6 +107,21 @@ describe('the refusal an asker can read', () => {
     h.decide({ kind: 'ignore', reason: { code: 'noAdmissible' } })
     expect(h.repo.decisions.byThread('github:#1532')).toHaveLength(1)
     expect(h.notices()).toHaveLength(0)
+  })
+
+  it('posts nothing when the Thread already has a Ticket that owns the ask (agent-inbox#1749)', () => {
+    const h = harness()
+    h.engine.receive(ask('sweep', '1749', ASK, 4, false)); h.pump()
+    h.decide({ kind: 'ignore', reason: ownerOnThread('ticket-1', false) })
+    expect(h.repo.decisions.byThread('github:#1749'), 'the Decision is still recorded').toHaveLength(1)
+    expect(h.notices(), 'the sweep asks the router itself, and a Ticket owns that page').toHaveLength(0)
+  })
+
+  it('names the worker it checked, and claims nothing about one that is gone (agent-inbox#1749)', () => {
+    expect(reasonText(ownerOnThread('ticket-1', true))).toContain('its worker gets this thread\'s messages')
+    const gone = reasonText(ownerOnThread('ticket-1', false))
+    expect(gone).toContain('Ticket ticket-1')
+    expect(gone, 'the sentence posted on #1749 named a worker that had already exited').not.toContain('its worker gets')
   })
 })
 
