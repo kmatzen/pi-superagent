@@ -25,7 +25,7 @@ models themselves, one that dropped a batch of requests and another that revived
 ## Running the checks
 
 ```sh
-scripts/check-formal    # all three specifications, about five minutes
+scripts/check-formal    # every specification, about five minutes
 ```
 
 The script needs a JDK (`brew install openjdk`, or point `JAVA` at one) and downloads `tla2tools.jar` to
@@ -75,6 +75,44 @@ fails the run the day the stranded ticket stops reproducing.
   when it is retired. An ended record never becomes live again.
 - **W5 ZombieTabsGone.** After any finite number of launches, every dead agent's tab is eventually closed:
   the workspace cannot fill up with abandoned tabs.
+
+### Compaction
+
+`Compaction.tla` models one conversation with two compactors: an extension that defers its
+compaction to the settle boundary, and pi-core, which compacts between turns once
+`contextTokens > contextWindow - reserveTokens`. Neither sees the other's intent.
+
+- **C1 TruthfulCancel.** A reported cancellation means nothing was applied.
+- **C2 TruthfulApplied.** A reported application means a summary covering the target exists.
+- **C3 NoSilentLoss.** A settled request always tells the person something.
+- **C4 SingleCompaction.** One request compacts the history at most once, whichever machine acts.
+- **C5 NoReadWhileWriting.** The guard reports only after the run it read has stopped.
+
+Measured on Boxframe session `01a2903a` 2026-12-20: the projected context crossed 204,800
+(245,760 minus a 40,960 reserve) at 205,643 tokens, pi-core compacted 2m33s after an extension
+asked for a compaction, and the extension's guard classified the resulting `compaction` entry
+and re-primed `system` message as "the conversation advanced". It reported *No compaction was
+applied* over a history it had just shrunk to 63,772 tokens. `CompactionLegacy.cfg` models that
+shipped rule and `scripts/check-formal` requires TLC to find the C1 violation in it, so the
+model keeps proving the bug is real rather than only describing the fix.
+
+### Goal lifecycle
+
+`GoalLifecycle.tla` models one goal through runs, pauses, and the abort that ends a run, whose
+cause is one of three: a person, a compaction, or the provider.
+
+- **C1 Attribution.** The record blames a person only when a person acted in that run.
+- **C2 NoStrand.** A settled run that leaves the goal active leaves a continuation armed.
+- **C3 PauseClearsAutoContinue.** A paused goal does not keep believing it may continue alone.
+- **C4 AllowanceBound.** The autonomous-run allowance is a bound.
+- **C5 OnlyResumeReactivates.** Only Resume brings a paused goal back.
+- **C6 UserPauseFromUserCause.** A user pause records the user's act as its cause.
+
+The same 2026-12-20 abort reached pi-goal-x, whose handlers treat any signalled abort as a
+person pressing Escape. The goal file recorded `stopReason: "user"`, auto-continue off, for an
+operator who pressed nothing; the ledger pairs show `goal_paused reason=user` at 19:51:00.128
+and the scheduler's `Scheduling paused` 33 ms later. `GoalLifecycleLegacy.cfg` models that
+attribution, and the checker requires its C1 violation.
 
 ## Interpreting the results
 

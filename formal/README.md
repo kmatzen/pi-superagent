@@ -1,7 +1,7 @@
 # TLA+ models
 
 A worker finishes just as the router restarts. Should the router start another worker, adopt the
-one it finds, or close the tab? Small differences in timing matter here. These three models let
+one it finds, or close the tab? Small differences in timing matter here. These models let
 TLC, the TLA+ model checker, explore the possible orderings within a set of bounds. Start with
 the model closest to the code you’re changing.
 
@@ -31,13 +31,15 @@ it must produce (`\* EXPECT "Temporal properties were violated"`), so `scripts/c
 ticket and fails the run the day it stops reproducing. No JDK on the machine? The jar in
 `~/.cache/tla2tools` runs in a JRE container:
 `docker run --rm -v ~/.cache/tla2tools:/lib/tla2tools:ro -v "$PWD:/spec" -w /spec eclipse-temurin:17-jre java -cp /lib/tla2tools/tla2tools.jar tlc2.TLC -config TicketBudget-refill.cfg TicketBudget.tla`.
+| [Compaction.tla](Compaction.tla) | An extension's compaction request against pi-core's own compaction in `pi-context` | 17 |
+| [GoalLifecycle.tla](GoalLifecycle.tla) | Goal states, pauses, and who an abort blames in `pi-goal-x` | 14 |
 
 Each accompanying `.cfg` file sets the bounds and selects the properties to check.
 [Property definitions and assumptions](../docs/formal-verification.md)
 
 ## Run the checks
 
-From the repository root, run `scripts/check-formal`. All three checks take about five minutes and
+From the repository root, run `scripts/check-formal`. All checks take about five minutes and
 require a JDK. The script downloads the TLC jar on first use. To rerun just the intake model, run
 this command from the `formal/` directory.
 
