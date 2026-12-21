@@ -16,6 +16,7 @@ terminal tabs as agents start, finish and leave tabs behind.
 | --- | --- | --- | --- |
 | [`Ticket.tla`](../formal/Ticket.tla) | the engine's ticket lifecycle (`src/core`) | 12,325,891 (1,398,882) | 7 |
 | [`Intake.tla`](../formal/Intake.tla) | the GitHub source (`source-github.ts`) | 565,551 (113,281) | 6 |
+| [`IntakeGrant.tla`](../formal/IntakeGrant.tla) | intake authorization: the gate, the poll's admit, the comment path (`source-github.ts`) | 2,625 (6 designs' runs, 32–2,625) | 6 |
 | [`Workers.tla`](../formal/Workers.tla) | worker records, tabs and agents (`herdr-workers.ts`) | 347 (94) | 5 |
 
 The counts include repeat visits to a state. The numbers in parentheses count each distinct
@@ -65,6 +66,37 @@ fails the run the day the stranded ticket stops reproducing.
 - **C5 BotNeverHuman.** A bot's comment is never accepted as a person's.
 - **C6 NoLoss.** Through a crash, every posted comment is eventually accepted, and every issue opened
   after the first look eventually fires.
+- **C7 SweepNeverHuman.** A sweep trigger never enters the engine as a person's request.
+- **C8 OneSweepInFlight.** One sweep trigger is in flight at a time.
+
+### `IntakeGrant.tla`: who may start a worker
+
+Filed by inbox#1796: the fleet's own
+bot opened the issue, the operator commented `fix it`, and three days later no worker had run and
+nothing said the issue was waiting. One model, five configurations, one property set — see
+[design-intake-grant.md](design-intake-grant.md) for the verdict and the change it licenses.
+
+- **S1 LaunchIsAskedFor.** Every launch traces to something a person can point at: their own issue,
+  their label, or their comment. Only the no-gate design breaks it, and that is its price.
+- **S2 SlotBound.** The automation lane takes one slot at a time, so auto-granting it cannot fill the box.
+- **S4 NoUnaskedAutomationStart.** Every automation-authored issue that started work has a human act on
+  that issue. This is the guarantee the label gate exists to buy, stated for the class it guards.
+- **L1 IntentLeadsToWork.** A person's act on an open issue eventually gets a worker, and no label is
+  owed for it. **The shipped gate fails this**, and the counterexample is the ticket: the engine reads
+  the comment, the issue never reaches the board, no worker is launched, and the trace's last state
+  stutters forever.
+- **L2 NoSilentHold.** A hold is never silent: an open issue the engine holds a person's act for, and
+  has not launched, eventually says so to a person. The shipped gate fails this too.
+- **L3 HumanOpenNoWait.** A human-opened issue never waits on a label — every design keeps it.
+
+`Label` carries **no fairness** in any configuration: a person adding a label is an act the model may
+leave undone forever, because the property under test is exactly that a design must not depend on it.
+`Comment` carries `WF` — the operator does speak, and the ticket is the record that they did.
+
+`IntakeGrant-comment-quiet` is the result worth reading twice: it passes with no notice action in the
+model at all. Granting on the human act removes the permanent hold, and L2 is about the permanent hold,
+so the loud notice buys no liveness here. It stays in the design for the holds this model leaves out of
+bounds — a crashed worker, a spent launch budget (`TicketBudget-nofill`'s stranded ticket), no free slot.
 
 ### `Workers.tla`: tabs, records and the sweep
 
