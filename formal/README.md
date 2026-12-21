@@ -9,6 +9,7 @@ the model closest to the code you’re changing.
 | --- | --- | ---: |
 | [Ticket.tla](Ticket.tla) | Ticket lifecycle in `src/core/` | 924,784 |
 | [Intake.tla](Intake.tla) | GitHub polling in `src/pi/source-github.ts`, and the ready sweep's trigger at `engine.receive` | 385,777 |
+| [IntakeGrant.tla](IntakeGrant.tla) | Who may start a worker: `isAuthorizedIssue`, the poll's admit, and the ungated `commentTriggers` in `src/pi/source-github.ts` | 2,625 with the comment grant, 1,235 as shipped |
 | [Sweep.tla](Sweep.tla) | The ready sweep's own rules in `Intake.sweep` (`src/core/intake.ts`) | 482 |
 | [Workers.tla](Workers.tla) | Worker records and herdr tabs in `src/pi/herdr-workers.ts` | 94 |
 | [TicketBudget.tla](TicketBudget.tla) | The launch budget a ticket may spend: `standingAskEntitled` + `regrant` in `src/pi/extension.ts`, and `REGRANT_CAP`'s per-day window | 24 with the refill, 18 without |
@@ -33,6 +34,16 @@ ticket and fails the run the day it stops reproducing. No JDK on the machine? Th
 `docker run --rm -v ~/.cache/tla2tools:/lib/tla2tools:ro -v "$PWD:/spec" -w /spec eclipse-temurin:17-jre java -cp /lib/tla2tools/tla2tools.jar tlc2.TLC -config TicketBudget-refill.cfg TicketBudget.tla`.
 | [Compaction.tla](Compaction.tla) | An extension's compaction request against pi-core's own compaction in `pi-context` | 17 |
 | [GoalLifecycle.tla](GoalLifecycle.tla) | Goal states, pauses, and who an abort blames in `pi-goal-x` | 14 |
+
+`IntakeGrant.tla` answers one question with five configurations and one property set, and the answer is
+in [docs/design-intake-grant.md](../docs/design-intake-grant.md). Its whole argument is a modelling
+choice written in the header: **`Label` carries no fairness**, so TLC may leave a person's label undone
+forever — which is precisely the property under test, because a design must not depend on a human act
+that nothing obliges a human to take. `IntakeGrant-shipped` is the deployed gate, and its result *is*
+the counterexample (a person comments `fix it`, the engine reads it, no worker is ever launched, and the
+last state of the trace is a stuttering one), so `check-formal` requires that violation;
+`IntakeGrant-comment` fixes it; `IntakeGrant-opsoauto` and `IntakeGrant-nogate` price the two shortcuts
+people reach for.
 
 Each accompanying `.cfg` file sets the bounds and selects the properties to check.
 [Property definitions and assumptions](../docs/formal-verification.md)
