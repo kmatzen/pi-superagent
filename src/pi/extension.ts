@@ -1121,6 +1121,18 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
 
   const LOCAL_PATCH = 'router:local-patch'
   const localPatches = (): Record<string, string> => repos.kv.get<Record<string, string>>(LOCAL_PATCH) ?? {}
+  /** The entry is a claim about a file the sweep can delete; it still holds the gate, because a missing file is
+   *  evidence for a person, not a licence to close (#1504). Loud once per ticket. */
+  const goneLogged = new Set<string>()
+  const patchHoldsWork = (ticketId: string): boolean => {
+    const file = localPatches()[ticketId]
+    if (!file) return false
+    if (!existsSync(file) && !goneLogged.has(ticketId)) {
+      goneLogged.add(ticketId)
+      log.line('warn', 'patch.archive_gone', { ticket: ticketId, file })
+    }
+    return true
+  }
   const notePatch = (ticketId: string, saved: SavedPatch): SavedPatch => {
     const rows = localPatches()
     const file = isPublished(saved) ? undefined : saved.file
@@ -1147,7 +1159,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         // quoted context reads as its author wrote it (agent-inbox#1085).
         text: unescapeControlTokens(receiptText(channel.thread, origin,
           { ...run, ...(run.branch ? { workspace: `${cfg.worktreeRoot}/${ticket.id}` } : {}), ...(saved ? { patch: saved } : {}) },
-          relaunched, tracker.url(ticket.id), checksPending(ticket), reads)) })
+          relaunched, tracker.url(ticket.id), checksPending(ticket), reads, closer.deferral(ticket.id))) })
     }
     // Synchronous when nothing is in flight: the receipt of a report that closes its issue must be on the thread
     // before the door closes, and a promise — even a resolved one — puts it after (the close is in this tick).
@@ -1361,8 +1373,14 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   }
 
   const closer = new IssueCloser({
-    tickets: repos.tickets, kv: repos.kv, pullApi, home, log, pendingCheck: ticketId => !!wakes()[ticketId],
-    undelivered: ticketId => !!localPatches()[ticketId],
+    tickets: { get: id => repos.tickets.get(id), open: () => repos.tickets.open(), list: () => repos.tickets.list() },
+    kv: repos.kv, pullApi, home, log, pendingCheck: ticketId => !!wakes()[ticketId],
+    undelivered: patchHoldsWork,
+    // `sayOnThread` refuses ended tickets, and the deferral that cost 67 hours (agent-inbox#1757) is exactly one.
+    notify: (ticket, noticeId, text) => {
+      const channel = ticket.channels[0]
+      if (channel) outbox.send({ id: noticeId, channel, kind: 'notice', ticketId: ticket.id, text })
+    },
     ...(githubApi?.closeIssue ? { closeIssue: (issue: number) => githubApi.closeIssue!(issue) } : {}),
     flushReplies: async () => { outbox.flush(); await outbox.drained() },
     ...(cfg.keepIssuesOpen ? { keepIssuesOpen: true } : {}),
