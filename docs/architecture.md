@@ -226,6 +226,7 @@ To start over, stop the router and delete the directory. On the next start, the 
 | No trigger accepted twice | content-derived ids | `Intake.tla` C4 |
 | A bot never passes for a person | bot patterns and the policy gate | `Intake.tla` C5 |
 | Only authors admitted by the source scope reach the judge or a worker | the source scope, `scopeOf` | tests only |
+| No label gates a launch, and every open issue in scope gets an answer | the revision event, the counted skip reasons, `TRIAGE_SOURCE_STAFF_BOUND` | `Triage.tla` T1, T2, T5 (planned, design-triage-not-labels.md) |
 | A ticket with a pull request ends with it, as merged or closed | binding before the report, `threadClosed` | tests only |
 | A live agent's tab is never swept | the liveness check in `closeStaleTabs` | `Workers.tla` W2, W4 |
 | Dead workers' tabs do not pile up | the sweep and the linger close | `Workers.tla` W5 |
@@ -237,6 +238,11 @@ To start over, stop the router and delete the directory. On the next start, the 
 - [Ask and Delivery: one object each, two lifecycles](design-ask-vs-delivery.md) — superseded by the asks-system removal (PR #84); kept as the record of the failure class. Why the
   guarantee above, "a ticket with a pull request ends with it", costs seven rules, and the split that makes
   it one.
+- [Triage, not labels: every issue revision gets an answer](design-triage-not-labels.md) — accepted. Why
+  no label gates a launch, how an issue's own edit becomes an event, what answers the 8-of-10 open issues a
+  gate made invisible, and the S1′ the operator bought with S1.
+- [Intake authorization: who may start a worker](design-intake-grant.md) — superseded by the design above;
+  kept for `formal/IntakeGrant.tla`, its five configurations, and the price each one pays.
 - [Thread lifecycle and mandate lifecycle: the door is an exception](design-thread-and-mandate-lifecycles.md) — design debt, not a plan. Why the guarantee above,
   "a person's stop is final", is derived from one `kind !== 'conversation'` test at five sites, and the signal
   that says to split the two lifecycles for real.
