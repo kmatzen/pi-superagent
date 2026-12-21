@@ -265,7 +265,7 @@ export interface RunningRouter {
   setPaused(v: boolean): void
   isPaused(): boolean
   /** Workers on a run (against the cap), parked between runs, and queued: the panel's load line. */
-  load(): { running: number; parked: number; queued: number; maxWorkers: number; starved: number; oldestStarvedH: number; unanswered: number; declined: number; swept: number, freeGb?: number }
+  load(): { running: number; parked: number; queued: number; maxWorkers: number; starved: number; oldestStarvedH: number; unanswered: number; declined: number; swept: number; heldForLabel: number, freeGb?: number }
   /** The judge: last decision's age in seconds, its counters, and whether the watchdog calls it stalled. */
   judgeState(): Record<string, unknown>
 }
@@ -442,15 +442,21 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   // unstarted, the oldest 45 hours, while every published number read healthy. The source owns the board, so it
   // hands it over on every poll rather than the metric making a second API call.
   let openBoard: readonly IssueState[] = []
-  const starvation = (): { starved: number; oldestStarvedH: number; unanswered: number; declined: number } =>
-    starvationOf({
+  const starvation = (): {
+    starved: number; oldestStarvedH: number; unanswered: number; declined: number; heldForLabel: number
+  } => ({
+    ...starvationOf({
       board: openBoard, open: repos.tickets.open(), all: repos.tickets.list(),
       // The judge's answer lives on the thread, keyed by source, which is where the counter stopped reading.
       askOf: (thread) => { const t = repos.threads.get(`github:${thread}`); return {
         decisions: repos.decisions.byThread(`github:${thread}`),
         judging: !!t?.evaluating || (t?.pending.length ?? 0) > 0,
       } },
-    })
+    }),
+    // Read off the source, not `openBoard`: the gate lives there, so the number cannot disagree with the door
+    // that dropped the issue (agent-inbox#1826).
+    heldForLabel: github?.heldForLabel().length ?? 0,
+  })
   /** The judge's unanswered work this pass: read once per poll, because the lane asks per open issue. */
   let judgeQueued = 0
   const github = githubApi
@@ -459,6 +465,14 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         ...(cfg.requireLabel ? { requireLabel: cfg.requireLabel } : {}),
         ...(cfg.labelRequiredFor ? { labelRequiredFor: cfg.labelRequiredFor } : {}),
         onOpen: (open) => { openBoard = open },
+        // The gated pool in the trail when it changes: a board filling with held asks used to read as a drained
+        // fleet, because no published number separated the two (agent-inbox#1826).
+        onHeldForLabel: (held) => log.line('info', 'github.held_for_label', {
+          count: held.length,
+          issues: held.map(i => `#${i.issue}`).join(','),
+          oldest: held[0]?.createdAt ?? '',
+          requires: cfg.requireLabel ?? '',
+        }),
         // A mask the operator never hears about is a paste left unrevoked: log the count, never the value.
         onCredentialMasked: (count, where) => log.line('warn', 'github.ingest_credential_masked', { where, count }),
         // The standing queue, given its launch back: the source offers every open issue that is not an ask to

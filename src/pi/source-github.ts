@@ -105,6 +105,9 @@ export interface GithubSourceOptions {
   /** The open board on every poll: the router publishes how much open work waits for a slot, and nobody
    *  downstream may re-read GitHub to find out. */
   onOpen?: (open: readonly IssueState[]) => void
+  /** The issues the label gate holds back, on every poll whose answer changed: an uncounted pool reads exactly
+   *  like an empty board (agent-inbox#1826 — five mirrors sat 2.7 days on a tick line that said drained). */
+  onHeldForLabel?: (held: readonly IssueState[]) => void
   /** Count of credentials masked on the way in, never the value: a silent mask is indistinguishable from no secret arriving. */
   onCredentialMasked?: (count: number, where: IngestSurface) => void
   requireLabel?: string
@@ -165,6 +168,8 @@ export class GithubSource {
   private paidByThread: ReadonlyMap<string, string[]> = new Map()
   /** Polls in a row a seen issue has been missing from the open listing without GitHub saying it closed. */
   private readonly missing = new Map<string, number>()
+  /** Sentinel `'\u0000'`, not `''`: an empty pool on the first poll is an answer worth reporting. */
+  private lastHeldKeys = '\u0000'
 
   constructor(private readonly api: GithubApi, private readonly options: GithubSourceOptions,
               private readonly store: PositionStore, private readonly now: () => number = () => Date.now()) {}
@@ -178,10 +183,23 @@ export class GithubSource {
 
   paidLabels(thread: string): string[] { return this.paidByThread.get(thread) ?? [] }
 
+  /** The label gate's own answer: true only for a gated author login carrying no required label, so the count is
+   *  the pool a person's label releases, not every unstaffed ask. The ready sweep's board filter and the intake
+   *  loop's `continue` both ask this one door, so the published number is what those two dropped (agent-inbox#1826). */
+  isHeldForLabel(issue: IssueState): boolean {
+    if (!this.options.requireLabel || !this.options.labelRequiredFor?.size) return false
+    if (!isListed(issue.author, this.options.labelRequiredFor)) return false
+    return !issue.labels?.includes(this.options.requireLabel)
+  }
+
   private isAuthorizedIssue(issue: IssueState): boolean {
-    if (!this.options.requireLabel || !this.options.labelRequiredFor?.size) return true
-    if (!isListed(issue.author, this.options.labelRequiredFor)) return true
-    return !!issue.labels?.includes(this.options.requireLabel)
+    return !this.isHeldForLabel(issue)
+  }
+
+  /** The held pool of the last poll, oldest first, off the listing the sweep already read (no extra request). */
+  heldForLabel(): readonly IssueState[] {
+    return this.board.filter(issue => this.isHeldForLabel(issue))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
   }
 
   /** The open issues of the last poll, as the sweep's board; empty before the first poll, which is the honest answer. */
@@ -253,6 +271,13 @@ export class GithubSource {
     this.lastOpen = new Set<string>([...open.map(i => `#${i.issue}`), ...pulls.map(n => `#${n}`)])
     this.priorityThreads = new Set(open.filter(priorityOf).map(i => `#${i.issue}`))
     this.paidByThread = new Map<string, string[]>(open.map(i => [`#${i.issue}`, paidLabelsOf(i)] as [string, string[]]).filter(([, labels]) => labels.length > 0))
+    // On change only: a line every 30 s for the same five mirrors buries the one change worth reading.
+    const held = this.heldForLabel()
+    const heldKeys = held.map(i => `#${i.issue}`).join(' ')
+    if (heldKeys !== this.lastHeldKeys) {
+      this.lastHeldKeys = heldKeys
+      this.options.onHeldForLabel?.(held)
+    }
     const seen = new Set(stored ?? [])
     // Issues already open at the first look are history: the first version fired them all as requests.
     if (!stored) {

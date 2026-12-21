@@ -175,6 +175,11 @@ Two numbers, because one number answered two questions silently and disagreed wi
   to answer, not an answer, so that ask stays starved; a new trigger on the thread puts the question back to the
   judge, and the ask is starved again from that moment. `unanswered` keeps counting a refusal: the issue is open
   and nobody is on it, which is what that number asks.
+- **`heldForLabel`** (2026-12-21, agent-inbox#1826) — open issues the router's label gate drops: an author in
+  `PI_SUPERAGENT_LABEL_REQUIRED_FOR` carrying no `PI_SUPERAGENT_REQUIRE_LABEL`. It is a slice of `starved`, counted
+  apart because the two have different remedies: a free slot unblocks `starved`, and unblocks nothing here — only
+  a person's label does. Measured 2026-12-21, six mirrored asks sat 2.7 days at
+  `running=0 cap=8 starved=10`, the tick line reading a drained fleet while the gate silently dropped every one.
 - The gap `unanswered - starved` is work that ran and ended on a ticket nobody reviewed. Capacity does not close
   it; only review does. Measured at deploy: `starved=2`, `unanswered=4`, oldest 46.9h.
 - No label is counted: labels were deleted on 2026-11-11 (see `docs/design-decisions.md`, "Delete the labels").
