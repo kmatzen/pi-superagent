@@ -77,6 +77,11 @@ export class Engine {
     this.repo.atomic(() => { this.tickets.threadClosed(thread, outcome, isoTime(at)) })
   }
 
+  /** Settle a ticket whose home conversation closed on GitHub, on the Threads it follows (see `Tickets.endOnClosedConversation`). */
+  endOnClosedConversation(ticketId: string): 'ended' | 'busy' | 'nothing' {
+    return this.repo.atomic(() => this.tickets.endOnClosedConversation(ticketId))
+  }
+
   /** End tickets whose question the closes made moot (see `Tickets.closeAnsweredAsks`), returning the ids, for the note. */
   closeAnsweredAsks(at?: string): string[] {
     let ended: string[] = []

@@ -2166,6 +2166,32 @@ describe('a pull request per ticket', () => {
     expect(f.receipts('492')).toContain('#492 merged: https://github.com/o/r/pull/79. This ticket is done.')
   })
 
+  it('a ticket on a closed conversation whose own pull request landed ends, instead of outliving the thread (#270)', async () => {
+    // Measured 2026-12-21 on the live board: 34 open tickets point at issues GitHub has closed, 31 of them skipped
+    // by this sweep for following their own ended pull request. The skip waits for work to end the ticket, and for a
+    // worker that answered `blocked` after the merge that wait is forever: the thread to answer in is closed.
+    const pulls = pullsFake()
+    const f = fixture(true, undefined, undefined, undefined, { pullApi: pulls.api })
+    const ticket = await working(f, '497')
+    pulls.open('o/r', 85)
+    f.workers[0]!.report!({ state: 'blocked', summary: 'pushed it', question: 'Merge as-is?', pullRequests: ['https://github.com/o/r/pull/85'] })
+    await f.running.tick()
+    pulls.end('o/r', 85, true, '2026-12-20T01:00:00Z')
+    f.addComment('497', 'octocat', 'one more thing: does it handle the empty case?', '2026-12-20T02:00:00Z')
+    await f.running.tick()
+    await settle()
+    expect(f.workers.length, 'the answer resumed the work after the merge').toBe(2)
+    f.workers[1]!.report!({ state: 'blocked', summary: 'no, it throws', question: 'Which behaviour do you want?' })
+    await f.running.tick()
+    expect(ticket().ended, 'the open question holds the ticket alive while the thread is alive').toBeUndefined()
+    // The merge closed the issue, so nobody can answer the question, and this sweep is all that is left.
+    f.feed.issues.splice(f.feed.issues.findIndex(i => i.issue === 497), 1)
+    f.feed.closedIssues = [497]
+    await f.running.tick()
+    expect(ticket().ended, 'the landed pull request settles it').toMatchObject({ outcome: 'merged', by: 'executor' })
+    expect(f.receipts('497')).toContain('#497 merged: https://github.com/o/r/pull/85')
+  })
+
   it('a finished worker whose pull request awaits a merge gives up its agent, and the merge still ends the ticket', async () => {
     // Measured 2026-11-09: 15 tickets sat `ready` on an unmerged pull request, 4h to 21h each, each holding a
     // tab, an agent and a slot while nobody was working. formal/Ticket.tla R5 is the claim.

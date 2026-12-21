@@ -2308,14 +2308,24 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
           if (closedSaid[channel.thread]) { delete closedSaid[channel.thread]; closedSpoke = true }
           continue
         }
-        // A merge closes the issue it names: the ticket ends with its pull request once the work finishes, not as a stop.
-        if (ticket.follows?.some(f => f.own && f.closed)) continue
         // Absence from the open list is the hint; GitHub's answer on this issue is the fact. Measured
         // 2026-11-09: a thread missing from the list stopped a live ticket whose issue was open all along, and
         // the stopped ticket then took no comment, so a person's reply reached nothing.
         const state = github?.issueState ? await github.issueState(Number(channel.thread.slice(1))) : 'closed'
         if (state !== 'closed') {
           if (state === 'unknown') log.line('warn', 'conversation.state_unknown', { ticket: ticket.id, thread: channel.thread })
+          continue
+        }
+        // A merge closes the issue it names: the ticket ends with its pull request once the work finishes, not as a stop.
+        if (ticket.follows?.some(f => f.own && f.closed)) {
+          // GitHub confirmed the closure, so the answer this ticket waits on cannot arrive: the pulls settle it.
+          const question = ticket.attention?.question
+          if (engine.endOnClosedConversation(ticket.id) === 'ended') {
+            pullEnded(ticket.id, question)
+            refreshTracker(ticket.id)
+            log.line('info', 'ticket.conversation_settled', { ticket: ticket.id, thread: channel.thread,
+              outcome: repos.tickets.get(ticket.id)?.ended?.outcome })
+          }
           continue
         }
         try {
