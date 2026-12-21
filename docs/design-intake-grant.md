@@ -1,5 +1,12 @@
 # Intake authorization: who may start a worker
 
+> **Superseded (2026-12-21)** by [design-triage-not-labels.md](design-triage-not-labels.md). The operator
+> rejected the design this note licensed — a listed human's comment granting the launch — because it keeps
+> the shape the ruling rejects: *the launch waits on a human act.* Read this note for the model, the five
+> configurations, and the price list; read that one for what the fleet is building. `formal/IntakeGrant.tla`
+> stays, gains a `GrantTriage` configuration, and keeps every existing expectation, `nogate`'s S1
+> counterexample included.
+
 Filed by inbox#1796, measured
 2026-12-21: the fleet's own bot opened the issue, the operator commented `fix it`, and three days
 later no worker had run, no label had been added, and nothing on the issue said it was waiting.

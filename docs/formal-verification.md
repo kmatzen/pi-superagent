@@ -74,7 +74,8 @@ fails the run the day the stranded ticket stops reproducing.
 Filed by inbox#1796: the fleet's own
 bot opened the issue, the operator commented `fix it`, and three days later no worker had run and
 nothing said the issue was waiting. One model, five configurations, one property set — see
-[design-intake-grant.md](design-intake-grant.md) for the verdict and the change it licenses.
+[design-intake-grant.md](design-intake-grant.md) for the verdict, and
+[design-triage-not-labels.md](design-triage-not-labels.md) for the design the operator accepted from it.
 
 - **S1 LaunchIsAskedFor.** Every launch traces to something a person can point at: their own issue,
   their label, or their comment. Only the no-gate design breaks it, and that is its price.
@@ -97,6 +98,22 @@ leave undone forever, because the property under test is exactly that a design m
 model at all. Granting on the human act removes the permanent hold, and L2 is about the permanent hold,
 so the loud notice buys no liveness here. It stays in the design for the holds this model leaves out of
 bounds — a crashed worker, a spent launch budget (`TicketBudget-nofill`'s stranded ticket), no free slot.
+
+### The accepted design pays S1, and says so
+
+The operator's ruling (2026-12-21) is that no launch may depend on an act a person has to remember to
+take. Every grant the five configurations offer is such an act — a label, a comment, a human-opened issue —
+so the accepted design is `Gate = FALSE`, which is `IntakeGrant-nogate`, whose checked-in expectation is
+`\* EXPECT "Invariant S1_LaunchIsAskedFor is violated"`. **That line stays.** The model is not edited to
+make the new design look safe; a configuration is added, and the property it proves is named differently:
+
+- **S1′ LaunchIsSourced.** Every launch traces to a source the operator declared — the author carries write
+  access (`scopeOf`) or sits on `PI_SUPERAGENT_ALLOWED` — and no automation login spends more than
+  `TRIAGE_SOURCE_STAFF_BOUND` launches in a day. S1 points at a person; S1′ points at a feed and a rate.
+
+`GrantTriage` must turn S1′, L1, L2, L3, S2 and T5 (every drop counted) green with **no** `Label` act and
+**no** `Comment` act in bounds — L1 is then liveness with the human act removed from the premise, which is
+the whole claim. `formal/Triage.tla` carries the revision ledger, the budget, and T1-T6.
 
 ### `Workers.tla`: tabs, records and the sweep
 
