@@ -9,7 +9,7 @@ const finished = (over: Partial<Ticket> = {}): Ticket => ({
   id: 't1',
   channels: [{ source: 'github', thread: '#1757', address: { issue: '1757' } }],
   ended: { at: '2026-12-18T23:01:56Z', by: 'executor', outcome: 'closed' },
-  follows: [{ thread: 'github:research-adobe/conveyor#577', own: true,
+  follows: [{ thread: 'github:octo/widgets#577', own: true,
     closed: { at: '2026-12-17T05:38:23Z', outcome: 'merged' } }],
   ...over,
 } as unknown as Ticket)
@@ -68,12 +68,12 @@ describe('a close a gate refuses (agent-inbox#1757)', () => {
 
   it('asks GitHub again while a pull request holds the close, and says the pull requests', () => {
     const t = finished({
-      follows: [{ thread: 'github:research-adobe/conveyor#577' }],
+      follows: [{ thread: 'github:octo/widgets#577' }],
     } as Partial<Ticket>)
     const h = harness(t)
     h.closer.finish('t1')
     expect(h.logged.map(([e, f]) => [e, (f as { gate?: string }).gate])).toEqual([['issue.close_deferred', 'openPulls']])
-    expect(h.notices[0]!.text).toContain('conveyor#577')
+    expect(h.notices[0]!.text).toContain('widgets#577')
   })
 
   it('answers the receipt with the truth it must not promise past', () => {
