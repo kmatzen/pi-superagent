@@ -163,9 +163,13 @@ const FINISHED_PULL = 'This ticket ends with the report: the pull request above 
 const UNDELIVERED = 'This ticket does not end with the report: the patch above is on the fleet box and on no GitHub, so nothing '
   + 'follows it and the disk sweep takes it. A person with rights pushes the branch, and a comment here calls a worker back.'
 
+/** The truth when the closer will refuse: it closes the issue, so its verdict, not this text, decides the promise. */
+const STAYS_OPEN = (why: string): string => `This ticket ends with the report, and this issue stays open: ${why} `
+  + 'A comment on the issue calls a worker back.'
+
 // checksPending (inbox#667): a followed pull's checks are still running, so an event, not the timer, is the next check.
 export function receiptText(thread: string, origin: ReportOrigin, run: ReportedRun, relaunched = false, tracker?: string,
-  checksPending = false, pullReads: readonly PullReport[] = []): string {
+  checksPending = false, pullReads: readonly PullReport[] = [], closeBlocked?: string): string {
   const head = `${thread} ${run.state}: ${run.summary}`
   // pi-superagent#180: the state a report states is the state of the read it was written from, so the router reads
   // the pull requests it names as it posts. When every one of them merged, the merge ask in the worker's own words
@@ -204,7 +208,8 @@ export function receiptText(thread: string, origin: ReportOrigin, run: ReportedR
         : `${freshHead}${pulls}${patch}${mergedTail}${next}`
       if (run.state === 'failed') return `${freshHead}${pulls}${patch}${mergedTail}\n\n${STILL_OPEN}`
       if (run.state === 'ready' && !pulls) {
-        if (!run.branch) return `${head}${patch}\n\n${FINISHED}`
+        // Only the no-pull-request end promises a close; the patch texts below already name the file and the door.
+        if (!run.branch) return `${head}${patch}\n\n${closeBlocked ? STAYS_OPEN(closeBlocked) : FINISHED}`
         const landed = run.patch ? isPublished(run.patch) : true
         return `${head}${patch}\n\n${landed ? (opensPull(run.patch) ? FINISHED_PULL : FINISHED_PATCH) : UNDELIVERED}`
       }
