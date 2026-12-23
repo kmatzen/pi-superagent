@@ -122,6 +122,19 @@ export class Tickets extends EnginePart {
     return this.require(ticketId)
   }
   /**
+   * End a ticket whose home conversation closed on GitHub while it waits on its own pull requests: the pull outcomes
+   * stand. `unfinished` is no guard here, because it holds a `blocked` report open for an answer no closed thread gives.
+   */
+  endOnClosedConversation(ticketId: string): 'ended' | 'busy' | 'nothing' {
+    const ticket = this.require(ticketId)
+    if (!liveTicket(ticket)) return 'nothing'
+    if (runningAssignment(ticket)) return 'busy'
+    const done = this.followsDone(ticket)
+    if (!done) return 'nothing'
+    this.end(ticket.id, 'executor', done.outcome, done.at)
+    return 'ended'
+  }
+  /**
    * End open tickets whose question the closes made moot: asked a person, every Thread done with has closed, no worker
    * runs. A close recorded while work was busy ends nothing then, and a blocked report never re-checks it (#855).
    */
