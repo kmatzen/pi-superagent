@@ -1,0 +1,25 @@
+# Run the health pass every minute: the interval is the promise in the fault report ("a dead router comes
+# back on its own within a minute or two"), and it is a property of the timer, not of the pass.
+#
+# 60 s, not launchd's 300: the ticket this unit was written for names 120 s as the bar for a router met by
+# SIGKILL, and a five-minute job cannot meet it. `AccuracySec=1s` because systemd's default is a 1-minute
+# window, which turns a 60 s timer into anything from 60 to 120 s of quiet, and the whole point is the bound.
+#
+# No `Persistent=true`: a box that was off for a day does not need a catch-up burst of health passes, and a
+# router is not a cron job with missed occurrences to make up.
+[Unit]
+Description=Run the pi-superagent router health pass every minute (%i)
+Documentation=https://github.com/kmatzen/pi-superagent
+
+[Timer]
+# OnBootSec, so the first pass runs a minute after the user manager comes up: a box that reboots into a fleet
+# with no herdr tab and no engine is the state where the pass has work to do, and the router's own
+# `WantedBy=default.target` half may not be there.
+OnBootSec=60
+OnUnitActiveSec=60
+AccuracySec=1s
+# The unit the instance names: superagent-router-watch@<escaped state dir>.service
+Unit=superagent-router-watch@%i.service
+
+[Install]
+WantedBy=timers.target

@@ -16,10 +16,15 @@
 #
 # Two more codes, both from the fault where a worker's probe killed the live router (2026-11-30, 5 minutes down):
 #   77 a worker session asked to drive the live state directory -> the mandate's rule 3, enforced in the script
-# The router itself refuses SIGTERM/SIGHUP/SIGQUIT (src/pi/signal-guard.ts) unless this file's own `stop` wrote
-# the stop marker first, which is why `stop` writes $STATE/stopped before it signals anything, and why the
-# one-minute health job (systemd/superagent-router-watch.timer, launchd/ on macOS) is what brings back a router
-# that met a SIGKILL, the one signal no process can refuse.
+# The router itself refuses SIGTERM/SIGHUP/SIGQUIT/SIGABRT (src/pi/signal-guard.ts) unless this file's own
+# `stop` wrote the stop marker first, which is why `stop` writes $STATE/stopped before it signals anything. Two
+# signals no process can refuse, and the health job (systemd/superagent-router-watch@.timer, launchd/ on macOS,
+# every 60 s) is what brings the router back from each, in a different way:
+#   SIGKILL  the process is gone, `status` reads 1, the job starts it again.
+#   SIGSTOP  nothing dies: the engine queues every signal, ticks no more, and answers `kill -0` like a live
+#            process. `engine_stopped` reads the state the kernel records, so a frozen engine is code 2, the
+#            code whose remedy resumes it before it ends it. Measured 2026-12-30 (agent-inbox#1288): a router
+#            a worker froze with `kill -STOP` read `engine: up` to every health pass for as long as it stood.
 set -uo pipefail
 
 usage() { echo "usage: superagent [--session NAME] [--state DIR] [--respect-stop] [--allow-dirty] {init OWNER/REPO|start|stop|stop-ticket ID [REASON]|abandon-pull ID THREAD [REASON]|restart|status|remedy|backup}"; }
@@ -370,6 +375,22 @@ engine_pids() {
   return 0
 }
 engine_list() { engine_pids | tr '\n' ' ' | sed 's/ *$//'; }
+# The state the kernel records for a pid: R running, S sleeping, D in io, Z reaped, T stopped. The engine probe
+# asks, because `kill -0` answers for a stopped process exactly as it answers for a beating one, and a router
+# that has been SIGSTOPped queues every signal it is sent: SIGTERM sits in its queue unheard while `stop` burns
+# its grace, and the loop that writes health.json wrote its last beat at the moment it froze.
+engine_state() { ps -o state= -p "${1:-0}" 2>/dev/null | tr -d '[:space:]'; }
+# The engine pids of this state directory that are stopped. Named, because a stopped engine is the one fault
+# the cooldown must not sit on: a boot that dies in a loop restarts forever, a frozen process is one fault
+# that cannot loop, and every pass that skips it leaves the fleet frozen for the full cooldown.
+engines_stopped() {
+  local pid out=''
+  for pid in $(engine_pids); do
+    case "$(engine_state "$pid")" in T*) out="${out:+$out }$pid" ;; esac
+  done
+  [ -n "$out" ] && printf '%s\n' "$out"
+  return 0
+}
 # The panel is the engine's second fingerprint: a loop that has ended releases the port it bound.
 # bash's own `/dev/tcp`, not `nc`: with no netcat every port reads free, `start` skips its kill loop, and a router comes up beside the stranger that owns the panel port.
 port_listening() {
@@ -532,7 +553,7 @@ git_credential_guard() {
 # What src/pi/signal-guard.ts recorded since this engine booted, in the one line `status` prints. "not armed"
 # means the running engine predates the guard, so the operator knows a restart is what arms it.
 guard_state() {
-  node -e 'try{const g=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(`guard: armed (pid ${g.pid}, ${g.refused} stop signal(s) refused since ${g.armedAt})`)}catch{console.log("guard: not armed (the running engine predates this build; a restart arms it)")}' "$STATE/signal-guard.json" 2>/dev/null
+  node -e 'try{const g=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const f=g.freezes?`, ${g.freezes} freeze(s)${g.lastFreeze&&g.lastFreeze.gapSeconds?`, last ${g.lastFreeze.gapSeconds}s`:""}`:"";console.log(`guard: armed (pid ${g.pid}, ${g.refused} stop signal(s) refused${f} since ${g.armedAt})`)}catch{console.log("guard: not armed (the running engine predates this build; a restart arms it)")}' "$STATE/signal-guard.json" 2>/dev/null
 }
 
 beat_and_parts() {
@@ -734,6 +755,11 @@ stop_engine() {
   local left pid i=0
   left="$(engine_list)"
   if [ -n "$left" ]; then
+    # Resume first, and the difference is graceful versus killed: a stopped process does not run a handler, so
+    # the SIGTERM below is queued unheard for the whole grace and the SIGKILL that follows is the only signal
+    # it ever answers. The engine's shutdown (its panel released, its ready file taken back, its workers left
+    # running) only happens on the signal it can reach.
+    for pid in $left; do kill -CONT "$pid" 2>/dev/null || true; done
     for pid in $left; do kill "$pid" 2>/dev/null || true; done
     while [ "$i" -lt "$GRACE" ]; do
       left="$(engine_list)"; [ -z "$left" ] && break
@@ -804,6 +830,16 @@ status() {
     echo "running and not beating: the herdr tab is up and no engine process runs the loop (panel port $(panel_busy && echo busy || echo free), health.json $(health_age_min) min old): superagent restart" >&2
     return 2
   fi
+  # A frozen engine before every other read: its health.json is as fresh as the beat that froze, so the 15-minute
+  # stale threshold is the only thing that would ever name it, and a router that answers signals and runs no
+  # loop is down for the fleet from its first frozen second.
+  local frozen; frozen="$(engines_stopped)"
+  if [ -n "$frozen" ]; then
+    # the fault leads the report: the line that names why the fleet is not moving is the line a person reads first
+    echo "running and not beating: the engine (pid $frozen) is stopped (SIGSTOP): it queues signals and runs no loop: superagent restart resumes it, then ends it" >&2
+    echo "$signals" >&2
+    return 2
+  fi
   if setup_needed; then
     echo "$signals" >&2
     echo "running, waiting for setup: $(tr -d '\n' < "$STATE/setup.json" | cut -c1-200)" >&2
@@ -849,9 +885,20 @@ restart_router() {
 
 # A stalled router still answers "already running" to `start`, so a health job needs this restart: it costs only the router's tab, since the workers are their own herdr sessions that the new router adopts, and it is allowed once per cooldown so a fault a restart cannot fix cannot cycle the router all day.
 restart_on_stall() {
-  local why="$1" now last
+  local why="$1" now last frozen
   now="$(date +%s)"
   last="$(cat "$RESTART_MARKER" 2>/dev/null || true)"
+  # The cooldown guards a boot that dies in a loop. A stopped engine is not a loop: it is one frozen process,
+  # and a pass that honours the cooldown over it leaves the whole fleet frozen for the full 30 minutes, which
+  # is a longer outage than the SIGKILL the cooldown was written to recover from in one minute.
+  frozen="$(engines_stopped)"
+  if [ -n "$frozen" ]; then
+    echo "health: $why; the engine (pid $frozen) is stopped, so the cooldown is lifted: it resumes and restarts now"
+    printf '%s\n' "$now" > "$RESTART_MARKER"
+    restart_router
+    remedy_report
+    return
+  fi
   if [ -n "$last" ] && [ $(( now - ${last:-0} )) -lt $(( RESTART_COOLDOWN_MIN * 60 )) ] 2>/dev/null; then
     echo "health: $why; restart suppressed, the last one was $(( (now - last) / 60 )) min ago (cooldown ${RESTART_COOLDOWN_MIN} min)"
     return 0

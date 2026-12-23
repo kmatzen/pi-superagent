@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- The health check. Every five minutes it runs `superagent remedy`, which reads the status contract and
+<!-- The health check. Every minute it runs `superagent remedy`, which reads the status contract and
      applies the remedy each code names: START a router that is down (code 1), RESTART one that is up and not
      beating (code 2, the stalled tick loop; `start` refuses a running router, so a stall needs a restart and
      nothing else clears it) and one whose engine runs with no tab (code 5, where a START would run a SECOND
@@ -8,7 +8,11 @@
      error (4, a restart will not fix it) or was stopped on purpose. `remedy` respects the manual stop marker on
      its own, so a deliberate stop stays deliberate, and it restarts at most once per
      PI_SUPERAGENT_RESTART_COOLDOWN_MIN (30 min), so a fault a restart cannot fix cannot restart the router
-     forever. Every line it logs carries its own date, so a remedy that repeats every five minutes reads as one.
+     forever. Every line it logs carries its own date, so a remedy that repeats every minute reads as one.
+     The interval is 60 s because the fault report it was written for names 120 s as the bar for a router met by
+     SIGKILL, the one signal no process can refuse: five minutes cannot meet it. `backup` costs nothing on the
+     passes after the first of the day, so the daily copy rides the minute job. systemd/, on Linux, is the pair
+     of units that runs the same pass there.
      Install it by replacing every __HOME__ with your home directory (launchd does not expand ~):
        sed "s|__HOME__|$HOME|g" com.example.superagent-health.plist \
          > ~/Library/LaunchAgents/com.example.superagent-health.plist
@@ -36,7 +40,7 @@
     <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:__HOME__/.npm-global/bin</string>
     <key>HOME</key><string>__HOME__</string>
   </dict>
-  <key>StartInterval</key><integer>300</integer>
+  <key>StartInterval</key><integer>60</integer>
   <key>RunAtLoad</key><true/>
   <key>StandardOutPath</key><string>/tmp/superagent-health.log</string>
   <key>StandardErrorPath</key><string>/tmp/superagent-health.log</string>
