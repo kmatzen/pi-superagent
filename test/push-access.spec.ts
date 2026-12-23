@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   namedRepos, parseTokenMap, preflightRefusal, probePushAccess, pullModeOf, pushAccessCache, selectTokenFile,
-  type PushAccess,
+  selectWorkCredential, type PushAccess,
 } from '../src/pi/push-access.ts'
 
 const BOT = '/state/github-token'
@@ -46,6 +46,39 @@ describe('which credential a worker gets', () => {
 
   it('matches a repository written in any case', () => {
     expect(selectTokenFile('Kmatzen/Pi-SuperAgent', parseTokenMap('kmatzen/pi-superagent=/tok/x'), BOT)).toBe('/tok/x')
+  })
+})
+
+describe('the credential a worker on an ask board is handed', () => {
+  // The box's real map: a personal owner, and the ask board's own org, each by owner wildcard.
+  const rules = parseTokenMap('kmatzen/*=/tok/personal other_org/*=/tok/bot')
+
+  it('follows the code repository a mirrored ask names, not the board it arrived on', () => {
+    // Measured 2026-12-23 (agent-inbox#1304): the channel's rule won, so a mirrored ask got the board's bot and a 403.
+    const work = selectWorkCredential('other_org/agent-inbox', ['kmatzen/pi-superagent'], rules, BOT)
+    expect(work).toEqual({ repo: 'kmatzen/pi-superagent', file: '/tok/personal', fromTicket: true })
+  })
+
+  it('keeps the board\'s credential when the channel names the rule most precisely', () => {
+    const exact = parseTokenMap('other_org/agent-inbox=/tok/bot kmatzen/*=/tok/personal')
+    expect(selectWorkCredential('other_org/agent-inbox', ['kmatzen/pi-superagent'], exact, BOT))
+      .toEqual({ repo: 'other_org/agent-inbox', file: '/tok/bot', fromTicket: false })
+  })
+
+  it('moves for no repository the rules never named, so prose cannot pull a credential along', () => {
+    const work = selectWorkCredential('other_org/agent-inbox', ['someone-else/repo', 'and/or'], rules, BOT)
+    expect(work).toEqual({ repo: 'other_org/agent-inbox', file: '/tok/bot', fromTicket: false })
+    expect(selectWorkCredential(undefined, ['kmatzen/pi-superagent'], rules, BOT).file).toBe('/tok/personal')
+    // No rules at all is the deployment before this setting existed: one credential, unchanged behaviour.
+    expect(selectWorkCredential('other_org/agent-inbox', ['kmatzen/pi-superagent'], [], BOT))
+      .toEqual({ repo: 'other_org/agent-inbox', file: BOT, fromTicket: false })
+    expect(selectWorkCredential(undefined, [], [])).toEqual({ repo: undefined, file: undefined, fromTicket: false })
+  })
+
+  it('takes the most specific rule of the repositories a ticket names', () => {
+    const specific = parseTokenMap('kmatzen/*=/tok/personal kmatzen/other=/tok/other other_org/*=/tok/bot')
+    expect(selectWorkCredential('other_org/agent-inbox', ['kmatzen/pi-superagent', 'kmatzen/other'], specific, BOT)
+      .file).toBe('/tok/other')
   })
 })
 

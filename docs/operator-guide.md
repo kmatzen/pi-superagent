@@ -568,9 +568,12 @@ token and a brief demanding a pull request, and the run spent itself reaching a 
 about. `gh api repos/<repo> --jq .permissions.push` answers that question in one call, before the worker exists.
 
 Set `PI_SUPERAGENT_WORKER_TOKEN_FILES` to `owner/repo=/path/token` entries (`owner/*`, or `*`) and the router names
-the file that matches the ticket's repository, falling back to `PI_SUPERAGENT_WORKER_TOKEN_FILE`. Selection is the
-only widening this does, and it is in one direction: a repository the list never names gets the deployment token and
-never sees the other one. The preflight then reads `permissions.push` for that pair, cached ten minutes because the
+the file that matches the repository the ticket's work lands in, falling back to `PI_SUPERAGENT_WORKER_TOKEN_FILE`.
+On an ask board (`PI_SUPERAGENT_WATCH_REPO_ASKS`) the ticket's channel is the tracker, so the repository named in the
+ticket's own text is the one that selects the credential — that is what lets a mirrored ask land a pull request on the
+personal repository instead of stalling at a 403 (agent-inbox#1304). Most specific rule wins, and on a tie the named
+repository beats the channel's; a repository the list never names gets the deployment token and never sees the other
+one. The preflight then reads `permissions.push` for that pair, cached ten minutes because the
 router polls and a probe per ticket per poll spends the shared rate limit:
 
 - **can push** — the normal brief: branch, push, `gh pr create`, report the URL.
@@ -588,6 +591,9 @@ git config, remote URL, or repo state holds a copy (the credential guard in `src
 keeps it that way). Do not put a token in a URL, and do not reuse the operator's own `repo`-scope classic token for
 this: `repo` is read/write on every repository that account reaches, which makes every worker on every repository a
 holder of the operator's whole account access, and rotating it means touching every place it was copied.
+
+`config.env` is read when the router starts, so an entry added to the file changes nothing until the router is
+restarted (measured 2026-12-23: the map sat in the file for two days while the running router kept the old one):
 
 One consequence to expect on a personal repository: a pull request's author is the account whose token opened it, so
 a worker that opens a pull request there opens it as that account, not as the bot. Say so in the request body —

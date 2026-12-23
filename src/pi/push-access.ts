@@ -55,14 +55,58 @@ export function namedRepos(texts: readonly (string | undefined)[], limit = 6): s
 
 /** Most specific rule wins, else `fallback` — the direction that keeps a per-repository credential from reaching a worker whose repository was never named for it. */
 export function selectTokenFile(repo: string | undefined, rules: readonly TokenRule[], fallback?: string): string | undefined {
-  if (!repo) return fallback
+  const match = bestRule(repo, rules)
+  return match?.rule.file ?? fallback
+}
+
+function bestRule(repo: string | undefined, rules: readonly TokenRule[]): { rule: TokenRule; score: number } | undefined {
+  if (!repo) return undefined
   const target = repo.trim().toLowerCase()
   let best: { rule: TokenRule; score: number } | undefined
   for (const rule of rules) {
     const score = specificity(rule, target)
     if (score && (!best || score > best.score)) best = { rule, score }
   }
-  return best?.rule.file ?? fallback
+  return best
+}
+
+export interface WorkCredential {
+  /** The repository the worker's work lands in, so the probe and the handover can name the same pair. */
+  repo?: string;
+  file?: string;
+  /** True when that is a repository the ticket named, not the channel's own: the board's credential is not its credential. */
+  fromTicket: boolean;
+}
+
+/**
+ * The credential a worker is handed: the one that WRITES the repository its work lands in. Selecting by the ticket's
+ * channel alone is right on a code board and wrong on an ask board, where the channel is the tracker and the ticket's
+ * own text names the code (measured 2026-12-23, agent-inbox#1304: a mirrored ask for a personal repository was handed
+ * the board's bot, told by its brief to open a pull request, and stalled at the 403 the deployment already knew).
+ * The most specific rule still wins; on a tie the repository the TICKET named beats the channel's, because on an ask
+ * board the channel is always the tracker — `owner/*` on the code owner outranks `owner/*` on the board. A name no
+ * rule names gets nothing, so a repository mentioned in prose never pulls a credential along with it.
+ */
+export function selectWorkCredential(channelRepo: string | undefined, named: readonly string[],
+  rules: readonly TokenRule[], fallback?: string): WorkCredential {
+  const channel = bestRule(channelRepo, rules)
+  let best: { match: { rule: TokenRule; score: number }; repo: string; fromTicket: boolean } | undefined
+  if (channel && channelRepo) best = { match: channel, repo: channelRepo.trim().toLowerCase(), fromTicket: false }
+  for (const candidate of named) {
+    const repo = candidate.trim().toLowerCase()
+    const match = bestRule(repo, rules)
+    if (!match) continue
+    // Higher specificity wins outright; on a tie the named repository wins, so the channel keeps an exact-repo rule.
+    if (!best || match.score > best.match.score || (match.score === best.match.score && !best.fromTicket)) {
+      best = { match, repo, fromTicket: true }
+    }
+  }
+  if (!best) {
+    const repo = channelRepo?.trim().toLowerCase()
+    // `exactOptionalPropertyTypes`: an absent credential is an absent key, not a key holding undefined.
+    return { ...(repo ? { repo } : {}), ...(fallback ? { file: fallback } : {}), fromTicket: false }
+  }
+  return { repo: best.repo, file: best.match.rule.file, fromTicket: best.fromTicket }
 }
 
 export interface PushAccess {
