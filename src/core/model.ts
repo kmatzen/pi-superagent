@@ -260,6 +260,10 @@ export type AssignmentState = 'pending' | 'running' | 'ended'
  * ready (`ready`), a person must act to unblock or recover it (`blocked` or `failed`), or nothing is left to do (`dropped`).
  */
 export type ReportState = 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'
+/** A report arrives from another process, where the type is erased: the boundary needs the list to check against. */
+export const REPORT_STATES: readonly ReportState[] = ['progress', 'waiting', 'ready', 'blocked', 'failed', 'dropped']
+export const isReportState = (value: unknown): value is ReportState =>
+  typeof value === 'string' && (REPORT_STATES as readonly string[]).includes(value)
 /** Binding between a ticket and one executor instance. */
 export interface Assignment {
   id: string

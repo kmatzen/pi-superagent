@@ -18,6 +18,7 @@ import { NOT_ENGLISH, nonEnglish, publishedText } from './english.ts'
 import { PUBLISH_REFUSED, runOnProblems } from './firstpost.ts'
 import { closesBoardIssue, closingRefused } from './closing.ts'
 import { escapeToolResultContent } from './chatml.ts'
+import { WIRE_VERSION } from './wire.ts'
 
 /** The worker's guard policy from the launch env; no state dir means no paid policy, which is no grant. */
 export function workerToolPolicy(env: NodeJS.ProcessEnv): ToolCallPolicy {
@@ -134,7 +135,7 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   const inbox = join(dir, 'inbox')
   mkdirSync(inbox, { recursive: true })
   const append = (file: string, record: object): void =>
-    appendFileSync(join(dir, file), `${JSON.stringify({ ...record, at: new Date().toISOString() })}\n`)
+    appendFileSync(join(dir, file), `${JSON.stringify({ v: WIRE_VERSION, ...record, at: new Date().toISOString() })}\n`)
 
   // Counted per settle cycle, not per run: an automatic retry starts a new run after a report already filed.
   let reported = false
