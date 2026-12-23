@@ -14,5 +14,5 @@ export { routingCoverage, formatCoverage, cascadeRecord, ruleMatched, CASCADE_RU
   type CascadeAnswered, type CoverageRow, type CoverageReport, type CoverageVerdict } from './coverage.ts'
 export { declineMessage, declineNoticeId, declineText, isDecline, ownerOnThread } from './declines.ts'
 export { Graph } from './graph.ts'
-export { Locks, lockKey, type LockLease, type LockStore } from './lock.ts'
+export { Locks, lockKey, fenceKey, type LockLease, type LockStore } from './lock.ts'
 export { key } from './ids.ts'

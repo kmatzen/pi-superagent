@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { SqliteRepositories } from '../src/pi/store.ts'
-import { LINKS_KEY, RebaseLocks, REBASE_LOCK_STALE_MS, linksAbove, wakeStackAbove, type ChainLink, type StackWake } from '../src/pi/stack.ts'
+import { LINKS_KEY, LOCKS_KEY, RebaseLocks, REBASE_LOCK_STALE_MS, linksAbove, rebaseLockName, wakeStackAbove, type ChainLink, type RebaseLock, type StackWake } from '../src/pi/stack.ts'
+import { lockKey } from '../src/core/index.ts'
 import { chainRebaseLockTool } from '../src/pi/stack-tool.ts'
 
 const REPO = 'kmatzen/cubist'
@@ -30,9 +31,11 @@ function useClock(at = T0) {
 /** The keeper over a Map: the logic, with no database under it. */
 function memoryLocks(clock: () => string, warn?: (event: string, fields: Record<string, unknown>) => void) {
   const rows = new Map<string, unknown>()
+  const warned: Array<{ event: string; fields: Record<string, unknown> }> = []
+  const say = (event: string, fields: Record<string, unknown>): void => { warned.push({ event, fields }); warn?.(event, fields) }
   const store = { kv: { get: <T>(key: string): T | undefined => rows.get(key) as T | undefined,
     set: (key: string, value: unknown) => { rows.set(key, value) }, delete: (key: string) => { rows.delete(key) } } }
-  return { locks: new RebaseLocks(store, clock, warn), rows }
+  return { locks: new RebaseLocks(store, clock, say), rows, warned }
 }
 
 const link62 = { repo: REPO, thread: '#62', holder: '#62 (aaaa)', branch: 'wt/ci-smoke-honesty', pr: 62, basePr: 61 }
@@ -202,5 +205,105 @@ describe('the merge wake for the link above', () => {
     const links = new SqliteRepositories(file).kv.get<Record<string, ChainLink>>(LINKS_KEY)
     expect(links!['pr:kmatzen/cubist#62']!.basePr, 'a restart still knows #62 is stacked on #61').toBe(61)
     store.close()
+  })
+})
+
+describe('the generation a lock grant carries', () => {
+  const toolFor = (locks: RebaseLocks, who: { thread: string; holder: string }, at: () => number) =>
+    chainRebaseLockTool(locks, { ...who, repo: REPO }, at)
+
+  it('hands the grant a fence, keeps it across a renew, and moves it when the chain changes hands', () => {
+    const c = useClock()
+    const { locks } = memoryLocks(c.clock)
+    const first = locks.acquire(link62)
+    expect(first.fence, 'the grant names the generation it stands on').toBe(1)
+
+    c.advance(10)
+    expect(locks.renew({ ...link62, fence: first.fence! }).fence, 'a renew is the same generation').toBe(first.fence)
+
+    c.advance(21)
+    const takeover = locks.acquire(link63)
+    expect(takeover.granted, 'a lease nobody renewed for 20 minutes is takeable').toBe(true)
+    expect(takeover.fence, 'and the chain starts a new generation').toBeGreaterThan(first.fence!)
+  })
+
+  it('refuses the generation a takeover displaced, at the minute the worker names as its push', () => {
+    const c = useClock()
+    const { locks, warned } = memoryLocks(c.clock)
+    const mine = locks.acquire(link62)
+    c.advance(21)
+    const theirs = locks.acquire(link63)
+
+    const checked = locks.check({ ...link62, fence: mine.fence! })
+    expect(checked.current, 'the displaced generation does not stand on the chain').toBe(false)
+    expect(checked.holder, 'and the answer names who does').toBe(link63.holder)
+
+    const said = toolFor(locks, { thread: '#62', holder: link62.holder }, c.now)
+      .execute('c1', { action: 'check', branch: link62.branch, pr: 62, basePr: 61, fence: mine.fence! }).content[0]!.text
+    expect(said).toContain('STOP')
+    expect(said, 'the push is the step to stop').toContain(`do not push ${link62.branch}`)
+    expect(said, 'the new holder, by the words a refusal says back').toContain(link63.holder)
+    expect(said, 'whose chain it is now, and since when').toContain('since 10:21 UTC')
+    expect(warned.filter(w => w.event === 'stack.check_stale'), 'every stale read is on the log, the tool call included').toHaveLength(2)
+  })
+
+  it('refuses it too when the lease ran out and nobody took the chain: an open chain is not a safe push', () => {
+    const c = useClock()
+    const { locks } = memoryLocks(c.clock)
+    const mine = locks.acquire(link62)
+    c.advance(21)
+    const checked = locks.check({ ...link62, fence: mine.fence! })
+    expect(checked.current).toBe(false)
+    expect(checked.open, 'nobody stands on it, so nothing collides yet').toBe(true)
+    const said = toolFor(locks, { thread: '#62', holder: link62.holder }, c.now)
+      .execute('c1', { action: 'check', branch: link62.branch, pr: 62, basePr: 61, fence: mine.fence! }).content[0]!.text
+    expect(said).toContain('STOP')
+    expect(said, 'the rebase is the stale part, not only the lock').toContain('rebase')
+  })
+
+  it('says the chain is the caller\'s when its own generation still stands, and reads without renewing', () => {
+    const c = useClock()
+    const { locks } = memoryLocks(c.clock)
+    const mine = locks.acquire(link62)
+    c.advance(19)
+    const said = toolFor(locks, { thread: '#62', holder: link62.holder }, c.now)
+      .execute('c1', { action: 'check', branch: link62.branch, pr: 62, basePr: 61, fence: mine.fence! }).content[0]!.text
+    expect(said).toContain('lock is yours')
+    expect(said, 'and it is the push the check clears').toContain(`Push ${link62.branch}`)
+    c.advance(2)
+    expect(locks.check({ ...link62, fence: mine.fence! }).current,
+      'a check 21 minutes after the grant: the probe renewed nothing').toBe(false)
+  })
+
+  it('will not let a dead generation free the chain, which is the case a name cannot tell apart', () => {
+    const c = useClock()
+    const { locks } = memoryLocks(c.clock)
+    const mine = locks.acquire(link62)
+    c.advance(21)
+    // The same ticket started again: the holder's name is the same words, so only the number separates them.
+    const again = locks.acquire(link62)
+    expect(again.fence, 'the restarted worker takes the floor as a new generation').toBeGreaterThan(mine.fence!)
+
+    const given = locks.release({ ...link62, fence: mine.fence! })
+    expect(given.released, 'the worker standing on the old number cannot hand the chain back').toBe(false)
+    expect(given.staleFence).toBe(true)
+    expect(locks.locks[again.chain]!.holder, 'the chain stays with the generation standing on it').toBe(link62.holder)
+    expect(locks.release({ ...link62, fence: again.fence! }).released, 'and the live generation gives it back').toBe(true)
+  })
+
+  it('reads a lock a previous deploy granted, which has no number to compare', () => {
+    const c = useClock()
+    const { locks, rows } = memoryLocks(c.clock)
+    const mine = locks.acquire(link62)
+    const record = rows.get(LOCKS_KEY) as Record<string, RebaseLock>
+    delete record[mine.chain]!.fence
+    rows.set(LOCKS_KEY, record)
+    const lease = rows.get(lockKey(rebaseLockName(mine.chain))) as { fence?: number }
+    delete lease.fence
+    rows.set(lockKey(rebaseLockName(mine.chain)), lease)
+
+    expect(locks.check({ ...link62 }).current,
+      'a worker from before the fence has no number to pass, so its name stands').toBe(true)
+    expect(locks.release({ ...link62, fence: 9 }).released, 'and it is not refused for a number it never got').toBe(true)
   })
 })
