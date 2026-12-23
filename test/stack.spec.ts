@@ -219,7 +219,7 @@ describe('the generation a lock grant carries', () => {
     expect(first.fence, 'the grant names the generation it stands on').toBe(1)
 
     c.advance(10)
-    expect(locks.renew({ ...link62, fence: first.fence! }).fence, 'a renew is the same generation').toBe(first.fence)
+    expect(locks.renew(link62).fence, 'a renew by the living holder is the same generation').toBe(first.fence)
 
     c.advance(21)
     const takeover = locks.acquire(link63)
