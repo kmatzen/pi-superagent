@@ -88,7 +88,7 @@ const DECIDED = [{ role: 'assistant', content: [{ type: 'toolCall', name: 'ticke
 function fixture(accept = true, before?: (dir: string) => void, reuse?: string, herdr?: Herdr,
                  options: { githubApi?: GithubApi; issues?: IssueState[]; prepare?: string; tickMs?: number;
                    workerTiming?: { pollMs?: number; livenessMs?: number }; panelPort?: number | string;
-                   workerQuietMinutes?: number; pullApi?: PullApi; blocked?: string[];
+                   workerQuietMinutes?: number; pullApi?: PullApi; blocked?: string[]; ghBin?: string; workerTokenMap?: string;
                    judgeFails?: boolean; judgeOpenGate?: { open: boolean }; workerTokenFile?: string; claimsFile?: string; watchRepoIsAsks?: boolean;
                    freshnessMemoMs?: number; pullEveryMs?: number; openPulls?: number[];
                    maxConcurrent?: number; launchDrainMs?: number; tickStallMs?: number; tickStallReportMs?: number; tickAbandonMs?: number;
@@ -151,6 +151,8 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
     ...(options.tickAbandonMs === undefined ? {} : { tickAbandonMs: options.tickAbandonMs }),
     ...(options.watchRepoIsAsks ? { watchRepoIsAsks: true } : {}),
     ...(options.workerTokenFile ? { workerTokenFile: options.workerTokenFile } : {}),
+    ...(options.workerTokenMap ? { workerTokenMap: options.workerTokenMap } : {}),
+    ...(options.ghBin ? { ghBin: options.ghBin } : {}),
     ...(options.claimsFile ? { claimsFile: options.claimsFile } : {}),
     ...(options.workerStartMs ? { workerStartMs: options.workerStartMs } : {}),
     ...(options.closeRecheckMs === undefined ? {} : { closeRecheckMs: options.closeRecheckMs }),
@@ -207,11 +209,11 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
   live.push(running)
   // A deterministic stand-in for the model: the tests bind the wiring, not the judgement.
   // pi reports a throwing tool as a failed result; the harness calls execute directly, so return the text.
-  const decide = (kind: 'accept' | 'ignore') => {
+  const decide = (kind: 'accept' | 'ignore', scope = 'the named change') => {
     const evalId = /Assess eval (\S+)/.exec(judge.prompts.at(-1) ?? pi.sent.at(-1) ?? '')?.[1]
     if (!evalId) return ''
     try {
-      invoke0(pi, 'ticket_decide', { evalId, kind, reason: kind === 'accept' ? 'the operator asked' : 'not a request', title: 'Ship tonight', scope: 'the named change', acknowledgement: 'on it' })
+      invoke0(pi, 'ticket_decide', { evalId, kind, reason: kind === 'accept' ? 'the operator asked' : 'not a request', title: 'Ship tonight', scope, acknowledgement: 'on it' })
       return ''
     } catch (error) {
       return error instanceof Error ? error.message : String(error)
@@ -849,6 +851,62 @@ describe('the router extension', () => {
     await until(() => h.envs.length === 1)
     expect(h.envs[0]).toMatchObject({ PI_SUPERAGENT_WORKER_TOKEN_FILE: tokenFile })
     expect(JSON.stringify(h.envs[0]), 'the token itself is nowhere in the tab environment').not.toContain('ghp_bot')
+  })
+
+  it('a mirrored ask gets the credential that writes the repository its work lands in (#1304)', async () => {
+    // Measured 2026-12-23 on this box: a mirrored ask got the board's bot and a 403 at the end of a finished run.
+    const h = memoryHerdr()
+    const dir = tmp()
+    const board = join(dir, 'github-token')
+    const personal = join(dir, 'kmatzen-token')
+    writeFileSync(board, 'ghp_board\n')
+    writeFileSync(personal, 'ghp_personal\n')
+    const bin = join(dir, 'gh')
+    writeFileSync(bin, [
+      '#!/bin/bash',
+      'for a in "$@"; do case "$a" in repos/*) repo="${a#repos/}";; esac; done',
+      'if [ "$repo" = "kmatzen/pi-superagent" ] && [ "$GH_TOKEN" = "ghp_personal" ]; then echo true; else echo false; fi',
+      '' ].join('\n'))
+    chmodSync(bin, 0o755)
+    const f = fixture(true, undefined, undefined, h.herdr,
+      { workerTokenFile: board, workerTokenMap: `kmatzen/*=${personal} o/*=${board}`, ghBin: bin })
+    f.addComment('1304', 'octocat', 'let a worker land the pull request here')
+    f.feed.issues[0]!.title = 'Fix the last-step stall on kmatzen/pi-superagent'
+    await f.running.tick()
+    await settle()
+    // The mandate the decider writes is where a mirrored ask names its code repository, so that is what carries the name.
+    f.decide('accept', 'land it in kmatzen/pi-superagent')
+    await until(() => h.envs.length === 1)
+    expect(h.envs[0], 'the credential that writes kmatzen/pi-superagent, not the board\'s')
+      .toMatchObject({ PI_SUPERAGENT_WORKER_TOKEN_FILE: personal })
+    expect(JSON.stringify(h.envs[0]), 'and the token value is nowhere in the tab environment').not.toContain('ghp_personal')
+    const trail = readFileSync(join(f.dir, 'engine.log'), 'utf8')
+    expect(trail, 'the check and the handover name the same pair').toMatch(/repo=kmatzen\/pi-superagent/)
+    expect(trail).toMatch(/credential=kmatzen-token/)
+    expect(trail).toMatch(/mode=pull-request/)
+  })
+
+  it('a read-only mapping moves no credential, and the mode says a person pushes', async () => {
+    const h = memoryHerdr()
+    const dir = tmp()
+    const board = join(dir, 'github-token')
+    const personal = join(dir, 'kmatzen-token')
+    writeFileSync(board, 'ghp_board\n')
+    writeFileSync(personal, 'ghp_personal\n')
+    const bin = join(dir, 'gh')
+    writeFileSync(bin, '#!/bin/bash\necho false\n')
+    chmodSync(bin, 0o755)
+    const f = fixture(true, undefined, undefined, h.herdr,
+      { workerTokenFile: board, workerTokenMap: `kmatzen/*=${personal} o/*=${board}`, ghBin: bin })
+    f.addComment('1305', 'octocat', 'fix the stall in the personal repository')
+    await f.running.tick()
+    await settle()
+    f.decide('accept', 'fix it in kmatzen/pi-superagent')
+    await until(() => h.envs.length === 1)
+    expect(h.envs[0], 'a credential GitHub will not push with is not handed over')
+      .toMatchObject({ PI_SUPERAGENT_WORKER_TOKEN_FILE: board })
+    expect(readFileSync(join(f.dir, 'engine.log'), 'utf8'), 'the mode is the one that says a person pushes')
+      .toMatch(/mode=patch-and-receipt/)
   })
 
   it('the claims ledger the deployment names reaches every worker, and none is named when it names none', async () => {

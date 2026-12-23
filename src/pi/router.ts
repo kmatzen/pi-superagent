@@ -296,6 +296,16 @@ export const briefFor = (ticket: Ticket, worktree: string): string => [
   'is not progress: when the mandate asks for code, write it; when it asks a question, report it.',
 ].join('\n')
 
+/** The ask board is not the code repository, so a brief demanding a pull request names the credential that writes it. */
+export const pushCredentialBrief = (repo: string, tokenFile: string): string => [
+  `This ticket's work lands in ${repo}, which the board's own credential cannot write. The credential you carry for it`,
+  `is ${tokenFile}: your \`gh\` and \`git push\` already speak as that account, so clone, push and run`,
+  '`gh pr create --repo ' + repo + '` as usual. Prove the pair once before you build on it: `gh api repos/' + repo + ' --jq .permissions.push`.',
+  'The account owning that credential is the pull request\'s author, not the board\'s bot, so its body says the change is',
+  'agent-authored and opened with the repository owner\'s credential by request — a board cannot tell an agent\'s pull',
+  'request from the person\'s own typing by its author alone.',
+].join('\n')
+
 /**
  * How work reaches its repository. `pull-request` is the normal route; `patch-and-receipt` is what the preflight
  * selects when the credential reads the repository but cannot push (agent-inbox#1304); `no-github` is no credential.

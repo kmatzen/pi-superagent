@@ -41,11 +41,11 @@ import { isListed } from './authors.ts'
 import { workerRole } from './worker-role.ts'
 import { createPanelServer } from './server.ts'
 import { checkoutRepository, guardExtension, prepareWorkspace, setupProblems } from './workspace.ts'
-import { briefFor, ghAccounts, loadSdk, paidBrief, policyOf, pullBrief, scopeOf, type RouterConfig, type SdkSurface } from './router.ts'
+import { briefFor, ghAccounts, loadSdk, paidBrief, policyOf, pullBrief, pushCredentialBrief, scopeOf, type RouterConfig, type SdkSurface } from './router.ts'
 import { parsePaidModelLabels } from './delegation.ts'
 import { mintBrief, mintPaidGrant, paidLaneEnv, readPaidSeat, type Mint } from './paid-mint.ts'
 import { paidPolicy, type Grant } from './paid-lane.ts'
-import { ghPushProbe, namedRepos, parseTokenMap, preflightRefusal, pushAccessCache, selectTokenFile, type PullMode } from './push-access.ts'
+import { ghPushProbe, namedRepos, parseTokenMap, preflightRefusal, pushAccessCache, selectTokenFile, selectWorkCredential, type PullMode, type PushAccess, type WorkCredential } from './push-access.ts'
 import { escapeControlTokens, unescapeControlTokens } from './chatml.ts'
 
 /**
@@ -1806,35 +1806,40 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   }
   const probeAccess = pushAccessCache(ghPushProbe(cfg.ghBin))
   const modes = new Map<string, PullMode>()
+  // The pair the preflight verified as pushable: the launch and the brief must hand over that pair, not the board's.
+  const works = new Map<string, WorkCredential>()
   const preflight = async (ticket: Ticket): Promise<string | undefined> => {
     const repo = targetRepo(ticket)
-    const file = selectTokenFile(repo, tokenRules, cfg.workerTokenFile)
     if (cfg.blockedCommands?.includes('gh')) return undefined
-    const access = await probeAccess(repo ?? '', file)
-    // The channel's repository is the ask board; the repository the worker pushes to is the one the ticket names, so
-    // probe both. A name that 404s (prose, a path) is no candidate: only a repository GitHub knows can set the mode.
     const named = namedRepos([ticket.title, ticket.mandate?.scope]).filter(r => r !== repo)
-    const checked = [access]
+    // The channel is the ask board and the ticket's own text names the code, so probe that pair as well; a name GitHub
+    // does not know (prose, a path) is no candidate, and only a repository the rules cover moves the credential.
+    const work = selectWorkCredential(repo, named, tokenRules, cfg.workerTokenFile)
+    const access = await probeAccess(work.repo ?? '', work.file)
+    const checked: PushAccess[] = [access]
     for (const candidate of named) {
+      if (candidate.toLowerCase() === work.repo) continue
       const found = await probeAccess(candidate, selectTokenFile(candidate, tokenRules, cfg.workerTokenFile))
       if (found.verdict !== 'unreachable') checked.push(found)
     }
     const mode: PullMode | undefined = checked.every(c => c.push === true) ? 'pull-request'
       : checked.some(c => c.push === false) ? 'patch-and-receipt' : undefined
     if (mode) modes.set(ticket.id, mode)
+    // A ticket-named credential moves only on GitHub's word that it can push; a read-only mapping stays patch-and-receipt.
+    if (access.push === true) works.set(ticket.id, work)
     log.line('info', 'worker.preflight', {
-      ticket: ticket.id, repo: repo ?? null, mode: mode ?? 'unchanged',
+      ticket: ticket.id, repo: work.repo ?? null, mode: mode ?? 'unchanged',
       repos: checked.map(c => `${c.repo}:${c.verdict}`),
-      credential: file ? file.split('/').pop() ?? null : null, detail: access.detail.slice(0, 200),
+      credential: work.file ? work.file.split('/').pop() ?? null : null, detail: access.detail.slice(0, 200),
     })
-    return preflightRefusal(repo, access)
+    return preflightRefusal(work.repo, access)
   }
 
   const executor = new PiExecutor(engine, {
     launch: async ({ ticket, assignment, report }) => {
       const channel = ticket.channels[0]
       // A ticket with no workspace is the ticket's failure, with the command's own output as the summary.
-      const tokenFile = selectTokenFile(targetRepo(ticket), tokenRules, cfg.workerTokenFile)
+      const tokenFile = works.get(ticket.id)?.file ?? selectTokenFile(targetRepo(ticket), tokenRules, cfg.workerTokenFile)
       const token = tokenFile ? workerToken(tokenFile, (event, fields) => log.line('warn', event, fields)) : undefined
       // The paid-model grants ride on the ticket's labels, read off the poll that listed the issue (#1566).
       const paidLabels = github?.paidLabels(channel?.thread ?? ticket.id) ?? []
@@ -1965,9 +1970,12 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       // cannot push either, and the old brief sent it to try: measured, gh answers "please run gh auth login".
       // With a token that reads the repository but cannot push to it, the preflight's mode says so at the start.
       const pulls = cfg.blockedCommands?.includes('gh') ? ''
-        : !selectTokenFile(repo, tokenRules, cfg.workerTokenFile) ? `\n${pullBrief(undefined, false)}`
+        : !(works.get(ticket.id)?.file ?? selectTokenFile(repo, tokenRules, cfg.workerTokenFile)) ? `\n${pullBrief(undefined, false)}`
         : `\n${pullBrief(issue && repo ? `${repo}#${issue}` : undefined,
           modes.get(ticket.id) ?? (cfg.workerTokenFile ? 'pull-request' : false))}`
+        // Only the credential that can write the code repository delivers a pull request, so the brief names it.
+        + (works.get(ticket.id)?.fromTicket && works.get(ticket.id)?.repo && works.get(ticket.id)?.file
+          ? `\n${pushCredentialBrief(works.get(ticket.id)!.repo!, works.get(ticket.id)!.file!)}` : '')
       // The mandate scope, the title, the person's words, the last worker's notes and its failure summary all
       // ride out here, so the whole rendered brief is armored in one place: idempotent, so the engine's own
       // prose (which carries no control tokens) passes through untouched (agent-inbox#1085).
