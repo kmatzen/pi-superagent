@@ -25,9 +25,9 @@ describe('the report line', () => {
   it('reads a full report into the fields the engine speaks, and drops a pull request that is not a string', () => {
     expect(read({ v: WIRE_VERSION, state: 'waiting', summary: 'run 31 trains', wakeInMinutes: 60,
                   notes: 'check the dose curve', branch: 'wt/dose', origin: 'silent',
-                  pullRequests: ['kmatzen/caramel#1289', 7, null] })).toEqual({
+                  pullRequests: ['kmatzen/cubist#1289', 7, null] })).toEqual({
       v: 1, state: 'waiting', summary: 'run 31 trains', question: null, origin: 'silent',
-      pullRequests: ['kmatzen/caramel#1289'], wakeInMinutes: 60, notes: 'check the dose curve', branch: 'wt/dose',
+      pullRequests: ['kmatzen/cubist#1289'], wakeInMinutes: 60, notes: 'check the dose curve', branch: 'wt/dose',
     })
   })
 
