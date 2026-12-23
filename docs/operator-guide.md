@@ -213,19 +213,25 @@ changed has not taken effect, `status` names the engine you are talking to and w
 whose `n` keeps counting is the same router, not a restarted one.
 
 On macOS, the launchd job in [`launchd/`](../launchd/com.example.superagent-health.plist) runs
-`superagent remedy` every five minutes. It **starts** a router that is down (code 1) and **restarts** one that
+`superagent remedy` every minute; on Linux, the pair in [`systemd/`](../systemd) runs the same pass every
+minute. It **starts** a router that is down (code 1) and **restarts** one that
 is up and not beating (code 2, the stalled tick loop), which is the fault a running router refuses to fix: the
 router is up, so `start` answers "already running" and the stall would stay loud and permanent. It restarts
 the engine that ticks with no tab (code 5) the same way, because the remedy for that one is a start, and a
 start over a live engine is the fault. It does nothing to a router that is healthy (0), waiting for setup (3),
 carrying a part a restart cannot fix (4), or stopped on purpose: `remedy` honours the stop marker on its own,
 so a deliberate stop stays deliberate. A parked loop is
-recovered within five minutes, and a restart costs the router's tab and nothing else, because the workers are
+recovered within a minute, and a restart costs the router's tab and nothing else, because the workers are
 their own sessions and the new router adopts them. Restarts are capped at one per
 `PI_SUPERAGENT_RESTART_COOLDOWN_MIN` (30), so a fault a restart cannot fix cannot restart the router forever —
 and a healthy beat clears that cap, because a loop that dies in the boot right after a watchdog restart used to
 be outside the remedy for the full cooldown (measured 2026-11-11: an outage lasted 25 minutes that way).
-Install it once:
+The cap is lifted for one fault, and the cooldown is not the cover for it: an engine the kernel records as
+**stopped** (state `T`) is a router that answers `kill -0` and ticks no more, so the pass names it, restarts it
+regardless of the cooldown, and resumes it (`kill -CONT`) before it ends it, because a stopped process queues
+SIGTERM unheard and the only signal it would answer is the one that loses work.
+
+Install it once, on macOS:
 
 ```sh
 plist="$(npm root -g)/pi-superagent/launchd/com.example.superagent-health.plist"   # launchd/ in a checkout
@@ -237,6 +243,22 @@ The job finds `superagent`, `pi` and `herdr` on its own PATH: Homebrew's directo
 `~/.npm-global/bin`. If `command -v superagent` or `command -v pi` prints a directory outside those, as nvm's
 do, add it to the job's PATH. From a checkout, put the script's full path in front of `remedy`, one path and no
 `cd`, and reload the job after every upgrade of the script.
+
+On Linux the pair is a per-state-directory template, because `remedy` acts on one state directory and its exit
+codes are that router's contract. Enable one timer per router, with the state directory escaped by
+`systemd-escape` (the leading slash becomes a leading dash):
+
+```sh
+systemctl --user enable --now "superagent-router-watch@$(systemd-escape --path "$HOME/.pi/superagent").timer"
+systemctl --user list-timers 'superagent-router-watch*'      # the pass is due in under a minute
+journalctl --user -u 'superagent-router-watch@*' --since today
+```
+
+Copy the two units into `~/.config/systemd/user` first, from `systemd/` in the package or the checkout, and run
+`systemctl --user daemon-reload`. A box with no per-state timer has no watchdog, and `systemctl --user
+list-timers 'superagent-router-watch*'` printing nothing is what a five-minute fleet outage looks like from the
+outside: on 2026-11-30 a worker's probe killed the live router with `pgrep -x pi`, and nothing started it again
+for five minutes.
 
 A job installed from an older file heals nothing. The one to look for runs `cd $HOME/git/` plus a checkout path
 and then `./scripts/superagent`, which checks and heals whatever repository that path names today, and whose

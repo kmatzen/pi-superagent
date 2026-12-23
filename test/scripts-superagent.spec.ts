@@ -466,6 +466,58 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect(existsSync(join(state, 'watchdog-restart'))).toBe(true)
   })
 
+  // SIGSTOP is the signal a worker's `kill` can send that no process can refuse: the engine stops, keeps its
+  // pid, answers `kill -0`, and queues the SIGTERM `stop` sends it. Measured on the fleet box 2026-12-30
+  // (agent-inbox#1288): a router stopped this way read `engine: up` to every health pass for as long as it stood.
+  const stoppedEngine = async () => {
+    await started()
+    const engine = Number(readFileSync(join(herdrDir, 'engine.pid'), 'utf8').trim())
+    process.kill(engine, 'SIGSTOP')
+    await vi.waitFor(() => (psState(engine) ?? '').startsWith('T'), { timeout: 5_000 })
+    return engine
+  }
+  const psState = (pid: number) => spawnSync('ps', ['-o', 'state=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim()
+
+  itLinux('a stopped engine is a router that is not beating, not a router that is up', async () => {
+    const engine = await stoppedEngine()
+    const r = await run(['status'])
+    expect(r.status, `a frozen engine is code 2, the code whose remedy resumes it (pid ${engine})`).toBe(2)
+    expect(r.stderr, 'the line that fails must name the pid it froze and the signal that froze it').toContain(`engine (pid ${engine}) is stopped (SIGSTOP)`)
+    expect(r.stderr, 'the health line a person reads must name the fault on its first line, not in the summary below it').toMatch(/^.*is stopped \(SIGSTOP\)/m)
+    expect(r.stderr, 'the remedy it names is the one that clears it').toMatch(/superagent restart/)
+  })
+
+  itLinux('the health pass resumes a stopped engine and restarts through the cooldown it would otherwise sit in', restartCase, async () => {
+    const engine = await stoppedEngine()
+    writeFileSync(join(state, 'watchdog-restart'), String(Math.floor(Date.now() / 1000)))   // a restart a moment ago
+    const r = await run(['--respect-stop', 'remedy'])
+    expect(r.stdout, 'the cooldown guards a boot that loops; a frozen process cannot loop').toMatch(/the cooldown is lifted/)
+    expect(readFileSync(join(herdrDir, 'calls'), 'utf8').match(/agent start superagent/g), 'stopped, then started again').toHaveLength(2)
+    expect(psState(engine) ?? '', 'the old engine was resumed before it was ended, so its SIGTERM was heard').not.toMatch(/^T/)
+    expect(existsSync(join(herdrDir, 'agent.superagent')), 'and a router is running for the next pass').toBe(true)
+  })
+
+  it('the guard line a person reads counts the freezes it survived, not only the signals it refused', async () => {
+    // "armed, 2 refused" over a router that spent 42 s frozen reads as an all-clear, and SIGSTOP leaves no handler to record it.
+    await started()
+    const engine = Number(readFileSync(join(herdrDir, 'engine.pid'), 'utf8').trim())
+    writeFileSync(join(state, 'signal-guard.json'), `${JSON.stringify({
+      pid: engine, armedAt: '2026-12-30T00:00:00.000Z', refused: 2, last: null,
+      freezes: 1, lastFreeze: { at: '2026-12-30T00:01:00.000Z', gapSeconds: 42.3 },
+    })}\n`)
+    expect((await run(['status'])).stdout).toMatch(/2 stop signal\(s\) refused, 1 freeze\(s\), last 42\.3s since/)
+  })
+
+  it('a stop asks a frozen engine to exit, and does not spend its grace on a signal it cannot hear', restartCase, async () => {
+    // A stopped process does not run a handler: without the resume, SIGTERM sits in its queue for the whole
+    // grace and SIGKILL is the only signal it answers, which is the shutdown that loses the panel and the beat.
+    await stoppedEngine()
+    const r = await run(['stop'], { PI_SUPERAGENT_GRACE: '8' })
+    expect(r.status, r.stderr).toBe(0)
+    const secs = Number(r.stdout.match(/stopped after (\d+)s/)?.[1] ?? 99)
+    expect(secs, `resumed, it exits at once; unresumed, it exits to SIGKILL at the grace (${r.stdout.trim()})`).toBeLessThan(8)
+  })
+
   it('a healthy beat clears the restart cooldown: a loop that dies in the boot after a watchdog restart dies within reach of the watchdog again', restartCase, async () => {
     // The 2026-11-11 outage lasted 25 min: the watchdog restarted the router, the loop died in that boot, and
     // the cooldown refused to touch it for its full window.

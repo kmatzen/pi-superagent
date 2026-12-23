@@ -1,0 +1,40 @@
+# One health pass for one router: the Linux half of the job launchd/ runs on macOS.
+#
+# scripts/superagent has named this file in its header since the guard landed, and the repository did not
+# ship it, so on a Linux box a router met by SIGKILL -- the one signal no process can refuse -- came back only
+# when a person ran `superagent start`. Measured 2026-12-30 (agent-inbox#1288): this box had no per-state
+# timer, and its one fleet-wide unit ran every ten minutes, so "back within two minutes" was a no.
+#
+# The instance is the state directory, escaped by systemd-escape:
+#   systemctl --user enable --now "superagent-router-watch@$(systemd-escape --path "$STATE").timer"
+# (the leading slash escapes to a leading dash: /home/u/.pi/superagent becomes
+# home-u-.pi-superagent). Per state, not one unit for the box: `remedy` acts on one state directory, and the
+# exit codes it prints are that router's contract (scripts/superagent, 0..5).
+[Unit]
+Description=pi-superagent router health pass (%i)
+Documentation=https://github.com/kmatzen/pi-superagent
+# `Wants=`, not `Requires=`: herdr is where the router's tab lives, so a pass that has to start a router wants
+# it up. A box with no herdr user service keeps running the pass, and the pass says why it did nothing
+# ("herdr is not reachable: the router runs only in herdr, so it was not started") instead of a timer that
+# died with no record of why the fleet is down.
+Wants=herdr.service
+After=herdr.service
+
+[Service]
+Type=oneshot
+# A login shell with the operator's PATH first: a service gets /usr/local/sbin..:/bin and nothing from any
+# profile, so a `superagent` installed by npm in ~/.npm-global is not on it. The launchd job documents the
+# same fault on macOS ("launchd hands a job an empty one"); %h is this user's home, expanded by systemd.
+Environment=PATH=%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+# --respect-stop because this is the automated caller, and `remedy` honours the stop marker on its own: the
+# flag is the pair's contract, not a reminder. %f unescapes the instance back to the state directory path.
+ExecStart=/bin/bash -lc 'exec superagent --state %f --respect-stop remedy'
+StandardOutput=journal
+StandardError=journal
+# One pass must not overlap the next: a `start` waits up to READY_WAIT (60 s) for the panel, and a second pass
+# starting the router the first is starting is the double-router fault this file exists to prevent. The timeout
+# is that wait plus a stop's grace, so a wedged pass is killed and the next one runs.
+TimeoutStartSec=180
+# The pass runs as the user who owns the state directory, its herdr, and its credentials. Not a system unit:
+# the router stamps its own environment into every worker it starts, so a root router is a fleet that writes
+# files no person can read, and the ticket worktrees inherit root's ownership.
