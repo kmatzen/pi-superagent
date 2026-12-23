@@ -467,6 +467,22 @@ writers at once, and it would collapse `Trigger`/`Thread`/`Decision`/`Ticket` �
 The full evaluation, its cost table, and the one condition that would reopen it (a second router arbitrating
 the same tickets) are in [the evaluation](evaluation-beads-task-layer.md).
 
+## Agents speak through the router, never to each other (2026-12-23)
+
+A fleet of workers on one repository is the shape the industry has names for — agent cards, a registry, a peer
+channel (A2A, ACP, a shared blackboard) so two workers settle an interface name without a trip through the board.
+The fleet refuses the peer channel, and takes the rest.
+
+A `Ticket` is the only object that says whose turn it is, in one SQLite file the engine mutates in one
+transaction; a peer channel is a second place a turn can move, and the architecture's guarantee table states
+every row about the ticket. A report becomes a receipt in the thread a person reads (`receipts.ts`); a peer
+message that settles a design lands in no thread, and the trail splits where the work is hardest to explain
+afterwards. And brokering is the price of the replay proof: `outbox.ts` is idempotent by id, `Intake.tla` C3–C6
+prove no comment is lost to a crash, and a direct channel leaves that proof about a system it no longer covers.
+What the same practice contributes is on the wire, and it is in: fencing generations (`core/lock.ts`), a
+versioned line checked at the boundary (`src/pi/wire.ts`), an unparseable message kept rather than dropped. The
+bar for reopening the peer channel is the beads bar above: a cost measured in a ticket, not a protocol's promise.
+
 ## Maintaining the engine
 
 The engine and its test suite match the pinned upstream revision. Local adapters live in

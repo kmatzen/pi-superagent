@@ -139,12 +139,24 @@ worker gets a clone of the watched repository on its own ticket branch. Under `w
 the router writes prompts to `inbox/` and the worker appends to `events.jsonl` and `reports.jsonl`.
 A restarted router can adopt the tab and resume reading those files.
 
+Every line carries a version (`wire.ts`), because a worker is a process the router does not restart: a deploy
+leaves one running that writes the shape it was launched with. A report is checked at that boundary — a state
+outside `ReportState`, a summary that is not a string, a version newer than the router — and refused with the
+reason on the log, which is what a `String(r.state)` used to swallow. A line that is not JSON is copied to
+`corrupt.jsonl` as the cursor passes it, so a worker that died mid-write leaves a trace instead of a silence.
+
 Inside the session, `worker-role.ts` registers `ticket_report` and the tool guards in `workspace.ts`.
 When the router names its state directory, the worker also gets `chain_rebase_lock`: a stacked chain
 has one rebase lock, on the core’s lease table in the router’s own store, and the second worker to
 ask for the chain is refused and told to leave the branch alone. A lock nobody renews for 20 minutes
 is takeable, so a crashed holder cannot strand the chain. `stack.ts` is the keeper, `stack-tool.ts`
 its words.
+A grant also carries a fence: the generation of the lease it stands on, moved whenever the floor changes hands
+(`core/lock.ts`). `action=check` asks, at the minute before the push, whether that generation is still on the
+chain — the commit point a lease deadline cannot reach, because a rebase that outlived its 20 minutes ends in a
+force-push, not in a release. The worker standing on a dead generation reads a refusal naming the worker that
+took the chain, and a release it hands back is refused too; the holder's name cannot make either refusal, because
+the worker a ticket restarts has the same name as the worker it replaced.
 The worker observes the order of its own events, so it can report a run that ended without a
 report. A crash frees the slot immediately. On the first crash the router starts a replacement in
 the same workspace and includes the previous failure in its brief.
@@ -206,6 +218,7 @@ The router stores its local state under `~/.pi/superagent`. Set `PI_SUPERAGENT_S
 | `watchdog-restart` | when the health check last restarted the router, in epoch seconds (its cooldown; the next healthy beat deletes it) |
 | `archive/tickets-<YYYYMMDD>.db` | daily `superagent backup` copy of `tickets.db`, integrity-checked, last 14 kept |
 | `workers/<session>/` | one directory per worker: its record, inbox, events and reports |
+| `workers/<session>/corrupt.jsonl` | a line the router could not parse, with its reason, kept as the cursor passes it |
 | `work/<ticket>/` | one workspace per ticket |
 | `worker-bin/` | shims that refuse blocked commands, first on the PATH of each workspace's setup script |
 
@@ -228,6 +241,8 @@ To start over, stop the router and delete the directory. On the next start, the 
 | Only authors admitted by the source scope reach the judge or a worker | the source scope, `scopeOf` | tests only |
 | No label gates a launch, and every open issue in scope gets an answer | the revision event, the counted skip reasons, `TRIAGE_SOURCE_STAFF_BOUND` | `Triage.tla` T1, T2, T5 (planned, design-triage-not-labels.md) |
 | A ticket with a pull request ends with it, as merged or closed | binding before the report, `threadClosed` | tests only |
+| A lock nobody renews for 20 minutes is takeable, and the worker whose lease died mid-rebase learns it before the push | the fence on the lease (`core/lock.ts`), `RebaseLocks.check`, `chain_rebase_lock action=check` | tests only |
+| A report reaches the engine only if the engine can act on it, and a line the router cannot parse leaves a trace | `parseReport`, `deadLetter` (`src/pi/wire.ts`) | tests only |
 | A live agent's tab is never swept | the liveness check in `closeStaleTabs` | `Workers.tla` W2, W4 |
 | Dead workers' tabs do not pile up | the sweep and the linger close | `Workers.tla` W5 |
 | A judge that stops answering is noticed, reaped, replaced, and fed what it owes | the per-prompt run probe, the stall on `unansweredAgeSec`, and the reopen budget in `PI_SUPERAGENT_JUDGE_REOPEN_WINDOW_MS` | tests only |

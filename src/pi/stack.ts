@@ -71,6 +71,8 @@ export interface RebaseLock {
   touchedAt: string
   /** When the lease runs out and the next worker may take the chain. */
   takeableAt?: string
+  /** Its generation, passed back at `check`; absent on records written before fencing, which fall back to the name. */
+  fence?: number
   /** The holder this one displaced, and when: the audit trail of a takeover. */
   tookOver?: { from: string; at: string }
 }
@@ -83,6 +85,19 @@ export interface AcquireResult {
   heldForMs?: number
   takeableAt?: string
   tookOver?: string
+  /** Pass it back at `check` before the push. */
+  fence?: number
+}
+
+/** What `check` says about one worker's own lock, at the minute before it takes the step it took the lock for. */
+export interface CheckResult {
+  current: boolean
+  chain: string
+  holder?: string
+  /** The chain is open, and the caller's rebase is still stale: open is not safe. */
+  open?: boolean
+  tookOverAt?: string
+  fence?: number
 }
 
 export const lower = (s: string): string => s.toLowerCase()
@@ -177,7 +192,7 @@ export class RebaseLocks {
         chain, holder: req.holder, thread: req.thread, branch: req.branch,
         // A takeover by the same holder keeps the original `at`: the chain has been its work all along.
         at: heldRecord && heldRecord.holder === req.holder ? heldRecord.at : now,
-        touchedAt: now, takeableAt: lease.until,
+        touchedAt: now, takeableAt: lease.until, fence: lease.fence,
         ...(tookOver ? { tookOver: { from: tookOver, at: now } } : {}),
       }
       locks[chain] = lock
@@ -189,7 +204,7 @@ export class RebaseLocks {
       }
       this.write(links, locks)
       if (tookOver) this.warn?.('stack.lock_taken_over', { chain, from: tookOver, by: req.holder, staleMs: REBASE_LOCK_STALE_MS })
-      return { granted: true, chain, lock, ...(tookOver ? { tookOver } : {}) }
+      return { granted: true, chain, lock, fence: lease.fence, ...(tookOver ? { tookOver } : {}) }
     }
     return this.store.atomic ? this.store.atomic(run) : run()
   }
@@ -213,25 +228,47 @@ export class RebaseLocks {
       // The lease is gone between the read and the take: someone won it in this transaction's window.
       if (!lease) return { granted: false, chain, ...(this.leases.held(name) ? { takeableAt: this.leases.held(name)!.until } : {}) }
       locks[chain] = { chain, holder: req.holder, thread: req.thread, branch: req.branch, at: now, touchedAt: now,
-        takeableAt: lease.until, ...(tookOver ? { tookOver: { from: tookOver, at: now } } : {}) }
+        takeableAt: lease.until, fence: lease.fence, ...(tookOver ? { tookOver: { from: tookOver, at: now } } : {}) }
       this.store.kv.set(LOCKS_KEY, locks)
       if (tookOver) this.warn?.('stack.lock_taken_over', { chain, from: tookOver, by: req.holder, staleMs: REBASE_LOCK_STALE_MS })
-      return { granted: true, chain, lock: locks[chain], ...(tookOver ? { tookOver } : {}) }
+      return { granted: true, chain, lock: locks[chain], fence: lease.fence, ...(tookOver ? { tookOver } : {}) }
     }
     return this.store.atomic ? this.store.atomic(run) : run()
+  }
+
+  /** The holder's commit-point probe: a lease runs out 20 minutes after its last word, and a rebase that outlived
+   *  it ends in a force-push, not a release. Reads, never renews: a check that renewed would park a holder forever. */
+  check(req: { repo: string; holder: string; thread?: string; pr?: number; branch?: string; basePr?: number | undefined;
+               baseBranch?: string | undefined; fence?: number }): CheckResult {
+    // The caller's link record names the chain it locked; recomputing needs prose the worker does not carry to its push.
+    const chain = (req.thread ? this.links[linkKey({ repo: req.repo, pr: req.pr, thread: req.thread })]?.chain : undefined)
+      ?? this.chainOf({ repo: req.repo, basePr: req.basePr, baseBranch: req.baseBranch, branch: req.branch ?? '' })
+    const name = rebaseLockName(chain)
+    const mine = this.leases.current(name, req.holder, req.fence)
+    if (mine) return { current: true, chain, fence: mine.fence }
+    const held = this.leases.held(name)
+    const record = this.locks[chain]
+    this.warn?.('stack.check_stale', { chain, by: req.holder, fence: req.fence, now: held?.owner ?? 'nobody' })
+    return { current: false, chain, ...(held ? { holder: held.owner } : { open: true }),
+      ...(record?.tookOver ? { tookOverAt: record.tookOver.at } : {}),
+      ...(req.fence !== undefined ? { fence: req.fence } : {}) }
   }
 
   /**
    * Give the chain back. Only the holder releases it — a worker that lost the lock to a takeover must not be
    * able to free the chain out from under the worker that now holds it.
    */
-  release(req: { repo: string; holder: string; chain?: string; basePr?: number | undefined; baseBranch?: string | undefined; branch: string }):
-    { released: boolean; chain: string; heldBy?: string } {
-    const run = (): { released: boolean; chain: string; heldBy?: string } => {
+  release(req: { repo: string; holder: string; chain?: string; basePr?: number | undefined; baseBranch?: string | undefined; branch: string; fence?: number }):
+    { released: boolean; chain: string; heldBy?: string; staleFence?: boolean } {
+    const run = (): { released: boolean; chain: string; heldBy?: string; staleFence?: boolean } => {
       const chain = req.chain ?? this.chainOf({ repo: req.repo, basePr: req.basePr, baseBranch: req.baseBranch, branch: req.branch })
       const locks = this.locks
       const held = this.leases.held(rebaseLockName(chain))
       if (held && held.owner !== req.holder) return { released: false, chain, heldBy: held.owner }
+      const record = locks[chain]
+      if (req.fence !== undefined && record?.fence !== undefined && record.fence !== req.fence) {
+        return { released: false, chain, ...(record.holder ? { heldBy: record.holder } : {}), staleFence: true }
+      }
       this.leases.release(rebaseLockName(chain), req.holder)
       delete locks[chain]
       this.store.kv.set(LOCKS_KEY, locks)

@@ -652,3 +652,57 @@ describe("the engine's own tabs (agent-inbox#1022)", () => {
     expect(closed, 'and a workspace that is not the router\'s is not touched').toEqual([])
   })
 })
+
+describe('the lines a worker writes and the router cannot trust on sight', () => {
+  const pump = async (dir: string, filed: string[]) => {
+    const session = await new HerdrWorkers(options(dir, memoryHerdr().herdr))
+      .launch({ ticket, thread: '#7', workspace: '/w/7', env: {}, report: (_s, summary) => { filed.push(summary) } })
+    return { off: session.subscribe(() => {}), bridge: join(dir, 'workers', session.sessionId) }
+  }
+
+  it('a line that is not JSON is dead-lettered with its reason, and the pump reads on', async () => {
+    const dir = tmp()
+    const filed: string[] = []
+    const { off, bridge } = await pump(dir, filed)
+    appendFileSync(join(bridge, 'reports.jsonl'),
+      '{"state":"ready","summary":"the worker died mid-write"\n{"state":"ready","summary":"whole"}\n')
+    await until(() => filed.length === 1)
+    expect(filed, 'the line after a broken one is not lost with it').toEqual(['whole'])
+    const kept = readFileSync(join(bridge, 'corrupt.jsonl'), 'utf8').trim().split('\n')
+      .map(l => JSON.parse(l) as Record<string, unknown>)
+    expect(kept.map(k => k.line), 'the bytes are kept where a person can read them')
+      .toEqual(['{"state":"ready","summary":"the worker died mid-write"'])
+    expect(readFileSync(join(dir, 'engine.log'), 'utf8'), 'and the router says it dropped a line')
+      .toContain('worker.line_unparseable')
+    off()
+  })
+
+  it('a report with a state the engine has no branch for is refused by name, not fed to it as a word', async () => {
+    const dir = tmp()
+    const filed: string[] = []
+    const { off, bridge } = await pump(dir, filed)
+    appendFileSync(join(bridge, 'reports.jsonl'),
+      '{"state":"donw","summary":"typo"}\n{"state":"ready"}\n{"state":"ready","summary":"read"}\n')
+    await until(() => filed.length === 1)
+    expect(filed, 'one bad field settles no ticket, and does not stop the next report').toEqual(['read'])
+    const log = readFileSync(join(dir, 'engine.log'), 'utf8')
+    expect(log).toContain('worker.report_refused')
+    expect(log, 'the reason names what arrived, so the worker side is findable').toContain('donw')
+    off()
+  })
+
+  it('a line from a worker a deploy did not restart is read, and said out loud once', async () => {
+    const dir = tmp()
+    const filed: string[] = []
+    const { off, bridge } = await pump(dir, filed)
+    appendFileSync(join(bridge, 'reports.jsonl'),
+      '{"state":"progress","summary":"no version field"}\n{"v":1,"state":"ready","summary":"from a restarted worker"}\n')
+    await until(() => filed.length === 2)
+    expect(filed).toEqual(['no version field', 'from a restarted worker'])
+    const log = readFileSync(join(dir, 'engine.log'), 'utf8')
+    expect(log, 'the router says it is reading a pre-version worker, so the mismatch is on the record')
+      .toContain('worker.wire_legacy')
+    expect(log.match(/worker\.wire_legacy/g), 'once per worker, not once per line').toHaveLength(1)
+    off()
+  })
+})

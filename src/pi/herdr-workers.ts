@@ -10,6 +10,7 @@ import type { WorkerEvent, WorkerSession } from './executor.ts'
 import { HerdrError, claimsRouterAgentName, routerAgentName, type AgentInfo, type Herdr } from './herdr.ts'
 import type { EngineLog } from './log.ts'
 import type { Reporter } from './report-tool.ts'
+import { deadLetter, parseReport } from './wire.ts'
 
 // The pane runs this package's own entry, which activates the worker role from PI_SUPERAGENT_ROLE.
 export const roleModule = fileURLToPath(new URL('./worker-extension.ts', import.meta.url))
@@ -348,6 +349,7 @@ export class HerdrWorkers {
     if (cursor.rebuilt) log.line('warn', 'worker.cursor_rebuilt', { ticket: record.ticketId, dir: record.dir })
     let listener: ((event: WorkerEvent) => void) | undefined
     let failedSaid = false
+    let legacySaid = false
     let seq = 0
     const timers: NodeJS.Timeout[] = []
 
@@ -364,7 +366,13 @@ export class HerdrWorkers {
       if (end < 0) return []
       cursor[key] += end + 1
       return buffer.subarray(0, end).toString('utf8').split('\n').filter(Boolean).flatMap(line => {
-        try { return [JSON.parse(line) as Record<string, unknown>] } catch { return [] }
+        // The cursor has already passed a non-JSON line: dead-letter it, so the drop leaves a trace.
+        try { return [JSON.parse(line) as Record<string, unknown>] }
+        catch (error) {
+          deadLetter(record.dir, key, `unparseable: ${String(error).slice(0, 120)}`, line)
+          log.line('warn', 'worker.line_unparseable', { agent: record.agent, file })
+          return []
+        }
       })
     }
     const pump = (): void => {
@@ -379,14 +387,22 @@ export class HerdrWorkers {
         else if (event.type === 'input_read' && typeof event.name === 'string') listener?.({ type: 'inputRead', name: event.name })
         else if (event.type === 'inbox_error') log.line('warn', 'worker.inbox_error', { agent: record.agent, error: String(event.error) })
       }
-      for (const r of fresh('reports.jsonl', 'reports')) {
-        const pulls = Array.isArray(r.pullRequests) ? r.pullRequests.filter((p): p is string => typeof p === 'string') : []
+      for (const rec of fresh('reports.jsonl', 'reports')) {
+        const line = parseReport(rec)
+        if (!line.ok) {
+          log.line('warn', 'worker.report_refused', { agent: record.agent, reason: line.reason })
+          continue
+        }
+        // A worker a deploy did not restart speaks the version-less line: read it, and say so once.
+        if (line.report.v === 0 && !legacySaid) {
+          legacySaid = true
+          log.line('warn', 'worker.wire_legacy', { agent: record.agent, dir: record.dir })
+        }
+        const r = line.report
         // A report the engine refuses is the worker's mistake and already logged as dropped. Thrown from this timer it
         // killed the router, and the unsaved cursor replayed it into every restart (2026-11-12: a ready with a question).
         try {
-          report(String(r.state), String(r.summary), typeof r.question === 'string' ? r.question : null, r.origin === 'silent' ? 'silent' : 'worker',
-            pulls.length ? pulls : undefined, typeof r.wakeInMinutes === 'number' ? r.wakeInMinutes : undefined,
-            typeof r.notes === 'string' ? r.notes : undefined, typeof r.branch === 'string' ? r.branch : undefined)
+          report(r.state, r.summary, r.question, r.origin, r.pullRequests, r.wakeInMinutes, r.notes, r.branch)
         } catch (error) {
           log.line('warn', 'worker.report_refused', { agent: record.agent, error: String(error).slice(0, 200) })
         }
