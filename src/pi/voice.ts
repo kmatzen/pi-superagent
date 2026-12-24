@@ -6,15 +6,19 @@ export const LEAD_WORDS = 23
 const HEAD_WORDS = 160
 export const PARA_WORDS = 80
 const BLOCK_LINES = 8
-const TABLE_ROWS = 5
-const DETAIL_BULLETS = 6
-const DETAIL_WORDS = 160
+// Exported for test/voice-parity.spec.ts, which pins these against the harness checker's numbers.
+export const TABLE_ROWS = 5
+export const DETAIL_BULLETS = 6
+export const DETAIL_WORDS = 160
 const QUESTION_WORDS = 40
 
 const INSIDER: Array<[RegExp, string, boolean?]> = [
   [/(?<!\w)(~?\/[\w.-]+\/[\w./-]+|~?\/[\w.-]+)/, 'a file path'],
   [/\b[\w.-]+\/[\w.-]+[/.][\w./-]+\b/, 'a file path'],
   [/\b[0-9a-f]{7,40}\b/, 'a commit id'],
+  // A repo-relative path is undecodable off-box; the harness checker has flagged these since TASK-82 and
+  // this gate has not (fixture 13). Letter-initial first segment, so `12/13` stays a measurement, not a path.
+  [/\b[a-z][\w.-]*\/[\w.-]+\b/, 'a file path'],
   [/\b\d+\s*\/\s*\d+\b/, 'a test score', true],
   [/\b\d+\s*(?:passed|passing|passes|pass|failed|failing|fails?|checks?)\b/, 'a test count', true],
   [/`[^`]+`/, 'a code span'],
@@ -57,11 +61,17 @@ function prose(text: string): string {
   return out.join('\n')
 }
 
+/** A lead wrapped in `**bold**` emphasises the news; it is not a list. Same bug as pi-harness#74, and
+ *  worse here: extension.ts gates an ack on this function, so `**Fix is in review.**` never posted. */
+const EMPH = /^(?:\*\*|__)+/
+const LIST_LEAD = /^\s*[-*+]\s/
+
 function leadProblems(lead: string, leadLimit: number): string[] {
   if (!lead) return ['there is no first sentence: start with the news or the ask']
-  if (/^(?:#|-|\*|```|\||>)/.test(lead)) return ['line 1 is a heading, list or code, not a sentence: start with one plain sentence']
+  const bare = lead.replace(EMPH, '').replace(/\*\*|__/g, '').trim()
+  if (/^(?:#|```|\||>)/.test(bare) || LIST_LEAD.test(lead)) return ['line 1 is a heading, list or code, not a sentence: start with one plain sentence']
   const out: string[] = []
-  const plain = lead.replace(URL, ' ')
+  const plain = bare.replace(URL, ' ')
   const n = words(plain)
   if (n > leadLimit) out.push(`line 1 is ${n} words (at most ${leadLimit}): keep it to the news, and move the rest down`)
   // Only the two number-shaped rules lift, so a path, commit id, code span or insider word refuses the same lead.

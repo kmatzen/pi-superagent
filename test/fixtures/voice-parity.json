@@ -1,0 +1,173 @@
+{
+  "source": {
+    "repo": "matzen_adobe/pi-harness",
+    "ref": "b6c1906",
+    "files": [
+      "scripts/voice_rules.py (LEAD_FIXTURES)",
+      "scripts/voice-parity-fixtures.json"
+    ]
+  },
+  "canonical": {
+    "leadWords": 25,
+    "leadWordsWithRouterPrefix": 23,
+    "paraWords": 80,
+    "detailBullets": 6,
+    "detailWords": 160,
+    "tableRows": 5
+  },
+  "fixtures": [
+    {
+      "name": "clean short lead",
+      "body": "I opened the PR and every check is green.\n\nDetails (skippable):\n- scripts/board-hook:66\n- 104 pass, 0 fail",
+      "kinds": []
+    },
+    {
+      "name": "forty-word lead",
+      "body": "Implemented the enforcement layer for the writing rule across the composer and the board hook and the installer, added a parity test that pins four copies of the vocabulary, refactored the checker to import the shared module, and every suite in the repo is green on this branch so far today",
+      "kinds": [
+        "LEAD_LONG"
+      ]
+    },
+    {
+      "name": "path in lead",
+      "body": "scripts/board-hook now refuses a comment whose first line is unreadable.",
+      "kinds": [
+        "LEAD_INSIDER"
+      ]
+    },
+    {
+      "name": "bare sha in lead",
+      "body": "Merged a02e919 into master and the board picked it up on the next pass.",
+      "kinds": [
+        "LEAD_INSIDER"
+      ]
+    },
+    {
+      "name": "test count in lead",
+      "body": "104 pass, 0 fail on the hook suite after the fix.",
+      "kinds": [
+        "LEAD_INSIDER"
+      ]
+    },
+    {
+      "name": "code span in lead",
+      "body": "The `lead_findings` function is the single source of truth now.",
+      "kinds": [
+        "LEAD_INSIDER"
+      ]
+    },
+    {
+      "name": "insider words in lead",
+      "body": "The session sha is 1234 and the pid died twice, so I restarted the ledger.",
+      "kinds": [
+        "LEAD_JARGON"
+      ]
+    },
+    {
+      "name": "clean body hides the detail",
+      "body": "The card is ready for your merge decision.\n\nDetails (skippable):\n- worktree `wt/fleet-TASK-82-enforce`, head a02e919\n- scripts/board-hook enforces the rule; 104 pass, 0 fail\n- fleet_note state=working, gate session-9f3a2b1c",
+      "kinds": []
+    },
+    {
+      "name": "bare hex id in lead (session 9f3a2b1c reads as a sha)",
+      "body": "Answer routed to session 9f3a2b1c and it replied within a minute.",
+      "kinds": [
+        "LEAD_INSIDER"
+      ]
+    },
+    {
+      "name": "wall: long lead that also leans on fleet words",
+      "body": "The composer validates line one, the board hook validates it again at commit time, the settle gate scores the assistant reply before the operator reads it, and the installer ships the shared rules module plus an opt-in extension into the agent directory.",
+      "kinds": [
+        "LEAD_JARGON",
+        "LEAD_LONG"
+      ]
+    },
+    {
+      "name": "news first then detail",
+      "body": "The board is refusing unreadable first lines, so your asks will get answered faster.\n\nIt took four copies of the rule and one test that keeps them identical.",
+      "kinds": []
+    },
+    {
+      "name": "worktree path in lead",
+      "body": "Work in /Users/matzen/git/worktrees/fleet-board/fleet-TASK-82 before merging anything.",
+      "kinds": [
+        "LEAD_INSIDER"
+      ]
+    }
+  ],
+  "leadFixtures": [
+    {
+      "body": "Merge PR https://github.com/matzen_adobe/fleet-board/pull/1 — it is green and nothing is queued behind it.",
+      "kinds": [],
+      "why": "full PR URL is operator-facing, not a path"
+    },
+    {
+      "body": "Need your go to merge the fleet-board fix.",
+      "kinds": [],
+      "why": "the shape the contract asks for"
+    },
+    {
+      "body": "Gate the board hook so every session passes the checks.",
+      "kinds": [
+        "LEAD_JARGON"
+      ],
+      "why": "'gate' is this fleet's own noun; the reader's word is 'check'"
+    },
+    {
+      "body": "No decision needed.",
+      "kinds": [],
+      "why": "silence about action is the only allowed blank"
+    },
+    {
+      "body": "Fixed the readability of agent text and shipped it as a draft pull request, the checker is green on every rule and the installer puts the rule into every session on this box, so tell me to merge it when you have a minute.",
+      "kinds": [
+        "LEAD_LONG"
+      ],
+      "why": "45 words is a paragraph, not a lead"
+    },
+    {
+      "body": "Deployed at 21:45Z under the TASK-136 approval: fleet_witness.py 1633e9b0 and audit-stuck 0de93e8a, repo == deployed.",
+      "kinds": [
+        "LEAD_INSIDER"
+      ],
+      "why": "two SHAs in line 1"
+    },
+    {
+      "body": "78 passed 0 failed",
+      "kinds": [
+        "LEAD_INSIDER"
+      ],
+      "why": "a test count is not a news line"
+    },
+    {
+      "body": "acted: the tag is now mechanical, not courteous. Branch `wt/decision-label-release`, commit 37f68e5, worktree `/Users/matzen/git/...`",
+      "kinds": [
+        "LEAD_INSIDER",
+        "LEAD_JARGON"
+      ],
+      "why": "code spans, SHA, absolute path, insider noun"
+    },
+    {
+      "body": "Rebased the worktree onto master and restarted the poller daemon.",
+      "kinds": [
+        "LEAD_JARGON"
+      ],
+      "why": "three fleet nouns in the lead"
+    },
+    {
+      "body": "- shipped the gate",
+      "kinds": [
+        "LEAD_MISSING"
+      ],
+      "why": "a bullet is not a lead"
+    },
+    {
+      "body": "",
+      "kinds": [
+        "LEAD_MISSING"
+      ],
+      "why": "nothing to read"
+    }
+  ]
+}
