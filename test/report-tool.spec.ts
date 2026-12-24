@@ -23,13 +23,13 @@ describe('ticket_report', () => {
     expect(calls).toEqual([60, 30])
   })
 
-  it('advises on shape without blocking, since a judge now reads the page', async () => {
+  it('leaves readability to the page review rather than attaching a conflicting shape formula', async () => {
     const seen: string[] = []
     const tool = reportTool(state => { seen.push(state); return 'recorded' })
     const wall = 'x '.repeat(400)
     const out = await tool.execute('r1', { state: 'ready', summary: wall })
     expect(out.isError, 'a word wall no longer blocks a report').toBeFalsy()
-    expect(out.content[0]?.text).toContain('shape hints, not blocking')
+    expect(out.content[0]?.text).toBe('reported')
     expect(seen).toEqual(['ready'])
   })
 

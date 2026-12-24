@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest'
-import { voiceProblems } from '../src/pi/voice.ts'
 import { reportTool } from '../src/pi/report-tool.ts'
 import { JUDGE_SYSTEM, judgeGate, judgePrompt, MAX_JUDGE_REFUSALS } from '../src/pi/report-judge.ts'
 
@@ -38,12 +37,13 @@ const OPAQUE = `Patched src/core/janitor.ts at 4a9581b in the worktree, the json
 Details (skippable):
 - The trace is in the run log, and the suite name is in the pull request.`
 
-const refusedFor = (text: string): string => voiceProblems(text).join('\n')
-
 describe('a report whose subject is a measurement (agent-inbox#1721)', () => {
   it.each(LEADS)('accepts the disk-space lead %j', lead => {
-    expect(refusedFor(body(lead))).toBe('')
-    expect(refusedFor(body(lead))).not.toMatch(/first 40 words read as technical detail/i)
+    const seen: string[] = []
+    const out = reportTool((_state, summary) => { seen.push(summary); return 'recorded' })
+      .execute('r', { state: 'ready', summary: body(lead) })
+    expect(out.content[0]!.text).toBe('reported')
+    expect(seen).toEqual([body(lead)])
   })
 
   it('accepts the six-line short summary the worker ended on', () => {
@@ -52,7 +52,8 @@ describe('a report whose subject is a measurement (agent-inbox#1721)', () => {
 - The files that filled it are the ones the cleaner now catches on a schedule.
 - A worker cannot start below the floor, so the floor holding is the fix being proven.
 - The work is merged and installed on this box; nothing here needs you.`
-    expect(refusedFor(short)).toBe('')
+    expect(reportTool(() => 'recorded').execute('r', { state: 'ready', summary: short }).content[0]!.text)
+      .toBe('reported')
   })
 
   it('lets the report out of the report tool with no refusal', () => {
@@ -66,19 +67,19 @@ describe('a report whose subject is a measurement (agent-inbox#1721)', () => {
     expect(seen.length).toBe(1)
   })
 
-  it('still refuses a lead that is technical detail, and names the words it objects to', () => {
-    const problems = refusedFor(OPAQUE)
-    expect(problems).toMatch(/line 1 contains a file path \(src\/core\/janitor\.ts\)/)
-    expect(problems).toMatch(/insider words \((worktree, jsonl, poller, gate)\)/)
-    expect(refusedFor('The `reap()` call is idempotent now, so the box frees 9 GB a day and jobs can start.'))
-      .toMatch(/line 1 contains a code span \(`reap\(\)`\)/)
+  it('preserves technical drafts for contextual review instead of judging them by a word blacklist', () => {
+    const prompt = judgePrompt(PAGE, { state: 'ready', summary: OPAQUE })
+    expect(prompt).toContain(OPAQUE)
+    expect(prompt).toContain('quote those words')
+    expect(prompt).toContain('what the worker did or found')
   })
 
-  it('still refuses a bare test score, which names no actor and no change', () => {
-    expect(refusedFor('78 passed 0 failed')).toMatch(/a test count \(78 passed\)/)
-    expect(refusedFor('The suite is green: 19/19.')).toMatch(/a test score \(19\/19\)/)
-    expect(refusedFor('The run is done: 19 checks pass.')).toMatch(/a test count \(19 checks\)/)
-    expect(refusedFor('Disk use is at 78/96.')).toMatch(/a test score \(78\/96\)/)
+  it('leaves the meaning of a bare figure to the page review rather than a number-shaped regex', () => {
+    const summary = 'Disk use is at 78/96.'
+    const prompt = judgePrompt(PAGE, { state: 'ready', summary })
+    expect(prompt).toContain(summary)
+    expect(prompt).toContain('with units')
+    expect(prompt).toContain('what it is measured against')
   })
 
   it('teaches the blocking judge that a measurement is the news, not a gap', () => {

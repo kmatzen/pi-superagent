@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { briefFor, pullBrief } from '../src/pi/router.ts'
 import { receiptText } from '../src/pi/receipts.ts'
+import { REPORT_WRITING } from '../src/pi/voice.ts'
 import type { Mandate, Ticket } from '../src/core/index.ts'
 
 const mandate = { strength: 'explicit', policyVersion: 'v1', basis: { via: 'listed' }, actor: { id: 'matzen' }, scope: 'open the proxy on 8080 only' } as unknown as Mandate
@@ -26,7 +27,7 @@ describe('the worker brief', () => {
   it('still briefs a ticket whose mandate is missing', () => {
     expect(briefFor({ id: 'T2', title: 'no mandate', channels: [] } as unknown as Ticket, '/wt/T2')).toContain('Mandate: (the ticket text)')
     expect(briefFor({ id: 'T2', title: 'x', channels: [] } as unknown as Ticket, '/wt/T2'), 'reports in plain words')
-      .toMatch(/Write the summary for the person who asked, in the words they use\. It is checked before it is posted and refused unless line 1/)
+      .toContain(REPORT_WRITING)
     expect(briefFor({ id: 'T2', title: 'x', channels: [] } as unknown as Ticket, '/wt/T2'), 'a handover report is the last act')
       .toMatch(/A ready or blocked report is your last act[\s\S]*finish every\s+change first, then report, then end your turn/)
     expect(briefFor({ id: 'T2', title: 'ci', channels: [] } as unknown as Ticket, '/wt/T2'), 'how to wait on CI without going deaf')

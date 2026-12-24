@@ -3573,6 +3573,18 @@ describe('the first post on a thread (agent-inbox#1005)', () => {
       .content[0]!.text
   }
 
+  it('accepts a complete acknowledgement without imposing a short lead or technical-word blacklist', async () => {
+    const f = fixture()
+    f.addComment('905', 'octocat', 'fix why the worker deletes its log before we can read it')
+    await f.running.tick()
+    await settle()
+    const acknowledgement = '**I will check why the JSONL log disappears when the worker restarts, then fix the cleanup rule that removes the evidence before anyone can inspect it.**\n\n'
+      + 'I will post the result here once I have reproduced the failure and checked the fix.'
+    expect(judge(f)(acknowledgement)).toBe('decided accept')
+    for (let pass = 0; pass < 3; pass++) { await f.running.tick(); await settle() }
+    expect(f.feed.posts.filter(p => p.issue === 905).map(p => p.body)).toEqual([acknowledgement])
+  })
+
   it('refuses a first post that would render as one run-on paragraph, and posts the rewrite in blocks', async () => {
     const f = fixture()
     f.addComment('900', 'octocat', 'the first post on my issue is one run-on paragraph, fix it')
@@ -3602,8 +3614,8 @@ describe('the first post on a thread (agent-inbox#1005)', () => {
     for (let pass = 0; pass < 4; pass++) { await f.running.tick(); await settle() }
     expect(f.workers, 'the work starts: a ticket is never lost over formatting').toHaveLength(1)
     const ack = f.feed.posts.filter(p => p.issue === 901).map(p => p.body).join('\n')
-    expect(ack, 'the composed first post is in blocks').toBe('On it.\n\nI\'m working on: Fix the first post formatting.\n\n'
-      + 'A worker runs this now. It reports on this issue, and a comment here reaches it.')
+    expect(ack, 'the composed first post names the task and explains how to follow up').toBe('I\'m working on “Fix the first post formatting”.\n\n'
+      + 'I\'ll post the result on this issue. If you have more context, add a comment here.')
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/ack\.replaced .*Fix the first post formatting/)
   })
 })
@@ -3635,7 +3647,7 @@ describe('the pass bar at the accept gate (agent-inbox#1313)', () => {
     for (let pass = 0; pass < 3; pass++) { await f.running.tick(); await settle() }
     expect(f.workers, 'a mandate with no bar launches no worker').toHaveLength(0)
     expect(f.receipts('902'), 'the asker reads why nothing started, on their own issue')
-      .toMatch(/I started no worker on this ask[\s\S]*Add a pass bar/)
+      .toMatch(/I have not started this request[\s\S]*Please describe what successful work should look like/)
     expect(f.closes, 'the ask stays open for them to write one').not.toContain(902)
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8')).toMatch(/accept\.no_pass_bar eval=\w+ thread=github:#902/)
   })

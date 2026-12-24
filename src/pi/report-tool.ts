@@ -1,5 +1,5 @@
 import { parsePull } from './pulls.ts'
-import { voiceProblems } from './voice.ts'
+import { REPORT_EXAMPLES, REPORT_WRITING } from './voice.ts'
 
 export interface ReportTool {
   name: string
@@ -62,16 +62,17 @@ export function reportTool(report: Reporter): ReportTool {
     description: 'Report the result of this ticket. Call it once, at the end. state=blocked requires one yes/no question for the operator. '
       + 'state=waiting means something you started still runs (training, CI, a deploy): set wakeInMinutes to when a fresh worker '
       + `should check on it (${WAKE_MIN}-${WAKE_MAX}), and say in notes what to check. `
-      + 'summary is posted on the issue for the person who asked, and is refused unless it reads plainly: line 1 is the news or the ask in '
-      + 'plain words, then at most three short lines, then "Details (skippable):" and at most six bullets. notes is private: what the next '
-      + 'worker on this ticket needs (where things are, commands, what to check). It is never posted. '
+      + 'summary is posted on the issue for the person who asked. ' + REPORT_WRITING + '\n' + REPORT_EXAMPLES + '\n'
+      + 'notes is private: what the next worker on this ticket needs (where things are, commands, what to check). It is never posted. '
       + 'pullRequests lists the URLs of the pull requests this work opened; leave it out when the work changed no repository. '
       + 'Every entry must be the URL gh pr create printed, on github.com — an entry the router cannot follow refuses the report. '
       + 'branch names the local branch carrying committed work the fleet could not push, so the receipt can hand it to a person.',
     parameters: {
       type: 'object',
       properties: {
-        state: { type: 'string', enum: ['ready', 'waiting', 'blocked', 'failed', 'cancelled'] }, summary: { type: 'string' }, question: { type: 'string' },
+        state: { type: 'string', enum: ['ready', 'waiting', 'blocked', 'failed', 'cancelled'] },
+        summary: { type: 'string', description: 'Public explanation of the result, why it matters, and what happens next. Include the context and links needed to understand any decision.' },
+        question: { type: 'string', description: 'For blocked work: one concrete yes/no decision, naming the action and target. Explain the recommendation and what is waiting in summary; required approval stays pending.' },
         pullRequests: { type: 'array', items: { type: 'string' } },
         wakeInMinutes: { type: 'number' }, notes: { type: 'string' },
         branch: { type: 'string' },
@@ -113,16 +114,12 @@ export function reportTool(report: Reporter): ReportTool {
       if (wake !== undefined && a.state !== 'waiting' && a.state !== 'blocked') {
         return refuse('only a waiting or blocked report schedules a wake-up: if something you started still runs, report waiting.')
       }
-      // Word-shape rules are advice since 2026-12-03: they blocked on shape and workers paid with facts. The
-      // readability verdict comes from the judge in the worker role's tool_call hook, which reads the page.
-      const problems = voiceProblems(String(a.summary ?? ''), a.question)
-      const shape = problems.length ? `\nshape hints, not blocking: ${problems.join('; ')}` : ''
       const notes = typeof a.notes === 'string' && a.notes.trim() ? a.notes.trim().slice(0, 8000) : undefined
       const branch = typeof a.branch === 'string' && a.branch.trim() ? a.branch.trim().slice(0, 200) : undefined
       const outcome = report(a.state, a.summary, a.question ?? null, undefined, pulls.length ? pulls : undefined, wake, notes, branch)
       // A reporter that answers nothing (the worker pane's file bridge) cannot know the verdict; say the plain
       // thing. The router process says `dropped` loudly in its own log, which is where the operator reads it.
-      return { content: [{ type: 'text', text: (outcome === 'dropped' ? NOT_RECORDED : 'reported') + shape }] }
+      return { content: [{ type: 'text', text: outcome === 'dropped' ? NOT_RECORDED : 'reported' }] }
     },
   }
 }

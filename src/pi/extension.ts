@@ -18,8 +18,7 @@ import { mergeFloor, type MergeFloorPorts } from './merge-stack.ts'
 import { PullTracker } from './tracker.ts'
 import { FreshnessGate } from './freshness.ts'
 import { CommentOutbox } from './outbox.ts'
-import { ACK_FORMAT, ACK_LEAD_WORDS, ACK_REFUSED, BAR_PARKED, BAR_REFUSED, MAX_ACK_REFUSALS, MAX_BAR_REFUSALS, NO_BAR_NOTICE, fallbackAcknowledgement, runOnProblems } from './firstpost.ts'
-import { voiceProblems } from './voice.ts'
+import { ACK_FORMAT, ACK_REFUSED, BAR_PARKED, BAR_REFUSED, MAX_ACK_REFUSALS, MAX_BAR_REFUSALS, NO_BAR_NOTICE, fallbackAcknowledgement, runOnProblems } from './firstpost.ts'
 import { IssueCloser } from './issue-closer.ts'
 import { PiExecutor } from './executor.ts'
 import { renderCandidateFor, SessionAssessor, type SessionPilot } from './assessor.ts'
@@ -2063,10 +2062,9 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         a.kind = 'ignore' as AssessmentOutcome['kind']
         a.reason = ownerOnThread(owner.id, workerLive) as unknown as string
       }
-      // The one post with no writing rule: 99 of the newest 239 router posts stored zero newlines, all of them
-      // acknowledgements (#1005). Past the gate's refusals the first post is composed from the accept's own fields.
+      // Keep the Markdown wall check, not the wording formula that made writers discard useful context.
       if (a.kind === 'accept' && a.acknowledgement) {
-        const problems = [...voiceProblems(a.acknowledgement, null, { leadWords: ACK_LEAD_WORDS, allowCode: true }), ...runOnProblems(a.acknowledgement)]
+        const problems = runOnProblems(a.acknowledgement)
         if (problems.length) {
           const tries = (ackRefusals.get(a.evalId) ?? 0) + 1
           if (tries <= MAX_ACK_REFUSALS) {

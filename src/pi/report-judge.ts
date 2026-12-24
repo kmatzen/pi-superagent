@@ -19,6 +19,12 @@ Decide one thing: after reading this report, can you act? You can act when the p
 - what is unresolved, and when the worker speaks again;
 - what each link is for, when a link is offered.
 
+When the report asks for a decision, the reader must know the concrete action and target, why their input is needed,
+and what is waiting for their answer. A real choice should include enough context to compare the options and understand
+the worker's recommendation. Required approval stays pending: silence is not permission. Do not invent a decision,
+a deadline, or a request for approval when the work does not need one. An ordinary answer need not carry a ceremonial
+"No decision needed" sentence. Distinguish a proposed change from a tested, merged, or deployed one.
+
 Judge only what a reader of this page can understand and act on. Do not judge style, taste, length, tone, formatting,
 punctuation, file paths, identifiers, units of measurement, counts of tests, the ticket's own vocabulary, or how the
 work was done. When the ticket is about a measurement — free disk, build time, size, cost, count, speed — the figure IS
@@ -67,9 +73,10 @@ export function parseVerdict(text: string): JudgeVerdict | null {
 }
 
 export const JUDGE_REFUSED = (missing: readonly string[]): string =>
-  `The operator read this report and cannot act on it. Write it again for a person whose only window into this work `
-  + `is the issue page, then call ticket_report again.\n`
+  'The report review found information a reader needs before they can act:\n'
   + missing.map(m => `- ${m}`).join('\n')
+  + '\nKeep the useful explanation and facts, add the missing context, then call ticket_report again. '
+  + 'Do not shorten the report just to satisfy a style formula or invent a request for approval.'
 
 export function makeJudge(page: () => Promise<IssuePage>, run: JudgeRun) {
   return async (draft: JudgeDraft): Promise<JudgeVerdict> => {

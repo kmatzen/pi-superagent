@@ -2,10 +2,9 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { ACK_LEAD_WORDS, MAX_ACK_REFUSALS, POST_STRUCTURE, RUN_ON_WORDS, fallbackAcknowledgement, normalizePost, postBlocks, runOnProblems } from '../src/pi/firstpost.ts'
+import { MAX_ACK_REFUSALS, POST_STRUCTURE, RUN_ON_WORDS, fallbackAcknowledgement, normalizePost, postBlocks, runOnProblems } from '../src/pi/firstpost.ts'
 import { publishBody, REPLY_MARKER } from '../src/pi/source-github.ts'
 import { receiptText } from '../src/pi/receipts.ts'
-import { voiceProblems } from '../src/pi/voice.ts'
 import { ghApi } from '../src/pi/gh-api.ts'
 
 const dirs: string[] = []
@@ -42,11 +41,10 @@ const publishedBlocks = (body: string): string[] => postBlocks(body.replace(`\n\
 describe('the first post on a thread (agent-inbox#1005)', () => {
   it('refuses the shape the operator reported and passes the shape the fix asks for', () => {
     expect(runOnProblems(RUN_ON), 'one long block with no markdown is the defect').toEqual([expect.stringContaining('run-on paragraph')])
-    expect(voiceProblems(RUN_ON, null, { leadWords: ACK_LEAD_WORDS, allowCode: true }).length, 'the plain-language gate refuses it too').toBeGreaterThan(0)
     expect(runOnProblems(STRUCTURED), 'blocks, heading, list, fence: nothing to refuse').toEqual([])
-    expect(voiceProblems(STRUCTURED, null, { leadWords: ACK_LEAD_WORDS, allowCode: true }),
-      'and it passes the plain-language gate the report passes, fences included').toEqual([])
-    expect(runOnProblems('on it'), 'a one-line acknowledgement is the ideal first post').toEqual([])
+    expect(runOnProblems('on it'), 'a short acknowledgement is not a Markdown defect').toEqual([])
+    expect(runOnProblems('**I will check why the JSONL log disappears when the worker restarts, then fix the cleanup rule that removes the evidence before anyone can inspect it.**'),
+      'useful context, emphasis, and technical terms are not a Markdown defect').toEqual([])
   })
 
   it('keeps every newline of a structured post, including the two spaces that are a hard break', () => {
@@ -94,12 +92,12 @@ describe('the first post on a thread (agent-inbox#1005)', () => {
 
   it('composes a first post from the accept fields when the judge will not write one that renders', () => {
     const ack = fallbackAcknowledgement('Fix the first post formatting')
-    expect(ack).toBe('On it.\n\nI\'m working on: Fix the first post formatting.\n\n'
-      + 'A worker runs this now. It reports on this issue, and a comment here reaches it.')
-    expect(publishedBlocks(publishBody(ack)).length, 'blocks, not one line').toBe(3)
-    expect(voiceProblems(ack, null, { leadWords: ACK_LEAD_WORDS }), 'the fallback passes the gate it enforces').toEqual([])
+    expect(ack).toBe('I\'m working on “Fix the first post formatting”.\n\n'
+      + 'I\'ll post the result on this issue. If you have more context, add a comment here.')
+    expect(publishedBlocks(publishBody(ack)).length, 'blocks, not one line').toBe(2)
+    expect(runOnProblems(ack)).toEqual([])
     const noisy = fallbackAcknowledgement('Fix `src/pi/x.ts` handling in /home/matzen/git/foo')
-    expect(noisy.split('\n')[0], 'a title carrying a path never becomes line 1').toBe('On it.')
+    expect(noisy.split('\n')[0], 'the fallback does not publish private workspace details').toBe('I\'m working on this request.')
     expect(noisy, 'and the path never reaches the post at all').not.toContain('/home/matzen')
   })
 
