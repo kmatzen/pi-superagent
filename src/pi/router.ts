@@ -1,6 +1,7 @@
 /** The router's shared surface: config, the SDK seam, the worker brief, and the admissibility policy. */
 import { isListed } from './authors.ts'
 import { POST_STRUCTURE } from './firstpost.ts'
+import { REPORT_EXAMPLES, REPORT_WRITING } from './voice.ts'
 import { mandateBar } from '../core/index.ts'
 import { PAID_MODEL_LIMIT_USD, type PaidGrant } from './delegation.ts'
 import type { PullMode } from './push-access.ts'
@@ -262,10 +263,9 @@ export const briefFor = (ticket: Ticket, worktree: string): string => [
   'A ready or blocked report is your last act: it hands the ticket to a person and frees this session, so finish every',
   'change first, then report, then end your turn. Tools stop working after it until a new message arrives, and nothing',
   'you do on your own afterwards is read.',
-  'Write the summary for the person who asked, in the words they use. It is checked before it is posted and refused unless line 1',
-  'is the news or the ask in at most 23 plain words (no file paths, code names or commit ids), then at most three short lines, then',
-  '"Details (skippable):" and at most six bullets. Give a number only when they asked for one, saying what it measures, which way',
-  'is better, and its baseline. File paths, commands, logs and your own next steps go in notes.',
+  REPORT_WRITING,
+  REPORT_EXAMPLES,
+  'The report review checks whether the person can understand the result and act, not whether it follows a wording formula.',
   'Do not edit the ticket and do not post reply comments: the router writes receipts, you report.',
   'Write in English: every pull request title and body, issue comment, commit message, code comment and ticket_report,',
   'whatever language you think in. Text in another language is refused before it is sent.',

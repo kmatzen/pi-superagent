@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { issueFromText, issuePage, judgeGate, judgePrompt, makeJudge, parseVerdict } from '../src/pi/report-judge.ts'
+import { JUDGE_SYSTEM, issueFromText, issuePage, judgeGate, judgePrompt, makeJudge, parseVerdict } from '../src/pi/report-judge.ts'
 
 const PAGE = {
   title: '#1256 speed up the widget build',
@@ -14,6 +14,15 @@ describe('the report judge', () => {
     expect(prompt).toContain('Take this ticket.')
     expect(prompt.indexOf('Builds now take 41 minutes.')).toBeGreaterThan(prompt.indexOf('=== COMMENTS'))
     expect(prompt).toContain('can you act?')
+  })
+
+  it('asks for decision context without inventing approvals or interpreting silence as permission', () => {
+    expect(JUDGE_SYSTEM).toContain('concrete action and target')
+    expect(JUDGE_SYSTEM).toContain('why their input is needed')
+    expect(JUDGE_SYSTEM).toContain('silence is not permission')
+    expect(JUDGE_SYSTEM).toContain('Do not invent a decision')
+    expect(JUDGE_SYSTEM).toContain('An ordinary answer need not carry a ceremonial')
+    expect(JUDGE_SYSTEM).toContain('Do not judge style, taste, length, tone, formatting')
   })
 
   it('reads the verdict out of prose a model wraps around the JSON', () => {
@@ -36,7 +45,9 @@ describe('the report judge', () => {
     const first = await gate({ state: 'ready', summary: 'Builds are faster now.' })
     expect(first.allow).toBe(false)
     expect(first.note).toContain('the size of the speed-up')
-    expect(first.note).toContain('cannot act on it')
+    expect(first.note).toContain('a reader needs before they can act')
+    expect(first.note).not.toContain('The operator read this report')
+    expect(first.note).toContain('Keep the useful explanation and facts')
   })
 
   it('stops re-writing the same report forever: after two refusals the report goes, gaps named', async () => {
