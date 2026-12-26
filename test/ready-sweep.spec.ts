@@ -216,7 +216,7 @@ describe('the sweep leaves alone every thread that is not idle work', () => {
     const h = harness({ listen: source => source === 'github' })
     const out = h.sweep([issue('9', 1, { thread: { source: 'chat', id: '9' } })], { spend: t => spent.push(t) })
     expect(out.swept).toBeUndefined()
-    expect(out.passed).toEqual([{ thread: 'chat:9', reason: 'outOfScope' }])
+    expect(out.passed).toEqual([{ thread: 'chat:9', reason: 'outOfScope:not listened to' }])
     expect(spent, 'the day is not spent on a thread that cannot pass').toEqual([])
   })
 })
@@ -235,7 +235,9 @@ describe('the sweep asks about an issue once a day, and no more', () => {
     h.settle()
     const second = h.sweep(board, later)
     expect(second.swept).toBeUndefined()
-    expect(second.passed).toEqual([{ thread: 'github:#9', reason: 'sweptToday' }])
+    // The exclusion names the verdict and the rule behind it, not the day: a board reader reading
+    // `park:ignoredFromCard` knows which rule parked the thread; `sweptToday` named only the cooldown.
+    expect(second.passed).toEqual([{ thread: 'github:#9', reason: 'park:ignoredFromCard' }])
     h.settle()
     h.nextDay()
     expect(h.sweep(board, { ...later, day: '2026-11-25' }).swept, 'tomorrow the rules decide again').toBe('github:#9')
@@ -374,7 +376,7 @@ describe('a thread parked waiting is idle work once its wake has passed', () => 
     expect(h.sweep([issue('9', 40)], over).reasked).toBe('github:#9')
     // The woken worker's run is still going, so it ends `waiting` again: the lane asks once a day, not once a tick.
     h.park(ticket.id)
-    expect(h.sweep([issue('9', 40)], over).passed).toEqual([{ thread: 'github:#9', reason: 'sweptToday' }])
+    expect(h.sweep([issue('9', 40)], over).passed).toEqual([{ thread: 'github:#9', reason: 'staffed:said' }])
     expect(h.sweep([issue('9', 40)], { ...over, day: '2026-11-25' }).reasked).toBe('github:#9')
   })
 })
@@ -591,7 +593,7 @@ describe('periodic judge reevaluation and duplicate-stop immunity', () => {
 
     const early = engine.sweepReady(passOpts())
     expect(early.swept).toBeUndefined()
-    expect(early.passed).toEqual([{ thread: 'github:#9', reason: 'sweptToday' }])
+    expect(early.passed).toEqual([{ thread: 'github:#9', reason: 'staffed:said' }])
 
     clock = `${DAY}T13:46:00Z`
     const first = engine.sweepReady(passOpts())
