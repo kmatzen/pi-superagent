@@ -147,6 +147,24 @@ describe('the panel and the API', () => {
     f.running.stop()
   })
 
+  it('the panel page counts the open board into the five triage states, zeros included', async () => {
+    // Measured on the box 2026-12-26: the tick line printed `triage={...}` while `/api/state` answered
+    // `triage: null` and the panel row was absent — the log line and the page were never joined. The five
+    // counts exist because #1826 read `passed=2` on a board of 10 with no number for the 8, and the zero
+    // states are the point: `needsHuman 0` answers "is anything stuck waiting on me?".
+    const f = await boot(true)
+    await f.running.tick()
+    const state = (await f.api('/api/state', '1')).json() as { load: { triage?: Record<string, number> } }
+    expect(Object.keys(state.load.triage ?? {}), 'the panel load carries all five, in one fixed order')
+      .toEqual(['staffed', 'parked', 'needsHuman', 'duplicate', 'outOfScope'])
+    const html = await (await fetch(`http://127.0.0.1:${f.port}/`, {
+      headers: { host: `127.0.0.1:${f.port}`, 'x-superagent-token': panelSecret(f.dir) } })).text()
+    for (const word of ['staffed', 'parked', 'needsHuman', 'duplicate', 'outOfScope']) {
+      expect(html, `${word} renders with its number, zero included`).toContain(`<strong>${word}</strong>`)
+    }
+    f.running.stop()
+  })
+
   it('refuses a malformed pause request, and stays alive to say so', async () => {
     // Measured 2026-11-07 audit: this handler sat outside the request's try, so a body that was not JSON was an
     // uncaught exception in the router process — a curl typo from the panel killed every running worker.

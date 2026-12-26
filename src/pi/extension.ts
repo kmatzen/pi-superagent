@@ -280,7 +280,7 @@ export interface RunningRouter {
   setPaused(v: boolean): void
   isPaused(): boolean
   /** Workers on a run (against the cap), parked between runs, and queued: the panel's load line. */
-  load(): { running: number; parked: number; queued: number; maxWorkers: number; starved: number; oldestStarvedH: number; unanswered: number; declined: number; swept: number, freeGb?: number }
+  load(): { running: number; parked: number; queued: number; maxWorkers: number; starved: number; oldestStarvedH: number; unanswered: number; declined: number; swept: number, freeGb?: number, triage?: Record<string, number> }
   /** The judge: last decision's age in seconds, its counters, and whether the watchdog calls it stalled. */
   judgeState(): Record<string, unknown>
 }
@@ -3217,6 +3217,11 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       swept: sweepCount(repos.kv.get<RegrantCounters>(SWEEP_KEY), (deps.now ? deps.now() : new Date().toISOString()).slice(0, 10)),
       // The number that killed the box on 2026-11-27, beside the worker load the panel already showed.
       ...(diskState ? { freeGb: diskState.freeGb } : {}),
+      // The five triage counts, from the last sweep pass. The tick line has carried them since the label
+      // gate went, and the panel rendered them whenever `load` supplied them, so the row stayed silently
+      // absent on the box: the log line and the panel read were never joined, and a missing count in HTML
+      // looks exactly like a board with nothing in it (agent-inbox#1826 is the reason the count exists).
+      ...(lastTriage ? { triage: lastTriage } : {}),
     }
   }
 
