@@ -81,8 +81,12 @@ undelivered input. The worker submits its assignment outcome through
 
 ## Tests
 
-`test/core-engine.spec.ts` is the upstream engine suite. `test/sqlite-engine.spec.ts` runs the
-same 113 cases against the local SQLite adapter, exercising the same transitions with persistent storage.
+`test/core-engine.spec.ts` is the upstream engine suite: 142 cases. `test/sqlite-engine.spec.ts` runs
+every one of them against the local SQLite adapter, exercising the same transitions with persistent
+storage, and adds its own durability and door cases: 143 cases vitest collects today.
+`test/engine-suite-parity.spec.ts` reads both figures out of this paragraph and fails on a core case with
+no SQLite counterpart, or on a number that no longer matches the suite — so taking an upstream change means
+porting its new cases to the SQLite adapter too, and the suite says the day you did not.
 
 ## Taking an upstream change
 
