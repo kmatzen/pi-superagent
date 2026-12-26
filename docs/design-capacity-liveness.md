@@ -271,17 +271,24 @@ named rule list, and delete the duplicated `awaitsAHuman` predicate (a closure c
 That file is 1496 lines and every liveness fix of this week landed in it; the fold is the seam for splitting
 the tick loop from the rules. Behaviour must not change, so the tests pin each rule as it moves.
 
-### What the fold shipped, and what it did not (2026-11-10)
+### What the fold shipped, and what it did not (2026-11-10; the call site shipped 2026-12-26)
 
 Shipped: the duplicated predicate is gone. `awaitsAHumanState` is the one rule, exported, and the closure
 in the router aliases it; `awaitsAHumanTop` and its copy of the body no longer exist. The stalled sweep and
 the quiet rule now ask the same function the same question.
 
-Not shipped: the single call site. The three sweeps still run in three places in the tick, and the order is
-a fact this document now has to carry: the stalled-launch sweep and the duplicate sweep run after intake,
-and the quiet rule runs after the launch loop, because its release depends on the report it files in the
-same step. A move that keeps that order provable needs the three sweeps' tests to move with them, and the
-first attempt at the move lost scope twice in the splice. It is a half-day of careful work, not a fold.
+Shipped later (2026-12-26, agent-inbox#2034): the single call site, and the order with it. The liveness rules are
+now data — `TICK_RULES` in `src/pi/extension.ts`, in the order
+`[intake, stalled-launch, duplicate, launch-loop, quiet, overdue, idle-park, lease]` — and `tick()` iterates that
+list; it is their only call site, and each pass publishes the names it ran as `rules=` on its own `tick` trail
+line. The array above is a quote, for the reader who arrives here first: the list is the source, and
+`test/tick-rule-order.spec.ts` asserts the sequence a pass ran and names the pair a move broke, so there is
+no second source of truth to drift. The two facts the paragraph above had to state in prose are in the list
+and its test — the stalled-launch and duplicate sweeps run after intake, and `quiet` runs after the launch
+loop, because its release depends on the report it files in the same step. Each entry is the step of sweeps
+that must move together: the blocked-in-child sweep heads `quiet` (`quiet` skips the tickets it speaks for)
+and the swamp guard tails `idle-park`. The move is now provable without a splice — reorder a list entry, and
+`npm test` goes red on the pair that broke.
 
 ## The ready sweep (2026-11-24, agent-inbox#963)
 
