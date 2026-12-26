@@ -396,7 +396,12 @@ export class Evals extends EnginePart {
     if (outcome.kind === 'unavailable') delete thread.decided
     else {
       const signatures = evaluation.triggerIds.flatMap(id => { const t = this.repo.triggers.get(id); return t ? [askSignature(t)] : [] })
-      thread.decided = { at, evalId: evaluation.id, decisionId: decision.id, kind: outcome.kind, signatures }
+      // The newest state of the thread this answer speaks to: a Source that states one (a GitHub issue's title and
+      // body) names it in `meta.revision`, and the sweep re-asks on a newer one without waiting out the cooldown.
+      const revision = evaluation.triggerIds.map(id => this.repo.triggers.get(id)?.meta?.revision)
+        .find(value => typeof value === 'string')
+      thread.decided = { at, evalId: evaluation.id, decisionId: decision.id, kind: outcome.kind, signatures,
+        ...(typeof revision === 'string' ? { revision } : {}) }
     }
     this.repo.threads.save(thread)
     for (const id of evaluation.triggerIds) {

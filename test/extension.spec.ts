@@ -3,9 +3,9 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirS
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
-import superagent, { activationRefusal, clearCaches, createRouterExtension, pushedTo, sweepTmp, ticketsInUse, workerTmp, configFrom, duplicateLiveTickets, panelToken, stalledTickets, sweepWorktrees, type PiLike, type RegisteredTool } from '../src/pi/extension.ts'
+import superagent, { activationRefusal, clearCaches, createRouterExtension, parsePaidGrants, pushedTo, sweepTmp, ticketsInUse, workerTmp, configFrom, duplicateLiveTickets, panelToken, stalledTickets, sweepWorktrees, type PiLike, type RegisteredTool } from '../src/pi/extension.ts'
 import type { RouterConfig, SdkSurface } from '../src/pi/router.ts'
-import { HUMAN_LABEL, REPLY_MARKER, type GithubApi, type IssueComment, type IssueState } from '../src/pi/source-github.ts'
+import { REPLY_MARKER, type GithubApi, type IssueComment, type IssueState } from '../src/pi/source-github.ts'
 import { SqliteRepositories } from '../src/pi/store.ts'
 import type { AgentInfo, Herdr } from '../src/pi/herdr.ts'
 import type { ChecksState, PullApi, PullState } from '../src/pi/pulls.ts'
@@ -13,7 +13,7 @@ import { unreadablePullError } from '../src/pi/gh-api.ts'
 import { paneKeysScrubbed, scrubPaneEnv, suiteGhCalls } from './setup.ts'
 import type { PatchFailure, SavedPatch } from '../src/pi/patch-archive.ts'
 
-import { PRIORITY_REGRANT_CAP, REGRANT_CAP, REGRANT_JUDGE_BACKLOG, WAKE_DEFAULT_HOURS, regrantable, regrantPlan, standingAskEntitled, sweepReasonCounts, wakeAtOf } from '../src/pi/extension.ts'
+import { REGRANT_CAP, REGRANT_JUDGE_BACKLOG, WAKE_DEFAULT_HOURS, regrantable, regrantPlan, standingAskEntitled, sweepReasonCounts, wakeAtOf } from '../src/pi/extension.ts'
 
 const dirs: string[] = []
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'pi-ext-')); dirs.push(d); return d }
@@ -134,6 +134,11 @@ function fixture(accept = true, before?: (dir: string) => void, reuse?: string, 
   const receipts = (n: string) => feed.posts.filter(p => String(p.issue) === n).map(p => p.body).join('\n')
   const config: RouterConfig = {
     dataDir: dir, worktreeRoot: join(dir, 'work'), self: 'pi-superagent', githubRepo: 'o/r', prepare: options.prepare ?? 'true',
+    // A fixture that sets the deployment's money env gets the deployment's grants: one parser, both paths.
+    ...(() => {
+      const grants = parsePaidGrants(process.env.PI_SUPERAGENT_PAID_MODEL_GRANTS)
+      return grants.length ? { paidModelGrants: grants } : {}
+    })(),
     bots: new Set(['fleet-answer-loop']), tickMs: options.tickMs ?? 5,
     // No panel by default: 78 fixtures binding 78 sockets is not what these tests are about.
     ...(options.panelPort === undefined ? {}
@@ -710,7 +715,7 @@ describe('the router extension', () => {
     // 2026-11-12: a merged ask and a completed one, both left open, read as "waiting for a slot" with every slot free.
     const at = new Date(Date.now() - 3.6e6).toISOString()
     const issues: IssueState[] = [{ issue: 467, title: 'Bump the base image', body: 'Bump it to the new one.',
-      author: 'octocat', association: 'OWNER', createdAt: at, updatedAt: at, labels: [HUMAN_LABEL] }]
+      author: 'octocat', association: 'OWNER', createdAt: at, updatedAt: at, labels: ['waiting-on-human'] }]
     const githubApi: GithubApi = { comments: async () => [] as IssueComment[], issues: async () => [...issues], postComment: async () => {} }
     const f = fixture(true, undefined, undefined, undefined, { githubApi })
     await f.running.tick()
@@ -3176,10 +3181,10 @@ describe('the tick keeps its cadence', () => {
     release()
   }, 30_000)
 
-  it('the label that won the slot says so, and the lane passes the queue that is already waiting', async () => {
-    // inbox#660: the launch lane is the operator's lever, so it has to be visible in the log and beat
-    // the ask that queued first. Measured on the box 2026-11-20 09:53: six labelled threads sat behind 27
-    // queued launches with all six slots busy, and every free slot went to the oldest by arrival order.
+  it('the freed slot goes to the ask that queued first: no label jumps a queue', async () => {
+    // The launch lane was the operator's lever for jumping the queue with a label, and inbox#660 measured six
+    // labelled threads sitting behind 27 queued launches. The lane is gone: queue order is board order, oldest ask
+    // first, and a person who wants the next slot comments, which reaches the worker directly.
     const feed: { issues: IssueState[]; comments: IssueComment[] } = { issues: [], comments: [] }
     const ask = (n: string, labels: string[] = []) => {
       feed.issues.push({ issue: Number(n), title: 'DO: the thing', author: 'pi-superagent', labels,
@@ -3198,12 +3203,14 @@ describe('the tick keeps its cadence', () => {
     }
     expect(f.workers.length, 'one slot, so the two later launches wait for it').toBe(1)
     expect(f.running.load().queued).toBe(2)
+    expect(f.workers[0]!.prompts.join('\n'), 'the first slot went to the first ask').toContain('541')
     f.workers[0]!.report!({ state: 'ready', summary: 'did the thing' })
     await until(() => f.workers.length === 2, 3_000)
-    expect(f.workers[1]!.prompts.join('\n'), 'the flagged ask took the freed slot, not the ask that queued first').toContain('543')
+    expect(f.workers[1]!.prompts.join('\n'),
+      'the freed slot went to #542, which queued first, not to the labelled #543').toContain('542')
     const trail = trailOf(f.dir)
-    expect(trail, 'and the win names its lane').toMatch(/launch\.granted ticket=\S+ thread=#543 lane=priority wonSlot=priority/)
-    expect(trail).toMatch(/launch\.granted ticket=\S+ thread=#541 lane=queue wonSlot=oldest-starved/)
+    expect(trail, 'and every win names the one queue').toMatch(/launch\.granted ticket=\S+ thread=#542 lane=queue wonSlot=/)
+    expect(trail, 'no lane is named priority, because no lane is').not.toMatch(/lane=priority/)
   }, 30_000)
 
   it('a pass that never finishes is abandoned, and the beat survives it', async () => {
@@ -3325,19 +3332,6 @@ describe('the standing queue re-grant', () => {
     expect(REGRANT_CAP, 'two per issue per day, the number in the design note').toBe(2)
   })
 
-  it('gives a labelled ask three times the queue, because the label is the operator asking', () => {
-    // The 2026-11-19 queue: 43 starved tickets and zero launches on a daily cap of two.
-    let counters = regrantPlan(undefined, '#214', day, PRIORITY_REGRANT_CAP)
-    for (let n = 2; n <= PRIORITY_REGRANT_CAP; n++) {
-      expect(counters, `grant ${n} of ${PRIORITY_REGRANT_CAP} is granted`).toBeTruthy()
-      counters = regrantPlan(counters, '#214', day, PRIORITY_REGRANT_CAP)
-    }
-    expect(counters?.perIssue['#214'], 'the sixth lands').toBe(PRIORITY_REGRANT_CAP)
-    expect(regrantPlan(counters, '#214', day, PRIORITY_REGRANT_CAP), 'the seventh is the cap').toBeUndefined()
-    expect(regrantPlan(counters, '#214', day), 'and the unlabelled ask is capped at its second by the same counters')
-      .toBeUndefined()
-    expect(PRIORITY_REGRANT_CAP, 'three times the queue, the number in the guide').toBe(REGRANT_CAP * 3)
-  })
 })
 
 describe('who may re-earn the launch', () => {
@@ -3469,17 +3463,14 @@ describe('the ready sweep: a free slot asks about a quiet issue', () => {
     expect(f.running.load().unanswered, 'and the board stops counting the ask unanswered').toBe(0)
   })
 
-  it('does not skip an issue labeled waiting-on-human: the judge decides, and the priority label still ranks first', async () => {
+  it('asks about an issue the board labels waiting-on-human: a label is not a door and never was a decision', async () => {
     let now = Date.parse('2026-11-05T12:00:00Z')
     const f = fixture(true, undefined, undefined, undefined,
       { clock: () => now, issues: [idle(21, 300, ['waiting-on-human']), idle(30, 200), idle(22, 100, ['priority:high'])] })
     await f.running.tick()
     await settle()
-    expect(asked(f, 22), 'the priority label ranks ahead of age').toBe(true)
-    f.decide('ignore')
-    await f.running.tick()
-    await settle()
-    expect(asked(f, 21), 'waiting-on-human no longer parks an issue out of the judge').toBe(true)
+    expect(asked(f, 21), 'the park label does not keep the oldest ask out of the judge').toBe(true)
+    expect(asked(f, 22), 'and the priority label buys the labelled thread no place ahead of it').toBe(false)
   })
 
   // Measured on the box 2026-11-28: zero `sweep.emitted` lines with 43 open asks and 3 free slots, and the reasons
@@ -3496,8 +3487,29 @@ describe('the ready sweep: a free slot asks about a quiet issue', () => {
     expect(log()).toMatch(/sweep\.emitted thread=github:#21 day=2026-11-05 passed=0/)
     f.decide('ignore')
     await answer(5)
-    expect(log(), 'both asks named by the gate they went by, in the sweep rank order')
-      .toMatch(/sweep\.passed day=2026-11-05 skipped=no-eligible-issue passed=2 reasons=\{"sweptToday":2\}/)
+    expect(log(), 'both pass on the Decision the judge already made, named by its rule')
+      .toMatch(/sweep\.passed day=2026-11-05 skipped=no-eligible-issue passed=2 reasons=\{"park:said":2\}/)
+  })
+
+  it('the tick line counts the open board into the five triage states, and every open issue is in one', async () => {
+    // agent-inbox#1826: `passed=2` on a board of 10, with no number for the 8. The five counts are the answer
+    // to "what is out there": the mapping rule→state is pinned in test/triage-counts.spec.ts, and this is the
+    // live line a person reads, so a park, a staff, and an unanswered ask each move exactly one of them.
+    let now = Date.parse('2026-11-05T12:00:00Z')
+    const f = fixture(true, undefined, undefined, undefined,
+      { clock: () => now, issues: [idle(21, 300), idle(30, 200), idle(22, 100)] })
+    const log = () => readFileSync(join(f.dir, 'engine.log'), 'utf8')
+    const FIVE = ['staffed', 'parked', 'needsHuman', 'duplicate', 'outOfScope']
+    const line = () => log().split('\n').filter(l => l.includes('triage=')).pop() ?? ''
+    const counts = (): Record<string, number> =>
+      JSON.parse((/triage=(\{[^}]*\})/.exec(line())?.[1] ?? '{}').replace(/\\"/g, '"')) as Record<string, number>
+    await f.running.tick()
+    expect(Object.keys(counts()), 'all five, always, in one fixed order').toEqual(FIVE)
+    const c = counts()
+    const sum = Object.values(c).reduce((a, b) => a + b, 0)
+    expect(sum, 'the counts partition the board the judge has answered, so the held pool has a number (agent-inbox#1826)')
+      .toBe(3)
+    expect(sum, 'and the router does not read an open board as nothing').toBeGreaterThan(0)
   })
 
   it('periodically reevaluates a quiet blocked ticket through the judge and resumes it when the judge accepts', async () => {
@@ -4376,12 +4388,13 @@ describe('the default wake on a `waiting` end (agent-inbox#1127)', () => {
   })
 })
 
-describe('Lane A: a paid-model label buys one delegation for the assignment', () => {
+describe('Lane A: a paid ask buys one delegation, and the board sets no money', () => {
   const PAID_KEYS = ['PI_SUPERAGENT_PAID', 'PI_SUPERAGENT_PAID_MODELS', 'PI_SUPERAGENT_PAID_SEAT_FILE']
-  const ask = (issue: number, labels: string[], body: string) => ({
-    issues: [{ issue, title: 'DO: the thing', author: 'octocat', labels, association: 'OWNER' as const,
-      createdAt: '2026-11-04T09:00:00Z', updatedAt: '2026-11-05T09:00:00Z' }] as IssueState[],
-    comments: [{ issue, author: 'octocat', association: 'OWNER' as const, at: '2026-11-05T09:00:00Z', body }] as IssueComment[],
+  const ask = (issue: number, labels: string[], body: string, onTheIssue = false) => ({
+    issues: [{ issue, title: 'DO: the thing', body: onTheIssue ? body : undefined, author: 'octocat', labels,
+      association: 'OWNER' as const, createdAt: '2026-11-04T09:00:00Z', updatedAt: '2026-11-05T09:00:00Z' }] as IssueState[],
+    comments: onTheIssue ? [] as IssueComment[]
+      : [{ issue, author: 'octocat', association: 'OWNER' as const, at: '2026-11-05T09:00:00Z', body }] as IssueComment[],
   })
 
   /** A router whose paid lane is configured as config.env configures it, on its own state directory. */
@@ -4394,6 +4407,7 @@ describe('Lane A: a paid-model label buys one delegation for the assignment', ()
     }
     Object.assign(process.env, {
       PI_SUPERAGENT_PAID: 'on', PI_SUPERAGENT_PAID_MODELS: 'gpt-5',
+      PI_SUPERAGENT_PAID_MODEL_GRANTS: 'gpt-5:0.50',
       ...(seat ? { PI_SUPERAGENT_PAID_SEAT_FILE: join(dir, 'paid-seat.json') } : {}),
     })
     const h = memoryHerdr()
@@ -4412,7 +4426,7 @@ describe('Lane A: a paid-model label buys one delegation for the assignment', ()
   }
 
   it('mints, writes the ledger, and tells the tab where the grant lives (AC9)', async () => {
-    const feed = ask(700, ['paid-model=gpt-5:0.50'], 'paid-model: Why does the loss spike at step 40k?\nmodel: gpt-5\ncap: 0.50')
+    const feed = ask(700, [], 'paid-model: Why does the loss spike at step 40k?\nmodel: gpt-5\ncap: 0.50')
     await withPaidLane({ login: 'kevin@example.com', access: 'gho_seat' }, feed, async (f, h) => {
       const env = h.envs[0]!
       expect(env.PI_SUPERAGENT_PAID_GRANT, 'the tab is told which grant it holds').toMatch(/^g-700-/)
@@ -4429,8 +4443,8 @@ describe('Lane A: a paid-model label buys one delegation for the assignment', ()
     })
   })
 
-  it('mints nothing on a label with no human question, and names what a person owes (AC9, AC15)', async () => {
-    const feed = ask(701, ['paid-model=gpt-5:0.50'], 'just do it, and use the paid model')
+  it('mints nothing on a paid ask with no question in it, and names what a person owes (AC9, AC15)', async () => {
+    const feed = ask(701, [], 'paid-model: gpt-5. Just do it.')
     await withPaidLane({ login: 'kevin@example.com', access: 'gho_seat' }, feed, async (f, h) => {
       expect(h.envs[0]!.PI_SUPERAGENT_PAID_GRANT, 'no question, no grant').toBeUndefined()
       expect(h.envs[0]!.PI_SUPERAGENT_PAID, 'the lane is up, so the guard is the one that says no, in the tab').toBe('on')
@@ -4442,7 +4456,7 @@ describe('Lane A: a paid-model label buys one delegation for the assignment', ()
   })
 
   it('refuses to bring the lane up when it cannot name the seat it spends, and says so at start (AC11)', async () => {
-    const feed = ask(702, ['paid-model=gpt-5:0.50'], 'paid-model: Why?\nmodel: gpt-5\ncap: 0.50')
+    const feed = ask(702, [], 'paid-model: Why?\nmodel: gpt-5\ncap: 0.50')
     await withPaidLane(null, feed, async (f, h) => {
       const trail = readFileSync(join(f.dir, 'engine.log'), 'utf8')
       expect(trail).toMatch(/WARN\s+paid\.lane.refused reason="PI_SUPERAGENT_PAID_SEAT_FILE names no seat file"/)

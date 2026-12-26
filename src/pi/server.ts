@@ -13,7 +13,7 @@ export interface PanelSource {
   engine: Engine
   assessor: SessionAssessor
   config: RouterConfig
-  load(): { running: number; parked: number; queued: number; maxWorkers: number; starved?: number; oldestStarvedH?: number; unanswered?: number; declined?: number; swept?: number, freeGb?: number }
+  load(): { running: number; parked: number; queued: number; maxWorkers: number; starved?: number; oldestStarvedH?: number; unanswered?: number; declined?: number; swept?: number, freeGb?: number, triage?: Record<string, number> }
   /** The router's live workers: which ticket, where, and when each last spoke. */
   workers(): Array<{ ticketId: string; sessionId: string; workspace: string; lastEventAt: string; events: number; quietSeconds: number; watch?: string; busy?: boolean; leased?: boolean }>
   /** The judge session, the age of the last decision in seconds, and the watchdog's verdict. */
@@ -132,6 +132,22 @@ table{border-collapse:collapse;width:100%}td,th{padding:.3rem .5rem;border-botto
 <nav><a href="#overview">Overview</a><a href="#source">Source</a><a href="#trigger">Trigger</a><a href="#eval">Eval</a><a href="#workers">Workers</a><a href="#execution">Execution</a><a href="#settings">Settings</a></nav>
 <h1>${esc(title)}</h1>${body}`
 
+/** The board counted five ways: an open issue is in exactly one, so the five answer "what is out there" without
+ *  asking the reader which labels a person happened to touch (agent-inbox#1826). */
+const TRIAGE_WORDS: Record<string, string> = {
+  staffed: 'a worker on it, or an accept standing behind one',
+  parked: 'the judge answered, and nothing is owed',
+  needsHuman: 'the answer is a person',
+  duplicate: 'answered by another thread',
+  outOfScope: 'answered: not ours',
+}
+
+function triageCount(m: Model): string {
+  const t = m.load.triage
+  if (!t) return ''
+  return Object.entries(t).map(([state, n]) => `<li>${n} <strong>${esc(state)}</strong> — ${esc(TRIAGE_WORDS[state] ?? '')}</li>`).join('')
+}
+
 export function renderPanel(m: Model): string {
   const quiet = (n: number, label: string): string => n === 0 ? '' : `<li>${n} ${esc(label)}</li>`
   // The two levers, and the one fact that tells them apart: retry keeps the ticket, stop takes it away for good.
@@ -162,7 +178,7 @@ ${m.needsPerson.length ? '<p class="muted"><strong>retry</strong> ends the stall
   + '<strong>stop</strong> ends the ticket, and that is final: the stop withdraws its mandate, so a later comment on its thread, '
   + 'a reopened issue, and the queue all refuse it, and new work needs a fresh accept. For a worker that hung, use retry.</p>' : ''}
 ${m.judge.stalled === true ? `<div class="ask"><strong>The judge has decided nothing for ${Math.round(Number(m.judge.lastDecisionAgeSec ?? 0) / 60)} minutes</strong> while ${esc(m.judge.unanswered ?? m.judge.deliveriesSinceDecision)} eval(s) await its answer.<div class="muted">oldest unanswered ${esc(m.judge.unansweredAgeSec ?? 0)}s · session ${esc(m.judge.session)} · ready=${esc(m.judge.ready)} · wedged=${esc(m.judge.wedged)} · prompts ${esc(m.judge.prompts)} · runs ${esc(m.judge.runs)} · settled ${esc(m.judge.settled)} · queued ${esc(m.judge.queued)} · last decision ${esc(m.judge.lastDecisionAt)}</div></div>` : ''}
-<ul class="count">${quiet(m.load.running, 'workers on a run')}${quiet(m.load.parked, 'workers parked between runs')}${quiet(m.load.starved ?? 0, `labelled asks waiting for a slot${m.load.oldestStarvedH ? `, oldest ${m.load.oldestStarvedH}h` : ''}`)}${quiet(m.load.unanswered ?? 0, 'labelled asks with nobody on them')}${quiet(m.load.declined ?? 0, 'asks the judge has refused, counted apart from the queue (agent-inbox#1428)')}${quiet(m.load.swept ?? 0, 'ready issues the sweep asked the judge about today')}${quiet(m.counts.evaluating, 'evals in progress')}${quiet(m.counts.filtered24h, 'triggers filtered in 24 h')}${disk(m)}${m.paused ? '<li><strong>processing is paused</strong></li>' : ''}</ul></section>
+<ul class="count">${quiet(m.load.running, 'workers on a run')}${quiet(m.load.parked, 'workers parked between runs')}${quiet(m.load.starved ?? 0, `asks waiting for a slot${m.load.oldestStarvedH ? `, oldest ${m.load.oldestStarvedH}h` : ''}`)}${quiet(m.load.unanswered ?? 0, 'open asks with nobody on them')}${triageCount(m)}${quiet(m.load.declined ?? 0, 'asks the judge has refused, counted apart from the queue (agent-inbox#1428)')}${quiet(m.load.swept ?? 0, 'ready issues the sweep asked the judge about today')}${quiet(m.counts.evaluating, 'evals in progress')}${quiet(m.counts.filtered24h, 'triggers filtered in 24 h')}${disk(m)}${m.paused ? '<li><strong>processing is paused</strong></li>' : ''}</ul></section>
 <section id="source"><h2>Source <span class="count">(${m.source.repo ? `GitHub issues: ${esc(m.source.repo)}` : 'no source configured'})</span></h2>
 <p class="count">${m.counts.triggers24h} triggers in the last 24 h, ${m.counts.filtered24h} filtered, ${m.counts.threads} threads known.</p>
 </section>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { PRIORITY_REGRANT_CAP, REGRANT_CAP, REGRANT_JUDGE_BACKLOG, configFrom, judgeBacklog, regrantDefers, regrantPlan, regrantUsed } from '../src/pi/extension.ts'
+import { REGRANT_CAP, REGRANT_JUDGE_BACKLOG, configFrom, judgeBacklog, regrantDefers, regrantPlan, regrantUsed } from '../src/pi/extension.ts'
 
 // pi-superagent#15: the cap lived in the source, so widening a starved lane meant editing the installed file.
 const DAY = '2026-11-23'
@@ -9,15 +9,12 @@ const env = (over: Record<string, string> = {}) =>
 describe('the regrant cap is a setting', () => {
   it('keeps the constant as the default when config says nothing', () => {
     expect(REGRANT_CAP).toBe(2)
-    expect(PRIORITY_REGRANT_CAP).toBe(6)
     expect(env()).not.toHaveProperty('regrantCap')
-    expect(env()).not.toHaveProperty('priorityRegrantCap')
+    expect(env(), 'the labelled lane is gone, so its knob parses to nothing').not.toHaveProperty('priorityRegrantCap')
   })
 
-  it('reads both lanes from the environment', () => {
-    const cfg = env({ PI_SUPERAGENT_REGRANT_CAP: '8', PI_SUPERAGENT_PRIORITY_REGRANT_CAP: '12' })
-    expect(cfg?.regrantCap).toBe(8)
-    expect(cfg?.priorityRegrantCap).toBe(12)
+  it('reads the queue cap from the environment', () => {
+    expect(env({ PI_SUPERAGENT_REGRANT_CAP: '8' })?.regrantCap).toBe(8)
   })
 
   it('refuses a cap that is not a count, at startup', () => {

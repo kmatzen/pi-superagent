@@ -459,39 +459,4 @@ describe('the mask, on the way in', () => {
     expect(trigger!.id).toBe(commentTriggerId(c))
   })
 
-  it('holds back issues from labelRequiredFor logins until requireLabel is present, while human issues pass immediately', async () => {
-    const kv = new Map<string, unknown>()
-    const store = { get: <T,>(k: string) => kv.get(k) as T | undefined, set: (k: string, v: unknown) => { kv.set(k, v) } }
-    let openIssues: IssueState[] = []
-    const api: GithubApi = {
-      comments: async () => [],
-      issues: async () => openIssues,
-      postComment: async () => {},
-    }
-    const source = new GithubSource(api, {
-      repo: 'o/r',
-      self: 'bot-account',
-      bots: new Set(['github-actions[bot]']),
-      requireLabel: 'agent-ready',
-      labelRequiredFor: new Set(['bot-account']),
-    }, store)
-    source.bootstrap()
-    await source.poll() // seed empty board
-
-    openIssues = [
-      issue({ issue: 20, author: 'bot-account', title: 'automated mirror', labels: ['github-mirror'] }),
-      issue({ issue: 21, author: 'octocat', title: 'human ask', labels: [] }),
-    ]
-    const first = await source.poll()
-    expect(first.map(t => t.threads[0]!.id)).toEqual(['#21'])
-    expect(source.sweepBoard().map(c => c.thread.id)).toEqual(['#21'])
-
-    openIssues = [
-      issue({ issue: 20, author: 'bot-account', title: 'automated mirror', labels: ['github-mirror', 'agent-ready'] }),
-      issue({ issue: 21, author: 'octocat', title: 'human ask', labels: [] }),
-    ]
-    const second = await source.poll()
-    expect(second.map(t => t.threads[0]!.id)).toEqual(['#20'])
-    expect(source.sweepBoard().map(c => c.thread.id)).toEqual(['#20', '#21'])
-  })
 })

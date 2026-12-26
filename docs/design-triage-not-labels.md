@@ -1,8 +1,10 @@
 # Triage, not labels: every issue revision gets an answer
 
-Status: accepted (2026-12-21). Supersedes [design-intake-grant.md](design-intake-grant.md) (whose model,
-`formal/IntakeGrant.tla`, this design extends). Owner: the router's operator. Affects `src/pi/source-github.ts`,
-`src/core/intake.ts`, `src/pi/extension.ts` (config, tick line, panel), `formal/`, and the fleet box's
+Status: accepted (2026-12-21); implemented 2026-12-26 (§1-§6 on `main`; §7's box restart and the
+`github-mirror` doc-check are deployment steps, recorded in the pull request). Supersedes
+[design-intake-grant.md](design-intake-grant.md) (whose model, `formal/IntakeGrant.tla`, this design
+extends). Owner: the router's operator. Affects `src/pi/source-github.ts`, `src/core/intake.ts`,
+`src/pi/extension.ts` (config, tick line, panel), `formal/`, and the fleet box's
 `hosts/box/superagent/config.env`. Closes agent-inbox#1826 and #1796's intake half.
 
 **This design restores an operator ruling the fleet lost.** On 2026-11-10 the operator retired the intake
