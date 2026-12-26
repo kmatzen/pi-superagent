@@ -115,13 +115,28 @@ ROUTER_PLACE="$STATE/router.herdr"
 # When the health check last restarted the router, in epoch seconds. A restart is the remedy for a stall, and
 # the cooldown is what keeps it from becoming a five-minute restart loop on a fault a restart cannot fix.
 RESTART_MARKER="$STATE/watchdog-restart"
-RESTART_COOLDOWN_MIN="${PI_SUPERAGENT_RESTART_COOLDOWN_MIN:-30}"
-case "$RESTART_COOLDOWN_MIN" in ''|*[!0-9]*) RESTART_COOLDOWN_MIN=30 ;; esac
-GRACE="${PI_SUPERAGENT_GRACE:-30}"
+# A knob's value checked against the domain its own documentation states, refused by name, and the documented
+# default kept: refusing the START is the watchdog restarting into the same `config.env` every five minutes
+# (docs/design-capacity-liveness.md, agent-inbox#2035). MINIMUM 0 is for a knob whose 0 is a setting.
+knob_number () {
+  local name="$1" value="$2" default="$3" min="${4:-1}"
+  case "$value" in
+    '') printf '%s' "$default" ;;
+    *[!0-9]*)
+      echo "superagent: $name=\"$value\" is not a whole number; using the default $default" >&2
+      printf '%s' "$default" ;;
+    *)
+      if [ "$value" -ge "$min" ]; then printf '%s' "$value"
+      else
+        echo "superagent: $name=$value is below $min; using the default $default" >&2
+        printf '%s' "$default"
+      fi ;;
+  esac
+}
+RESTART_COOLDOWN_MIN="$(knob_number PI_SUPERAGENT_RESTART_COOLDOWN_MIN "${PI_SUPERAGENT_RESTART_COOLDOWN_MIN:-30}" 30 0)"
+GRACE="$(knob_number PI_SUPERAGENT_GRACE "${PI_SUPERAGENT_GRACE:-30}" 30 0)"
 # How long start waits for the router to write its ready file. A router that never got there is not healthy.
-READY_WAIT="${PI_SUPERAGENT_READY_WAIT:-60}"
-# 0 reads as "do not wait" and would make every start report failure, so the floor is one second.
-[ "$READY_WAIT" -lt 1 ] 2>/dev/null && READY_WAIT=1
+READY_WAIT="$(knob_number PI_SUPERAGENT_READY_WAIT "${PI_SUPERAGENT_READY_WAIT:-60}" 60 1)"
 # The panel is the operator's view of the engine (upstream's docs/005-panel.md: does anything need me, is
 # it healthy, what is the history of one piece of work). Loopback only; the API refuses a caller that does
 # not say what it is, and any non-local Host.

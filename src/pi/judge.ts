@@ -102,6 +102,9 @@ export function turnDecided(messages: readonly unknown[], tool: string): boolean
 export async function openJudge(sdk: SdkSurface, options: JudgeOptions): Promise<Judge> {
   const started = Date.now()
   const limit = options.readyTimeoutMs ?? 120_000
+  // 0 is the documented value for "call every fed session wedged at once", so it bounds the probe and nothing
+  // else: a zero bound on the two opens below would refuse a session that loads in 40 ms, which is not the knob.
+  const openMs = limit > 0 ? limit : 120_000
   // Named paths load even with `noExtensions` set — the only way the judge gets the model lane's provider.
   const extensionPaths = options.extensionPaths ?? []
   const decideTool = options.decideTool ?? 'ticket_decide'
@@ -114,11 +117,11 @@ export async function openJudge(sdk: SdkSurface, options: JudgeOptions): Promise
     noExtensions: true, noSkills: true, noContextFiles: true, noPromptTemplates: true,
     ...(extensionPaths.length ? { additionalExtensionPaths: extensionPaths } : {}),
   })
-  await within('the judge resource loader', limit, resourceLoader.reload())
+  await within('the judge resource loader', openMs, resourceLoader.reload())
   // Count what pi loaded, not what we named: an unloadable path still opens the session, with no provider (measured 2026-12-12).
   const loaded = extensionPaths.length ? resourceLoader.getExtensions?.() : undefined
   const loadedCount = loaded ? loaded.extensions.length : extensionPaths.length
-  const { session } = await within('createAgentSession', limit, sdk.createAgentSession({
+  const { session } = await within('createAgentSession', openMs, sdk.createAgentSession({
     cwd: options.cwd,
     sessionManager: sdk.SessionManager.inMemory(options.cwd),
     resourceLoader,

@@ -32,10 +32,10 @@ function readKnobs(file: string): Knob[] {
   readFileSync(file, 'utf8').split('\n').forEach((line, i) => {
     const declaration = line.match(/^\s*#?\s*(PI_SUPERAGENT_[A-Z0-9_]+)\s*=\s*(.*)$/)
     if (declaration) {
-      const [, key, rest] = declaration
+      const key = declaration[1]!, rest = declaration[2] ?? ''
       const note = rest.match(/#\s*(.*)$/)
       knobs.push({
-        key: key!,
+        key,
         value: rest.replace(/\s*#.*$/, '').trim(),
         comment: [...block, note ? note[1]! : ''].join(' ').trim(),
         line: i + 1,
