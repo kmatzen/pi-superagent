@@ -10,7 +10,7 @@ const HOUR = 3_600_000
 const ago = (h: number) => new Date(Date.now() - h * HOUR).toISOString()
 
 /** Every label that ever admitted, parked, ranked, or paid for work here. */
-const DRESSED = ['agent-ready', 'priority:high', 'waiting-on-human', 'paid-model=gpt-5:2', 'github-mirror']
+const DRESSED = ['agent-ready', 'priority:high', 'waiting-on-human', 'paid-model=gpt-5:2', 'github-mirror', 'repo:acme/widget']
 
 const issue = (over: Partial<IssueState>): IssueState => ({
   issue: 1, title: `ask ${over.issue}`, author: 'octocat', association: 'OWNER',
@@ -98,5 +98,12 @@ describe('labels decide nothing', () => {
     const a = issue({ issue: 5, title: 'ship it', body: 'by friday' })
     expect(issueRevision(a)).toBe(issueRevision({ ...a, updatedAt: ago(2), labels: DRESSED }))
     expect(issueRevision(a)).not.toBe(issueRevision({ ...a, body: 'by friday, and tag the release' }))
+  })
+
+  // agent-inbox#1929: the ONE label the router reads names where work lands, so it must move no launch, ranking or revision.
+  it('the label that declares a target repository declares no eligibility', async () => {
+    const bare = await read(BOARD)
+    const declared = await read(BOARD.map(i => issue({ ...i, labels: ['repo:acme/widget'] })))
+    expect(declared, 'the same board, worked in the same order, with a target repo named').toEqual(bare)
   })
 })

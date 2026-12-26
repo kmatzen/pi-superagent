@@ -151,7 +151,7 @@ export function ghApi(options: GithubApiOptions): GithubApi {
 
     async issues(state) {
       // GitHub pages at 100; an unpaginated read hides every issue past the newest page, forever.
-      const rows: Array<{ number: number; title: string; body?: string | null; user?: { login: string }; author_association?: string; created_at: string; updated_at: string; pull_request?: unknown; labels?: Array<{ name?: string }> }> = []
+      const rows: Array<{ number: number; title: string; body?: string | null; user?: { login: string }; author_association?: string; created_at: string; updated_at: string; pull_request?: unknown; labels?: Array<{ name?: string; description?: string | null }> }> = []
       for (let page = 1; ; page += 1) {
         const got = JSON.parse((await call(['api', `repos/${options.repo}/issues?state=${state}&per_page=100&page=${page}`])) || '[]')
         rows.push(...got)
@@ -162,6 +162,11 @@ export function ghApi(options: GithubApiOptions): GithubApi {
         issue: r.number, title: r.title, body: r.body ?? '',
         author: r.user?.login ?? 'anonymous', association: associationOf(r), createdAt: r.created_at, updatedAt: r.updated_at,
         labels: (r.labels ?? []).map(l => l.name ?? '').filter(Boolean),
+        // Descriptions ride the poll's own row (no second read); the key stays absent so an undecorated board maps to the same bytes.
+        ...((r.labels ?? []).some(l => l.name && l.description)
+          ? { labelDescriptions: Object.fromEntries((r.labels ?? [])
+            .filter(l => l.name && l.description).map(l => [l.name as string, l.description as string])) }
+          : {}),
       }))
     },
 

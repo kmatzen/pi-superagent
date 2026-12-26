@@ -642,6 +642,36 @@ its workspace defeats the write check (audit 2026-11-11). A per-worker `HOME` ex
 startup. Plan on that trust: a ticket's text is prompt content, so only people you would hand your terminal to
 should be able to file work — that is what the intake scope decides, and the next section says who it is.
 
+### Which repository a ticket declares (2026-12-26, agent-inbox#1929)
+
+On an ask board the channel is the tracker, so the watched repository is almost never the tree a ticket changes.
+The preflight used to print it anyway — `repo=acme/inbox` on every ticket, a fact-shaped answer that was a guess.
+A worker on a study ticket read it, cloned the wrong tree or went hunting, and one run reached its budget cap with
+no diff, naming that lookup as a cause. The preflight now prints a repository **only when the ticket declared
+one**, and `repo=UNDECLARED labels=[…]` when it did not, because an honest absence sends a worker to the ticket's
+own text on purpose while a wrong answer sends it into a wrong clone.
+
+Declare it in whichever of these three places you are writing from; the read takes the most explicit one, and
+`declaredBy=` in the log says which it used:
+
+| Carrier | Spell it | Use it when |
+| --- | --- | --- |
+| `repo-label` | a label named `repo:acme/widget` | one ask has a target that its other labels do not imply |
+| `body-field` | a line in the body: `Target repo: acme/widget` | you are writing the ask, and want the declaration inside its text |
+| `label-description` | a label whose description says `Work lives in acme/widget` | the board's standing convention, spelled once for every ticket that carries it |
+
+The value must be `<owner>/<name>`: `Target repo: scripts/deploy.sh` is a path, and the preflight reports it as
+`rejected=` rather than guessing a repository from it. A declaration inside a fenced code block is quoted
+material, not a declaration — which matters because the ticket that reports this defect quotes the fleet's own
+`repo=…` line.
+
+Two boundaries, both deliberate. Labels stay inert for intake: a `repo:` label names where work lands and admits
+nothing, and `test/label-inert.spec.ts` runs every board twice, bare and dressed in it, to prove the launch order
+never moved (operator ruling 2026-12-21, [design-triage-not-labels.md](design-triage-not-labels.md)). And the
+issues board is never printed in the target's place: it rides in the log as `board=`, and in the worker's brief
+only as the tree *not* to work in. `PI_SUPERAGENT_TARGET_REPO` reaches a worker when the ticket declared a
+repository, and is unset when it did not, so no tool can print the board's name as if the ticket had said it.
+
 ## Spending money (2026-12-09, agent-inbox#1566)
 
 The fleet runs on free local capacity. A paid model is reachable only through **Lane A**, and Lane A is
