@@ -5,11 +5,10 @@ board ticket inbox#1196. This is a design-debt record, not a plan: no code chang
 here is proposed for immediate merge. It is here so the reasoning, and the counts, outlive the issue.*
 
 Measured against this repository at `776efc4` (2026-12-04); re-measured at `f8f21ff` (2026-12-26) for
-[matzen_adobe/agent-inbox#2121](https://github.com/matzen_adobe/agent-inbox/issues/2121), which turned the
-counts below into a test: `test/stop-kind-contract.spec.ts` reads the kind set out of the model, the kind sets
-out of `formal/Ticket.tla`, the sites out of `src/` and `formal/`, and the list below, and fails when they
-disagree. Every code reference in this record is by name, because the line numbers in the first version had
-all drifted by the second.
+board ticket inbox#2121, which turned the counts below into a test: `test/stop-kind-contract.spec.ts` reads
+the kind set out of the model, the kind sets out of `formal/Ticket.tla`, the sites out of `src/` and
+`formal/`, and the list below, and fails when they disagree. Every code reference in this record is by name,
+because the line numbers in the first version had all drifted by the second.
 
 **The claim in one line: a ticket's `ended` record states a fact about the *thread* and a fact about the
 *mandate* in the same fields, and every door is derived from that record. The condition this record was
