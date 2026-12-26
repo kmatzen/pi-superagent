@@ -15,7 +15,7 @@ function tempRepo() {
   return new SqliteRepositories(join(dir, 'engine.db'))
 }
 import { Engine, MemoryRepositories, UserError, followupOwners, key, runningAssignment, ticketOutcome, ticketStage,
-  waitsForPerson } from '../src/core/index.ts'
+  waitsForPerson, waitsForTrigger } from '../src/core/index.ts'
 import type { Assessor, Assignment, Candidate, EngineOptions, Executor, OutboundMessage, Outcome, Policy, Ticket, Trigger } from '../src/core/index.ts'
 
 const member = { source: 'chat', id: 'alice' }
@@ -102,6 +102,76 @@ describe('intake', () => {
     expect(h.repo.threads.get('gh:run-9')).toMatchObject({ pending: [], correlated: ['gh:pr-7'] })
   })
 })
+// A Source that re-reads an ask it has read before gives it a new id: the GitHub request id hashes the issue's
+// `updated_at`, which the router's own receipt comment moves. Measured 2026-12-04, six hours: 157 deliveries, 140
+// decisions, and the judge's own words named the copy on 94 of them — board issue 1417 alone arrived four times in
+// 56 minutes. These rules drop the copy, and the two that must never drop with it.
+describe('repeat suppression', () => {
+  it('drops a restatement of the ask the thread\'s last Decision answered, and asks the judge once', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const decision = h.decide(h.requests.at(-1)!, { kind: 'ignore', reason: 'chatter' })
+    expect(h.engine.receive(trigger('2', { text: 'message 1' }))).toBe('repeat')
+    expect(h.assessor.request, 'the copy buys no judge turn').toHaveBeenCalledOnce()
+    expect(h.repo.threads.get('chat:t1')!.pending).toEqual([])
+    expect(h.repo.triggers.disposition('2')?.repeat).toEqual({ of: decision.id, kind: 'ignore' })
+  })
+  it('emits the drop with the Decision that covers it, so the count is one grep', () => {
+    const events: { type: string; data: Record<string, unknown> }[] = []
+    const h = harness({}, { emit: event => events.push(event) })
+    h.engine.receive(trigger('1')); h.pump()
+    const decision = h.decide(h.requests.at(-1)!, { kind: 'ignore', reason: 'chatter' })
+    h.engine.receive(trigger('2', { text: 'message 1' }))
+    expect(events).toContainEqual({ type: 'trigger.repeat', at: expect.any(String),
+      data: { triggerId: '2', threadKey: 'chat:t1', decisionId: decision.id, kind: 'ignore' } })
+  })
+  it('keeps the copy out of every ticket: no Input, no wake, no launch', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    const { inputs, undelivered } = h.repo.tickets.get(ticketId)!
+    h.engine.receive(trigger('2', { text: 'message 1' })); h.pump()
+    expect(h.repo.tickets.get(ticketId)).toMatchObject({ inputs, undelivered })
+    expect(h.executor.start).toHaveBeenCalledOnce()
+  })
+  it('leaves the thread\'s lastAt where the answer left it, so a copy is not read as live activity', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    h.decide(h.requests.at(-1)!, { kind: 'ignore', reason: 'chatter' })
+    const { lastAt } = h.repo.threads.get('chat:t1')!
+    h.engine.receive(trigger('2', { text: 'message 1' }))
+    expect(h.repo.threads.get('chat:t1')!.lastAt).toBe(lastAt)
+  })
+  it('passes a person\'s new words on a decided thread to the judge', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    h.decide(h.requests.at(-1)!, { kind: 'ignore', reason: 'chatter' })
+    expect(h.engine.receive(trigger('2'))).toBe('stored')
+    h.pump()
+    expect(h.requests.map(candidate => candidate.triggers.map(each => each.id))).toEqual([['1'], ['2']])
+  })
+  it('passes what a person writes on a closed thread: intake stores it, the drop never speaks for a person', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    h.engine.report(ticketId, { state: 'ready', summary: 'done' })
+    h.pump()
+    expect(h.engine.receive(trigger('2', { text: 'the keys are wrong, rotate them again' }))).toBe('stored')
+    h.pump()
+    expect(h.repo.triggers.disposition('2')?.repeat, 'a person\'s words are never the copy').toBeUndefined()
+    expect(h.repo.tickets.get(ticketId)!.inputs.some(input => input.kind === 'resumed'), 'it walks the person\'s door')
+      .toBe(true)
+  })
+  it('asks again when the Decision is unavailable, because the queue dropped the ask and the judge never saw it', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const deliver = () => h.engine.candidateDelivered(h.requests.at(-1)!.evalId)
+    deliver(); h.tick(61); h.pump(); deliver(); h.tick(61); h.pump(); deliver(); h.tick(61); h.pump()
+    expect(h.repo.decisions.byThread('chat:t1')).toEqual([expect.objectContaining({ kind: 'unavailable' })])
+    expect(h.repo.threads.get('chat:t1'), 'the queue\'s failure covers nothing').not.toHaveProperty('decided')
+    expect(h.engine.receive(trigger('2', { text: 'message 1' }))).toBe('stored')
+    h.pump()
+    expect(h.requests.at(-1)!.triggers.map(each => each.id)).toEqual(['2'])
+  })
+})
 describe('eval', () => {
   it('ignores at the gate without an assessor when nothing is admissible', async () => {
     const h = harness()
@@ -158,6 +228,18 @@ describe('eval', () => {
     expect(h.repo.threads.get('chat:t1')).toMatchObject({ evaluating: { id: evalId }, subscriptions: [] })
     expect(h.outbox).toEqual([])
   })
+  it('expires an Eval whose candidate was never sent, so a stuck assessor cannot hold a Thread for the life of the process', () => {
+    // #1281: an Eval that is never delivered has no delivery deadline, and the assessor's one in-flight slot can
+    // be left held by a throw. 15 minutes is far past a real queue (~15 s an ask, 41 measured), and under it.
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const evalId = h.requests[0]!.evalId
+    h.tick(14 * 60); h.pump()
+    expect(h.engine.candidate('1')?.evalId, 'a queued candidate is not a jam').toBe(evalId)
+    h.tick(61); h.pump()
+    expect(h.assessor.release, 'the slot is freed, so the assessor asks again').toHaveBeenCalledWith(evalId)
+    expect(h.requests.map(item => item.triggers.map(each => each.id)), 'and the Trigger is asked again').toEqual([['1'], ['1']])
+  })
   it('records unavailable when the policy version changed during assessment', async () => {
     const h = harness()
     h.engine.receive(trigger('1')); h.pump()
@@ -196,6 +278,74 @@ describe('eval', () => {
     expect(h.repo.threads.get('chat:t1')).toMatchObject({ pending: [] })
     expect(h.repo.threads.get('chat:t1')).not.toHaveProperty('evaluating')
     expect(h.repo.threads.get('chat:t1')).not.toHaveProperty('expired')
+  })
+})
+// The ready sweep files a card again every `evalTimeoutMs`, and a Source that re-reads an ask gives it a new id, so a copy
+// takes the Thread's slot while the judge is still reading the card it is answering. Every answer then named the copy its
+// own Eval had replaced, and the refusal threw it away: four copies of board issue 1758 and three of 1759 between 02:00Z
+// and 02:40Z, and no card decided (kmatzen/pi-superagent#257). A refusal right for a different card is wrong for a copy.
+describe('a decision naming the eval a copy of the same card replaced', () => {
+  const accept = { kind: 'accept' as const, title: 'Fix', scope: 'small', reason: 'requested', acknowledgement: 'ok' }
+  /** Deliver the standing Eval, then let each id's copy of the card be filed after its deadline passes. */
+  function refiled(h: ReturnType<typeof harness>, ids: string[], text: string): Candidate {
+    h.engine.candidateDelivered(h.requests.at(-1)!.evalId)
+    for (const id of ids) {
+      h.tick(61)
+      h.engine.receive(trigger(id, { text }))
+      h.pump()
+      h.engine.candidateDelivered(h.requests.at(-1)!.evalId)
+    }
+    return h.requests.at(-1)!
+  }
+  it('decides the card on the Eval that stands, so its ticket and its worker exist', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const answered = h.requests[0]!
+    const current = refiled(h, ['2'], 'message 1')
+    expect(current.triggers.map(t => t.id), 'the copy joins the Trigger the expired Eval queued again').toEqual(['1', '2'])
+    expect(() => h.engine.decide('1', { ...accept, evalId: answered.evalId })).not.toThrow()
+    h.settle()
+    expect(h.repo.tickets.open()).toHaveLength(1)
+    expect(h.executor.start).toHaveBeenCalledOnce()
+  })
+  it('stores the newest Eval\'s identity, and the card launches one worker, not two', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const answered = h.requests[0]!
+    const current = refiled(h, ['2'], 'message 1')
+    const decision = h.engine.decide('1', { ...accept, evalId: answered.evalId })
+    h.settle()
+    expect(decision.evalId, 'the Decision belongs to the Eval that stands, not the one the answer named').toBe(current.evalId)
+    expect(h.repo.decisions.byThread('chat:t1').at(-1)!.evalId).toBe(current.evalId)
+    expect(h.repo.triggers.disposition('1')!.evalId, 'and so is the Trigger\'s own record').toBe(current.evalId)
+    expect(() => h.decide(current, accept)).toThrow('has finished or a later eval replaced it')
+    expect(h.repo.tickets.open()).toHaveLength(1)
+    expect(h.executor.start, 'the copy\'s own answer launches no second worker').toHaveBeenCalledOnce()
+  })
+  it('keeps the refusal when the Eval that stands is a different card on the Thread', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const answered = h.requests[0]!
+    // Three re-files, each with its own words: past the re-queue bound the third Eval ends `unavailable` and drops its
+    // Triggers from the queue, so the Eval that stands next judges a different card alone.
+    const current = refiled(h, ['2', '3', '4'], 'a different ask')
+    expect(current.triggers.map(t => t.id)).toEqual(['4'])
+    expect(() => h.engine.decide('1', { kind: 'ignore', reason: 'chatter', evalId: answered.evalId }))
+      .toThrow('has finished or a later eval replaced it')
+    expect(h.repo.decisions.byThread('chat:t1').every(d => d.kind !== 'ignore'), 'the refusal decides nothing').toBe(true)
+    expect(h.decide(current, { kind: 'ignore', reason: 'chatter' }).kind).toBe('ignore')
+  })
+  it('decides the card the sweep filed seven times in forty minutes, and decides it once', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const answered = h.requests[0]!
+    const current = refiled(h, ['2', '3', '4', '5', '6', '7'], 'message 1')
+    expect(h.requests, 'the filing\'s shape: seven copies of one card, each delivered').toHaveLength(7)
+    const decision = h.engine.decide('1', { ...accept, evalId: answered.evalId })
+    h.settle()
+    expect(decision.evalId, 'the answer to the first copy is the answer to the copy that stands').toBe(current.evalId)
+    expect(h.repo.tickets.open()).toHaveLength(1)
+    expect(h.executor.start).toHaveBeenCalledOnce()
   })
 })
 describe('subscription fan-out', () => {
@@ -572,6 +722,68 @@ describe('follow-up owners', () => {
       expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ outcome: 'merged' })
     }
   })
+  it('stops waiting on a pull request nobody can close, ends the ticket as the work that landed, and asks GitHub about it no more', () => {
+    // Measured 2026-11-24 on agent-inbox#928: the fix merged upstream while its duplicate pull request sat open in an
+    // archived fork, which answers "read-only" to a close. A ticket that follows a Thread that can never close ends
+    // never, its board issue stays open, and intake asks for the same work again.
+    for (const merged of [true, false]) {
+      const h = harness()
+      const ticketId = accepted(h).ticketId!
+      h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-9' }, true)
+      h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-14' }, true)
+      h.engine.report(ticketId, { state: 'ready', summary: 'PR ready' })
+      h.engine.threadClosed({ source: 'gh', id: 'pr-9' }, merged ? 'merged' : 'closed', '2026-09-23T00:00:01Z')
+      expect(h.repo.tickets.get(ticketId)!.ended, 'the open duplicate still holds the ticket open').toBeUndefined()
+      h.tick(5)
+      h.engine.abandonPull(ticketId, 'gh:pr-14', 'the fork is archived, so it can never close')
+      const ticket = h.repo.tickets.get(ticketId)!
+      // The pull written off closed nothing, so it names no outcome: the merged work says merged.
+      expect(ticket.ended).toMatchObject({ by: 'executor', outcome: merged ? 'merged' : 'closed' })
+      expect(ticket.ended?.reason).toContain('the fork is archived')
+      expect(ticket.follows?.find(f => f.thread === 'gh:pr-14')?.closed).toMatchObject({ outcome: 'abandoned' })
+      expect(h.repo.threads.get('gh:pr-14')!.subscriptions, 'the Thread keeps its subscriptions').toContain(ticketId)
+      expect(() => h.engine.abandonPull(ticketId, 'gh:pr-14', 'again')).toThrowError(/Ticket has ended/)
+    }
+  })
+  it('refuses to abandon the thread the ticket answers on, and a thread it does not follow', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-9' }, true)
+    expect(() => h.engine.abandonPull(ticketId, 'chat:t1', 'the ask itself')).toThrowError(/thread the ticket started on/)
+    expect(() => h.engine.abandonPull(ticketId, 'gh:pr-404', 'never bound')).toThrowError(/does not follow/)
+    h.engine.abandonPull(ticketId, 'gh:pr-9', 'the fork is archived')
+    expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ outcome: 'closed' })
+  })
+  it('ends the ticket whose question its closes made moot, and leaves one whose worker is still on it', () => {
+    // Measured 2026-11-24: inbox#855 asked "keep this watch running?" over four pull requests that had all
+    // merged. A close recorded while work was busy ends nothing then, and a blocked report never re-checks it.
+    for (const running of [false, true]) {
+      const h = harness()
+      const ticketId = accepted(h).ticketId!
+      h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-9' }, true)
+      h.engine.report(ticketId, { state: 'ready', summary: 'PR ready' })
+      h.tick(1); h.engine.receive(trigger('2')); h.settle()
+      // The worker took the person's message up and has not read it, and the pull request merges in that moment.
+      h.engine.reply({ purpose: 'acknowledgement', ticketId, triggerId: '2', text: 'On it' })
+      h.engine.threadClosed({ source: 'gh', id: 'pr-9' }, 'merged', '2026-09-23T00:00:01Z')
+      h.engine.inputsRead(ticketId, h.repo.tickets.get(ticketId)!.inputs.map(i => i.id))
+      h.tick(1)
+      h.engine.report(ticketId, { state: 'blocked', summary: 'the check runs on dashboard pages now',
+        question: 'Keep the watch running?' })
+      // The router frees the worker that asked, which is the state the ask sits in on the live board.
+      if (!running) {
+        const a = h.repo.tickets.get(ticketId)!.assignments.at(-1)!
+        h.engine.release(ticketId, a.id)
+      }
+      expect(h.repo.tickets.get(ticketId)!.ended, 'a blocked report does not re-check the recorded close').toBeUndefined()
+      const ended = h.engine.closeAnsweredAsks()
+      expect(ended).toEqual(running ? [] : [ticketId])
+      expect(h.repo.tickets.get(ticketId)!.ended, running
+        ? 'the worker on it decides, not the pass'
+        : 'the merge landed, so the question is moot and the ticket ends as the pull request did')
+        .toMatchObject(running ? {} : { by: 'executor', outcome: 'merged' })
+    }
+  })
   it('gives a follow-up its ended ticket let go to that ticket again when the main Session attaches it there', () => {
     for (const resumed of [false, true]) {
       const h = harness()
@@ -588,6 +800,23 @@ describe('follow-up owners', () => {
       expect(h.delivered).toContainEqual([ticketId, copies[1]?.id])
       expect(h.repo.tickets.get(ticketId)!.ended).toBeUndefined()
       expect(followupOwners(trigger('2'), h.repo)).toEqual([ticketId])
+    }
+  })
+  it('resumes a ticket stopped because its conversation closed, and never one whose Mandate was withdrawn', () => {
+    // The stop's kind is the door. Measured 2026-11-10: the router's closure stop recorded a person's stop, so the
+    // person who reopened the issue and replied to it met `wake`'s refusal on all three doors (comment, reopen,
+    // relabel), which is what the operator's "nobody is answering my comment" report was.
+    for (const [kind, opens] of [['conversation', true], ['operator', false], ['loop', false]] as const) {
+      const h = harness()
+      const ticketId = accepted(h).ticketId!
+      h.tick(1)
+      h.engine.stopTicket(ticketId, 'the conversation closed on GitHub', kind)
+      expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ outcome: 'stopped', kind })
+      h.engine.receive(trigger('7'))
+      h.settle()
+      const ticket = h.repo.tickets.get(ticketId)!
+      expect(ticket.assignments, `${kind} stop`).toHaveLength(opens ? 2 : 1)
+      expect(ticket.ended === undefined, `${kind} stop resumes: ${opens}`).toBe(opens)
     }
   })
   it('wakes an ended ticket for a message attached to it that its worker read only for context or before its last report', () => {
@@ -1632,6 +1861,119 @@ describe('ignores from the card', () => {
     // Accepting an inferred candidate still takes an assessment's matched rules.
     h.engine.receive(trigger('5', { actor: guest })); h.engine.reevaluate('5'); h.pump()
     expect(() => h.engine.decide('5', { kind: 'accept', title: 'Fix', scope: 'small', reason: 'chat' })).toThrow(new UserError('notExplicit'))
+  })
+})
+describe('the router wake-up (agent-inbox#1127)', () => {
+  /** The worker's end: it said what it waits for, then the router freed its worker — the panel's `waitsFor: a trigger`. */
+  const park = (h: ReturnType<typeof harness>, ticketId: string, state: 'waiting' | 'blocked' = 'waiting', question?: string) => {
+    const assignment = h.repo.tickets.get(ticketId)!.assignments.at(-1)!
+    h.engine.assignmentStarted(ticketId, assignment.id)
+    h.engine.report(ticketId, { state, summary: 'the run is going', ...(question ? { question } : {}) })
+    h.engine.release(ticketId, assignment.id)
+  }
+
+  it('names the park: waiting with its assignment ended and no question standing', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    expect(waitsForTrigger(h.repo.tickets.get(ticketId)!), 'a worker on it is work in progress').toBe(false)
+    park(h, ticketId)
+    expect(waitsForTrigger(h.repo.tickets.get(ticketId)!)).toBe(true)
+    h.engine.recallTicket(ticketId); h.settle()
+    h.engine.report(ticketId, { state: 'progress', summary: 'back at it' })
+    expect(waitsForTrigger(h.repo.tickets.get(ticketId)!), 'a worker on it is work in progress').toBe(false)
+  })
+
+  it('recalls the parked worker on no person\'s message, and tells it why it is awake', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    park(h, ticketId)
+    expect(h.engine.recallTicket(ticketId)).toBe(true)
+    h.settle()
+    const ticket = h.repo.tickets.get(ticketId)!
+    expect(ticket.assignments, 'a fresh worker, not the freed one resumed').toHaveLength(2)
+    const note = ticket.inputs.at(-1)!
+    expect(note).toMatchObject({ kind: 'text' })
+    expect(JSON.stringify(note)).toContain('Wake-up')
+    expect(h.delivered, 'the wake note reaches the worker').toContainEqual([ticketId, note.id])
+    expect(h.engine.recallTicket(ticketId), 'a second wake on the same park starts no second worker').toBe(false)
+  })
+
+  it('never recalls a ticket a person stopped, one that asks a person, or one its worker is on', () => {
+    for (const [how, expected] of [['stopped', false], ['asking', false], ['running', false], ['parked', true]] as const) {
+      const h = harness()
+      const ticketId = accepted(h).ticketId!
+      if (how === 'parked') park(h, ticketId)
+      if (how === 'asking') park(h, ticketId, 'blocked', 'Is a flat curve good enough?')
+      if (how === 'stopped') h.engine.stopTicket(ticketId, 'the operator said stop', 'operator')
+      const recalls = h.engine.recallTicket(ticketId)
+      expect(recalls, how).toBe(expected)
+      expect(h.repo.tickets.get(ticketId)!.assignments, how).toHaveLength(expected ? 2 : 1)
+    }
+  })
+
+  it('never recalls a blocked end: the question it leaves standing is a person\'s to answer', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    park(h, ticketId, 'blocked', 'Is a flat curve past 128 steps good enough to ship?')
+    expect(h.engine.recallTicket(ticketId), 'a timer cannot answer for the person, so it starts nobody').toBe(false)
+    expect(h.repo.tickets.get(ticketId)!.assignments).toHaveLength(1)
+  })
+
+  it('refuses every recall while processing is paused, and starts on the resume', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    park(h, ticketId)
+    h.setPaused(true)
+    expect(h.engine.recallTicket(ticketId), 'the pause holds every door').toBe(false)
+    h.setPaused(false)
+    expect(h.engine.recallTicket(ticketId)).toBe(true)
+  })
+
+  it('reopens a ticket its own merge ended, because the check its worker asked for is owed to it', () => {
+    // 2026-11-13, #387: a merge ended the ticket 14 minutes before its check of a prod deploy, and the router dropped
+    // the check. The wake is the router's appointment for that ticket, so the ticket opens again for it.
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    h.engine.bindThread(ticketId, { source: 'github', id: 'o/r#1' }, true)
+    park(h, ticketId)
+    h.engine.threadClosed({ source: 'github', id: 'o/r#1' }, 'merged', new Date(Date.now() + 60_000).toISOString())
+    expect(h.repo.tickets.get(ticketId)!.ended?.outcome).toBe('merged')
+    expect(h.engine.recallTicket(ticketId)).toBe(true)
+    const ticket = h.repo.tickets.get(ticketId)!
+    expect(ticket.ended, 'the check runs on the ticket it was asked for, so the issue stays open until it reports').toBeUndefined()
+    expect(ticket.assignments).toHaveLength(2)
+  })
+})
+
+describe('the accept gate: a mandate needs a pass bar (agent-inbox#1313)', () => {
+  it('refuses an accept whose ask yields no pass bar: no mandate, no ticket, no worker', () => {
+    const h = harness()
+    h.engine.receive(trigger('1', { text: '' })); h.pump()
+    const decision = h.decide(h.requests.at(-1)!, { kind: 'accept', title: 'Fix', scope: 'small', reason: 'requested', acknowledgement: 'ok' })
+    expect(decision).toMatchObject({ kind: 'unavailable', reason: [{ code: 'noPassBar' }] })
+    expect(decision.mandate, 'nothing authorizes work').toBeUndefined()
+    expect(decision.ticketId).toBeUndefined()
+    expect(h.repo.tickets.list()).toEqual([])
+    expect(h.executor.start, 'no worker launches on a mandate with no bar').not.toHaveBeenCalled()
+    expect(h.outbox, 'the asker is not told work started').toEqual([])
+  })
+
+  it('writes the bar the accept names into the mandate', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const decision = h.decide(h.requests.at(-1)!, { kind: 'accept', title: 'Fix', scope: 'small', reason: 'requested', bar: 'the board paints in under a second' })
+    h.settle()
+    expect(h.repo.tickets.get(decision.ticketId!)!.mandate.bar).toBe('the board paints in under a second')
+  })
+
+  it('derives the bar from the ask for a plain ask that states none, by the pass that writes the scope', () => {
+    const h = harness()
+    h.engine.receive(trigger('1', { text: 'Retry the deploy when the runner is busy' })); h.pump()
+    const decision = h.decide(h.requests.at(-1)!, { kind: 'accept', title: 'Fix', scope: 'small', reason: 'requested' })
+    h.settle()
+    const mandate = h.repo.tickets.get(decision.ticketId!)!.mandate
+    expect(mandate.scope, 'the scope is still the judge\'s words').toBe('small')
+    expect(mandate.bar, 'a plain ask is measured against its own words').toContain('Retry the deploy when the runner is busy')
   })
 })
 describe('the repeat cover is durable', () => {
