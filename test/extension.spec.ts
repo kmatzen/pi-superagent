@@ -3510,6 +3510,11 @@ describe('the ready sweep: a free slot asks about a quiet issue', () => {
     expect(sum, 'the counts partition the board the judge has answered, so the held pool has a number (agent-inbox#1826)')
       .toBe(3)
     expect(sum, 'and the router does not read an open board as nothing').toBeGreaterThan(0)
+    // The seam the log line and the panel page were never joined at: measured on the box 2026-12-26, the
+    // tick line carried `triage={...}` while `/api/state` answered `triage: null` and the panel row was
+    // absent, because `panelLoad` did not read `lastTriage`. A count that renders only in a log file is a
+    // count a person at the board has to grep for.
+    expect(f.running.load().triage, 'the panel load reports the same counts the tick line printed').toEqual(counts())
   })
 
   it('periodically reevaluates a quiet blocked ticket through the judge and resumes it when the judge accepts', async () => {
