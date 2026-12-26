@@ -1350,15 +1350,14 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       const note = wakes()[ticket.id]?.note ?? ''
       // Checks settling at an unchanged head is news the gate's two reads cannot see, and the event wake exists
       // to spend a timer on it: the gate that withholds this dispatch would mute the wake it was built after.
-      freshness.disturb(ticket.id)
-      engine.receive({
+      freshness.gate(ticket, () => engine.receive({
         id: `wake:${ticket.id}:checks:${checks.sha}:${reason}`, source: channel.source,
         threads: [{ source: channel.source, id: channel.thread }],
         actor: { source: channel.source, id: 'router' }, human: true,
         at: deps.now ? deps.now() : new Date().toISOString(),
         text: `Event, not a timer: ${news}\n\nThe last worker on this ticket asked for a check at ${scheduledAt.slice(11, 16)} UTC, and said:\n\n${note}`,
         channel, meta: { via: 'checks', author: '' },
-      })
+      }))
     },
     log: (ticketId, reason, url) => log.line('info', 'wake.event', { ticket: ticketId, reason, url }),
   }
@@ -1409,15 +1408,14 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       // ticket itself: the open park, and the merge that left a check behind (#387).
       // The appointment is the promise, so the freshness gate holds nothing on this pass: it compares a pull
       // request, and a timer expiring moves nothing on one.
-      freshness.disturb(ticketId)
-      engine.receive({
+      freshness.gate(ticket, () => engine.receive({
         id: `wake:${ticketId}:${row.at}`, source: channel.source, threads: [{ source: channel.source, id: channel.thread }],
         actor: { source: channel.source, id: 'router' }, human: false, at: new Date(now).toISOString(),
         text: `Wake-up: the last worker on this ticket asked for a check at ${row.at.slice(11, 16)} UTC, and said:\n\n${row.note}\n\n`
           + 'Check on what it left running now. While it still runs, report waiting with a new wakeInMinutes; when it is done, '
           + 'report the result, and stop or release anything still held.',
         channel, meta: { via: 'wake', author: '' },
-      })
+      }))
       const recalled = engine.recallTicket(ticketId)
       log.line('info', 'wake.fired', { ticket: ticketId, thread: channel.thread, at: row.at, recalled })
     }
@@ -1567,8 +1565,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         const channel = ticket?.channels[0]
         if (!ticket || !channel) return
         const mine = links.map(l => `${l.branch}${l.pr ? ` (${pullUrl({ repo: l.repo, number: l.pr })})` : ''}`).join(', ')
-        freshness.disturb(ticket.id)
-        engine.receive({
+        freshness.gate(ticket, () => engine.receive({
           id: `wake:${ticket.id}:stack:${pull.repo}#${pull.number}`, source: channel.source,
           threads: [{ source: channel.source, id: channel.thread }],
           actor: { source: channel.source, id: 'router' }, human: false, at: when,
@@ -1576,7 +1573,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
             + `basePr=${merged.number}), rebase onto it, push, and report. If the lock is refused, another worker is rebasing this `
             + 'chain right now — do not touch the branch; report waiting with a new wakeInMinutes.',
           channel, meta: { via: 'wake', author: by ?? '' },
-        })
+        }))
         log.line('info', 'stack.merge_wake', { ticket: ticket.id, thread, merged: pullUrl(pull), links: links.length })
       },
     }, at)
@@ -2125,15 +2122,18 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         const workerLive = liveTickets().has(owner.id)
         const parked = latest?.state === 'ended' && latest.endedReason === 'released' && !workerLive
         if (isReeval && parked) {
-          freshness.disturb(owner.id)
-          engine.note(owner.id, `Judge reevaluation resumed this parked ticket: ${(a.reason ?? a.note ?? 'work can proceed now').slice(0, 600)}`)
-          try { engine.retryTicket(owner.id) }
-          catch (error) {
-            log.line('warn', 'eval.reeval_resume_refused', { eval: a.evalId, thread, ticket: owner.id, error: String(error).slice(0, 200) })
-            assessor.decide(a.evalId, { kind: 'ignore', reason: { code: 'routed', values: { ticket: owner.id } } })
-            ackRefusals.delete(a.evalId)
-            return text(`ignored: ${owner.id} is not retryable`)
-          }
+          let retryable = true
+          freshness.gate(owner, () => {
+            engine.note(owner.id, `Judge reevaluation resumed this parked ticket: ${(a.reason ?? a.note ?? 'work can proceed now').slice(0, 600)}`)
+            try { engine.retryTicket(owner.id) }
+            catch (error) {
+              retryable = false
+              log.line('warn', 'eval.reeval_resume_refused', { eval: a.evalId, thread, ticket: owner.id, error: String(error).slice(0, 200) })
+              assessor.decide(a.evalId, { kind: 'ignore', reason: { code: 'routed', values: { ticket: owner.id } } })
+              ackRefusals.delete(a.evalId)
+            }
+          })
+          if (!retryable) return text(`ignored: ${owner.id} is not retryable`)
           log.line('info', 'eval.reeval_resumed', { eval: a.evalId, thread, ticket: owner.id, reason: reasonLine(a.reason) })
           assessor.decide(a.evalId, { kind: 'ignore', reason: { code: 'routed', values: { ticket: owner.id } } })
           ackRefusals.delete(a.evalId)

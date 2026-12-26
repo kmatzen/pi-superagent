@@ -274,10 +274,13 @@ been asked for by a person, and is worth the session it costs.
 cannot read that CI finished, or that a worker asked to be called back in thirty minutes. Those two
 lanes are the router’s own news, and on the live box they are most of the traffic: measured
 2026-11-28 to 11-30, 299 launches, of which 137 were a worker’s own appointment and 45 the checks
-event. So the event wake and `fireWakes()` clear the ticket’s baseline (`FreshnessGate.disturb`)
-before they recruit, and the appointment gets its worker on the pass it is due. Without that call the
-gate mutes the lane it was written beside — the regression `a settled ticket costs reads, not
-sessions: its own wake-up still reaches it` pins.
+event. So a lane that recruits a worker on news the gate cannot read dispatches through
+`FreshnessGate.gate(ticket, recruit)`, which clears the ticket’s baseline and then recruits, in that
+order, in one call — and the appointment gets its worker on the pass it is due. The clear is not a
+step a lane can forget: `disturb` is private, so the wrapper is the only door to it, and the suite
+scans `extension.ts` for a wake dispatch outside a `gate(…)` call. Without that order the gate mutes
+the lane it was written beside — the regression `a settled ticket costs reads, not sessions: its own
+wake-up still reaches it` pins.
 
 ## Operating the router
 

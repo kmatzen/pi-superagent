@@ -151,11 +151,16 @@ export class FreshnessGate {
   }
 
   /**
-   * Forget the baseline: the router just learned news this gate cannot read off a pull request — its checks
-   * settled at the head the report described (the event wake, agent-inbox#667), or a worker's appointment came
-   * due. The layer that observed the event says so here, and the gate stops holding the dispatch it recruited.
+   * Recruit a worker on news the gate cannot read (checks settled, an appointment due, a stack link merged, the
+   * judge resuming) and clear the baseline in the same call: dispatched without the clear, the gate withholds it.
    */
-  disturb(ticketId: string): void {
+  gate(ticket: Ticket, recruit: () => void): void {
+    this.disturb(ticket.id)
+    recruit()
+  }
+
+  /** Forget the baseline, so the next `stale` reads GitHub again. Private: the wrapper is the only door. */
+  private disturb(ticketId: string): void {
     this.memo.delete(ticketId)
     this.options.positions.set(key(ticketId), { fp: MOVED, at: iso(this.options.now?.() ?? Date.now()) })
   }
