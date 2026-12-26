@@ -9,7 +9,7 @@ import { promisify } from 'node:util'
 
 const runGit = promisify(execFile)
 import { join, resolve } from 'node:path'
-import { Engine, endedByItsPulls, latestReport, Locks, ownerOnThread, passBar, reasonText, routingCoverage, runningAssignment, triageCounts, UserError, declineMessage, isDecline, type AssessmentOutcome, type Assignment, type Assessor, type Candidate, type CoverageReport, type TriageState, type Decision, type OutboundMessage, type Policy, type Reason, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
+import { Engine, doorOf, endedByItsPulls, latestReport, Locks, ownerOnThread, passBar, reasonText, routingCoverage, runningAssignment, triageCounts, UserError, declineMessage, isDecline, type AssessmentOutcome, type Assignment, type Assessor, type Candidate, type CoverageReport, type TriageState, type Decision, type OutboundMessage, type Policy, type Reason, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import { SqliteRepositories } from './store.ts'
 import {GithubSource, WON_SLOT_KEY, publishBody, wonSlotReason, type GithubApi, type IssueState} from './source-github.ts'
 import { ghApi, ghCall, ghPulls } from './gh-api.ts'
@@ -2459,8 +2459,9 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     // because its conversation closed, and `wake` starts a worker on it — but the loop above visits open tickets
     // only, so the attachment had no partner: measured 2026-11-10, #350's reply at 00:21:59 became an Input on a
     // ticket that nothing visited, and the ask died there with the label that spent it. `wake` holds the guard.
+    // It asks the recorded door, not the stop's kind: which acts have doors is the stop's answer (see `stopDoor`).
     for (const stopped of repos.tickets.active()) {
-      if (stopped.ended?.kind !== 'conversation' || !stopped.undelivered.length) continue
+      if (doorOf(stopped.ended) !== 'speech' || !stopped.undelivered.length) continue
       if (executor.workers().some(w => w.ticketId === stopped.id)) continue
       engine.wake(stopped.id)
     }

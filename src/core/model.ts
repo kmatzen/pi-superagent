@@ -332,6 +332,24 @@ export type TicketEndBy = 'executor' | 'human' | 'router'
  * notices promised, and a reopened issue with a fresh reply in it answered nothing.
  */
 export type TicketStopKind = 'operator' | 'loop' | 'conversation' | 'duplicate'
+/**
+ * What a stop leaves open, named by what re-asks rather than by what stopped: `speech` — a person's next message on
+ * the thread is the re-ask; `timer` — only a scheduled wake-up re-asks; `none` — nothing re-asks, a person's order
+ * reopens. A consumer asks this one question instead of listing stop acts, so a second resumable act is a new value
+ * here and not a guard edit in every reader (#110 step 1, inbox#2030).
+ */
+export type TicketStopDoor = 'speech' | 'timer' | 'none'
+/** The door a stop act of `kind` leaves — the one place a stop kind is read as policy; `Tickets.end` records the answer. */
+export const stopDoor = (kind: TicketStopKind): TicketStopDoor =>
+  kind === 'conversation' ? 'speech' : kind === 'loop' ? 'timer' : 'none'
+/** Whose act a stop of `kind` was, for `ended.by`: a person's `operator` stop, and the router's every other act. */
+export const stopBy = (kind: TicketStopKind): TicketEndBy => (kind === 'operator' ? 'human' : 'router')
+/**
+ * The door an ended record opens: the field when it carries one, a row written before the field gets it from its stop
+ * kind, and a stop naming no kind opens nothing — the fail-closed reading a person's final stop is promised, with no migration.
+ */
+export const doorOf = (ended?: { door?: TicketStopDoor; kind?: TicketStopKind }): TicketStopDoor | undefined =>
+  ended?.door ?? (ended?.kind ? stopDoor(ended.kind) : undefined)
 /** How a ticket ended: with its result, with its pull request merged or closed unmerged, with nothing to do, or stopped by a person. */
 export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'stopped'
 /** A question for a person; `triggerId` is the human message that raised it, whose conversation it goes back to. */
@@ -344,8 +362,8 @@ export interface Ticket {
   mandate: Mandate
   /** The Channels of the messages it was accepted from, which its replies go to. */
   channels: ChannelRef[]
-  /** When, by whom, and how the ticket ended, with a person's or the host's reason beyond the outcome; an open ticket has none. */
-  ended?: { at: string; by: TicketEndBy; outcome: TicketOutcome; reason?: string; kind?: TicketStopKind }
+  /** When, by whom, and how the ticket ended, with a person's reason and, for a stop, the door it leaves (`doorOf`); an open ticket has none. */
+  ended?: { at: string; by: TicketEndBy; outcome: TicketOutcome; reason?: string; kind?: TicketStopKind; door?: TicketStopDoor }
   /** Open question for a person; cleared by the executor or when the ticket ends. */
   attention?: Attention
   assignments: Assignment[]
@@ -385,7 +403,7 @@ export const liveTicket = (ticket: Pick<Ticket, 'ended'>): boolean => !ticket.en
 export const stoppedAsDuplicate = (ticket: Pick<Ticket, 'ended'>): boolean =>
   ticket.ended?.outcome === 'stopped' && (ticket.ended.kind === 'duplicate' || Boolean(ticket.ended.reason?.startsWith('duplicate live ticket on the same thread')))
 export const mandateWithdrawn = (ticket: Pick<Ticket, 'ended'>): boolean =>
-  ticket.ended?.outcome === 'stopped' && ticket.ended.kind !== 'conversation'
+  ticket.ended?.outcome === 'stopped' && doorOf(ticket.ended) !== 'speech'
 export const threadMandateWithdrawn = (ticket: Pick<Ticket, 'ended'>): boolean =>
   mandateWithdrawn(ticket) && !stoppedAsDuplicate(ticket)
 /** How a ticket ended. */

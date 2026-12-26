@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { Engine, MemoryRepositories, UserError, followupOwners, key, runningAssignment, ticketOutcome, ticketStage,
+import { Engine, MemoryRepositories, UserError, followupOwners, key, mandateWithdrawn, runningAssignment, ticketOutcome, ticketStage,
   waitsForPerson, waitsForTrigger } from '../src/core/index.ts'
 import type { Assessor, Assignment, Candidate, EngineOptions, Executor, OutboundMessage, Outcome, Policy, Ticket, Trigger } from '../src/core/index.ts'
 
@@ -844,15 +844,32 @@ describe('follow-up owners', () => {
       else expect(() => h.engine.attach(ticketId, '1'), `${kind} stop refuses an attach`).toThrow(new UserError('ticketStopped'))
     }
   })
+  it('opens the door the stop recorded, and keeps a stop that names no act closed', () => {
+    // The record carries the door (`ended.door`), so a consumer asks the door and never lists acts. The refusal direction is
+    // the safety property: a person's stop is final, and a stop with no act to its name reads withdrawn, with no migration
+    // — a door defaulted on read would re-open work someone stopped (#110, inbox#2030).
+    const withdrawn = (over: Partial<NonNullable<Ticket['ended']>> = {}) =>
+      mandateWithdrawn({ ended: { at: 'now', by: 'router', outcome: 'stopped', ...over } })
+    expect(withdrawn({ kind: 'conversation', door: 'speech' }), 'a closed conversation: speech on the thread re-asks').toBe(false)
+    expect(withdrawn({ kind: 'operator', door: 'none' }), 'a person stop opens nothing').toBe(true)
+    expect(withdrawn({ kind: 'loop', door: 'none' }), 'the repeat guard stop opens nothing').toBe(true)
+    expect(withdrawn({ kind: 'duplicate', door: 'none' }), 'a duplicate stop opens nothing on this ticket').toBe(true)
+    expect(withdrawn({ door: 'none' }), 'a stop that names no act stays withdrawn').toBe(true)
+    expect(withdrawn(), 'a row written before the door and the kind existed stays withdrawn').toBe(true)
+    // A row written before `door` existed answers from its act, so no migration opens or shuts any door.
+    expect(withdrawn({ kind: 'conversation' }), 'a closed conversation, from a row with no door field').toBe(false)
+    expect(withdrawn({ kind: 'operator' }), 'a person stop, from a row with no door field').toBe(true)
+    expect(mandateWithdrawn({ ended: { at: 'now', by: 'executor', outcome: 'merged' } }), 'an end that is not a stop withdraws nothing').toBe(false)
+  })
   it('records whose act stopped the ticket: the router owns its own stops, a person owns theirs', () => {
     // `by` used to say 'human' for the router's loop and conversation stops, so every reader of the field had
     // to know it lied (audit 2026-11-11, #108). `by` is now whose act; `mandateWithdrawn` is whether the door
     // is open — the two facts the record used to blur.
-    for (const [kind, by] of [['operator', 'human'], ['loop', 'router'], ['conversation', 'router']] as const) {
+    for (const [kind, by, door] of [['operator', 'human', 'none'], ['loop', 'router', 'timer'], ['conversation', 'router', 'speech']] as const) {
       const h = harness()
       const ticketId = accepted(h).ticketId!
       h.engine.stopTicket(ticketId, 'why', kind)
-      expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ by, kind })
+      expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ by, kind, door })
     }
     // A stop decided by the judge on a person's word is a person's act.
     const h = harness()

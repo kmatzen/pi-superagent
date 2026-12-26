@@ -258,6 +258,6 @@ To start over, stop the router and delete the directory. On the next start, the 
   gate made invisible, and the S1′ the operator bought with S1.
 - [Intake authorization: who may start a worker](design-intake-grant.md) — superseded by the design above;
   kept for `formal/IntakeGrant.tla`, its five configurations, and the price each one pays.
-- [Thread lifecycle and mandate lifecycle: the door is an exception](design-thread-and-mandate-lifecycles.md) — design debt, not a plan. Why the guarantee above,
-  "a person's stop is final", is derived from one `kind !== 'conversation'` test at five sites, and the signal
-  that says to split the two lifecycles for real.
+- [Thread lifecycle and mandate lifecycle: the door is an exception](design-thread-and-mandate-lifecycles.md) — design debt, and step 1 of it is built. Why the guarantee above
+  was derived from one `kind !== 'conversation'` test at five sites, the `ended.door` the stop records now, the guard
+  test that keeps the naming in `core/model.ts`, and the signal that says to split the two lifecycles for real.
