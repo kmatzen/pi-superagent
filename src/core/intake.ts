@@ -2,8 +2,8 @@
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { askSignature, isoTime, liveTicket, mandateWithdrawn, parkedWaiting, payloadSignature, stoppedAsDuplicate, threadKey, threadMandateWithdrawn, waitsForPerson } from './model.ts'
-import { CASCADE_BOUND, cascadeRecord } from './coverage.ts'
-import type { ActorRef, CascadeRecord, ChannelRef, ThreadRef, Ticket, Trigger } from './model.ts'
+import { CASCADE_BOUND, cascadeRecord, ruleMatched } from './coverage.ts'
+import type { ActorRef, CascadeRecord, ChannelRef, Decision, Thread, ThreadRef, Ticket, Trigger } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Tickets } from './tickets.ts'
 
@@ -17,10 +17,12 @@ export interface SweepCandidate {
   thread: ThreadRef
   /** The Source's `updated_at`: the age the sweep ranks on, and the Trigger's own `at`. */
   updatedAt: string
-  /** The board's priority label: a person put this one in the next free slot. */
-  priority?: boolean
-  /** The board's `waiting-on-human` label: the next move is a person's, so no slot is free for it. */
-  waitingOnHuman?: boolean
+  /**
+   * The Source's own state for the thread (a GitHub issue's title and body, hashed). When it moves past the
+   * revision the last Decision answered, the thread is eligible now: an edit is a new question, and the cooldown
+   * exists to stop the router re-asking an old one. Absent, the sweep's clock governs alone, as before.
+   */
+  revision?: string
   actor: ActorRef
   text: string
   channel?: ChannelRef
@@ -57,6 +59,12 @@ export interface SweepPass {
   lastSweptAt?: (thread: string) => string | undefined
   markSwept?: (thread: string, at: string) => void
   contextFor?: (candidate: SweepCandidate) => string | undefined
+  /**
+   * The per-login source budget (§4): has this feed spent its declared daily share of launches? True demotes the
+   * candidate in the queue order and names `sourceBudgetSpent` at the front — never a removal from the board,
+   * which is the difference between a bound and the gate this replaced (T4).
+   */
+  overBudget?: (actor: string) => boolean
 }
 
 /** What one sweep pass did: `passed` answers why a free slot stayed free, the question the panel gets asked. */
@@ -87,11 +95,27 @@ export const SWEEP_REARM_BOUND = 2
 /** Newest payloads per Thread: 8 bounds the row and outlives an incident's alert cycle. */
 const PAYLOADS_KEPT = 8
 
-/** The sweep's order: priority label first, then the oldest ask; ties by thread key, so a pass is deterministic. */
-export const sweepRank = (board: readonly SweepCandidate[]): SweepCandidate[] =>
-  [...board].sort((a, b) => (Number(b.priority === true) - Number(a.priority === true))
+/** The sweep's order: the oldest ask first, ties by thread key, so a pass is deterministic. A feed that has spent
+ *  its day's budget goes behind the ones that have not — order, never exclusion. */
+export const sweepRank = (board: readonly SweepCandidate[], overBudget?: (actor: string) => boolean): SweepCandidate[] =>
+  [...board].sort((a, b) => (Number(overBudget?.(a.actor.id) === true) - Number(overBudget?.(b.actor.id) === true))
     || a.updatedAt.localeCompare(b.updatedAt)
     || threadKey(a.thread).localeCompare(threadKey(b.thread)))
+
+/** The word a board reader gets for a judge's answer, in the five the tick line and the panel count. */
+export const VERDICT_BUCKET: Record<Decision['kind'], string> = {
+  ignore: 'park', accept: 'staffed', reopen: 'staffed', stop: 'stopped', unavailable: 'unanswered',
+}
+
+/**
+ * A pass-over that stands on a judge's answer names it: `park:noPassBar`, not `sweptToday`. The held pool
+ * agent-inbox#1826 asked to be surfaced is actionable only when the count names the Decision behind it.
+ */
+export const verdictReason = (base: string, decided: Thread['decided'],
+                             decision: (id: string) => Decision | undefined): string => {
+  if (base !== 'sweptToday' || !decided) return base
+  return `${VERDICT_BUCKET[decided.kind]}:${decision(decided.decisionId) ? ruleMatched(decision(decided.decisionId)!) : 'unknown'}`
+}
 
 /**
  * Ingests incoming triggers from Sources, deduplicating and filtering them against SourceScope before recording thread correlations.
@@ -107,6 +131,8 @@ export class Intake extends EnginePart {
     // sweep's marker asks on the router's own account, so one that also claims to be human is refused here, on
     // every path — the sweep's emitter, a Source, a replay — not only where the sweep builds its own.
     if (received.meta?.sweep === true && received.human) throw new UserError('sweepNotHuman', { thread: threadKey(received.threads[0] ?? { source: received.source, id: '' }) })
+    // The same door for a board event: `triage` buys an inferred admission, so it may never ride on a person's words.
+    if (received.meta?.triage === true && received.human) throw new UserError('sweepNotHuman', { thread: threadKey(received.threads[0] ?? { source: received.source, id: '' }) })
     // Normalize source timestamps (such as GitHub whole seconds) to canonical ISO form.
     const trigger = { ...received, at: isoTime(received.at) }
     if (!trigger.threads.length) throw new Error('A trigger must belong to at least one thread')
@@ -223,14 +249,17 @@ export class Intake extends EnginePart {
       const prev = pass.lastSweptAt?.(thread)
       return !!prev && (nowMs - Date.parse(prev)) < reevalWindowMs
     }
-    for (const candidate of sweepRank(pass.board)) {
+    for (const candidate of sweepRank(pass.board, pass.overBudget)) {
       const thread = threadKey(candidate.thread)
+      const stored = this.repo.threads.get(thread)
+      // A pass-over that stands on a judge's answer says which one, in the words the tick line counts.
+      const bump = (reason: string): void => {
+        passed.push({ thread, reason: verdictReason(reason, stored?.decided, id => this.repo.decisions.get(id)) })
+      }
       // A public board lists strangers' issues, and the write-access scope is what keeps one from reaching a judge,
       // let alone a shell on this machine: ask it before spending the day's cooldown on an issue that cannot pass.
-      if (!this.options.scope.scope({ source: candidate.thread.source, meta: { ...candidate.meta, via: 'sweep', sweep: true } }).listened) {
-        passed.push({ thread, reason: 'outOfScope' }); continue
-      }
-      const stored = this.repo.threads.get(thread)
+      const scope = this.options.scope.scope({ source: candidate.thread.source, meta: { ...candidate.meta, via: 'sweep', sweep: true } })
+      if (!scope.listened) { passed.push({ thread, reason: `outOfScope:${scope.reason}` }); continue }
       // Newer than the sweep cursor is live conversation: the comment and review paths already heard it.
       if (stored?.lastAt && stored.lastAt > pass.cursor) { passed.push({ thread, reason: 'liveActivity' }); continue }
       // A raised bound is global, so the per-thread exclusion comes with it: the sweep never puts a second ask on
@@ -241,10 +270,16 @@ export class Intake extends EnginePart {
       const onThread = stored ? this.ticketsOnThread(stored) : []
       if (onThread.some(ticket => threadMandateWithdrawn(ticket))) { passed.push({ thread, reason: 'ticketStopped' }); continue }
       const relevant = onThread.filter(ticket => !stoppedAsDuplicate(ticket))
+      // The Source states its own state, and it moved past the revision the last answer spoke to: a new question,
+      // so the cooldowns below — which exist to stop the router re-asking one question — do not apply (design §2).
+      // A Decision that recorded no revision answered a thread this Source states no state for (a person's comment,
+      // an issue opened before the revision lane shipped): absence is not evidence of a change.
+      const revised = !!candidate.revision && stored?.decided?.revision !== undefined
+        && stored.decided.revision !== candidate.revision
       let reeval = false
       if (relevant.length && relevant.every(parkedWaiting)) {
         if (!pass.wakePassed?.(thread)) { passed.push({ thread, reason: 'wakePending' }); continue }
-        if (sweptRecently(thread)) { passed.push({ thread, reason: 'sweptToday' }); continue }
+        if (!revised && sweptRecently(thread)) { bump('sweptToday'); continue }
         // The ticket is still open, so its worker is the one to ask: a judge accept on a thread that already has an
         // open ticket is overruled, so the ask would spend the day and start nobody. The router calls it back on its
         // own account, which is what a free slot buys this thread.
@@ -261,8 +296,8 @@ export class Intake extends EnginePart {
         const open = relevant.find(liveTicket)!
         const latest = open.assignments.at(-1)
         const parkedOnPerson = latest?.state === 'ended' && latest.endedReason === 'released' && waitsForPerson(open)
-        if (!parkedOnPerson || !reevalWindowMs) { passed.push({ thread, reason: 'liveTicket' }); continue }
-        if (!reevalDue(thread, latest.report?.at ?? open.updatedAt)) { passed.push({ thread, reason: 'sweptToday' }); continue }
+        if (!parkedOnPerson || !reevalWindowMs) { if (!revised) { bump('liveTicket'); continue } }
+        else if (!reevalDue(thread, latest.report?.at ?? open.updatedAt) && !revised) { bump('sweptToday'); continue }
         reeval = true
       }
       else if (relevant.length) {
@@ -270,7 +305,7 @@ export class Intake extends EnginePart {
         // so the wake lane, not the sweep, owns the thread until its time passes.
         if (pass.wakePassed?.(thread) === false) { passed.push({ thread, reason: 'wakePending' }); continue }
         if (reevalWindowMs) {
-          if (sweptRecently(thread)) { passed.push({ thread, reason: 'sweptToday' }); continue }
+          if (!revised && sweptRecently(thread)) { bump('sweptToday'); continue }
           reeval = true
         } else {
           const bound = pass.rearmBound ?? SWEEP_REARM_BOUND
@@ -279,19 +314,25 @@ export class Intake extends EnginePart {
         }
       }
       if (!rearmed && !reeval) {
-        if (sweptRecently(thread)) { passed.push({ thread, reason: 'sweptToday' }); continue }
+        if (!revised && sweptRecently(thread)) { bump('sweptToday'); continue }
         if (reevalWindowMs && stored?.decided) {
-          if (!reevalDue(thread, stored.decided.at)) { passed.push({ thread, reason: 'sweptToday' }); continue }
+          if (!reevalDue(thread, stored.decided.at) && !revised) { bump('sweptToday'); continue }
           reeval = true
         }
       }
+      // The budget is the last gate, so the reason names the real blocker first, and it changes the queue: the
+      // thread stays on the board, and the starved lane prints `sourceBudgetSpent` (design §4, T4).
+      if (pass.overBudget?.(candidate.actor.id)) { passed.push({ thread, reason: 'sourceBudgetSpent' }); continue }
       const extraContext = pass.contextFor?.(candidate)
       const text = extraContext ? `${candidate.text}\n\n${extraContext}` : candidate.text
       const bucket = reevalWindowMs ? Math.floor(nowMs / reevalWindowMs) : undefined
       const trigger: Trigger = {
         id: rearmed
           ? `sweep:${thread}:${pass.day}:rearm:${pass.rearmUsed?.(thread, pass.day) ?? 0}`
-          : bucket !== undefined
+          : revised
+            // The revision's bytes name the ask, so a replayed listing cannot re-earn the judge turn.
+            ? `sweep:${thread}:rev:${candidate.revision}`
+            : bucket !== undefined
             ? `sweep:${thread}:reeval:${bucket}`
             : `sweep:${thread}:${pass.day}`,
         source: candidate.thread.source,
@@ -302,7 +343,8 @@ export class Intake extends EnginePart {
         at: candidate.updatedAt,
         text,
         ...(candidate.channel ? { channel: candidate.channel } : {}),
-        meta: { ...candidate.meta, via: 'sweep', sweep: true, ...(reeval ? { reeval: true } : {}) },
+        meta: { ...candidate.meta, via: 'sweep', sweep: true, ...(candidate.revision ? { revision: candidate.revision } : {}),
+          ...(reeval || revised ? { reeval: true } : {}) },
       }
       this.receive(trigger)
       if (rearmed) pass.spendRearm?.(thread, pass.day)

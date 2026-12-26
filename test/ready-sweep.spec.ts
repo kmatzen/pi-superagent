@@ -20,7 +20,7 @@ const thread = (id: string) => ({ source: 'github', id: `#${id}` })
 /** A board row, in the shape `GithubSource.sweepBoard` produces: the poll's listing, not a fresh GitHub read. */
 function issue(id: string, minute: number, extra: Partial<SweepCandidate> = {}): SweepCandidate {
   return {
-    thread: thread(id), updatedAt: at(minute), priority: false, waitingOnHuman: false,
+    thread: thread(id), updatedAt: at(minute), revision: `rev-${id}`,
     actor: OWNER, text: `Issue ${id}: rotate the keys`,
     channel: { source: 'github', thread: `#${id}`, address: { issue: id } },
     meta: { association: 'OWNER', author: 'octocat' }, ...extra,
@@ -108,11 +108,6 @@ describe('the ready sweep asks about the oldest ready issue, and only it', () =>
     expect(out.swept).toBe('github:#9')
     expect(h.requests).toHaveLength(1)
     expect(h.requests[0]!.triggers[0]!.threads[0]).toEqual(thread('9'))
-  })
-
-  it('asks about a `priority:high` issue ahead of an older ordinary one', () => {
-    const h = harness()
-    expect(h.sweep([issue('9', 1), issue('12', 5, { priority: true })]).swept).toBe('github:#12')
   })
 
   it('asks the judge, not a worker: nothing launches until the accept', () => {
@@ -209,9 +204,9 @@ describe('the sweep leaves alone every thread that is not idle work', () => {
     expect(out.passed).toEqual([{ thread: 'github:#9', reason: 'liveActivity' }])
   })
 
-  it('does not skip an issue flagged waitingOnHuman: labels never bypass the judge', () => {
+  it('asks about a thread the board labels waiting-on-human: a label never bypasses the judge', () => {
     const h = harness()
-    const out = h.sweep([issue('9', 1, { waitingOnHuman: true })])
+    const out = h.sweep([issue('9', 1, { meta: { association: 'OWNER', author: 'octocat', label: 'waiting-on-human' } })])
     expect(out.swept).toBe('github:#9')
     expect(out.passed).toEqual([])
   })

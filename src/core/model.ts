@@ -214,8 +214,10 @@ export interface Thread {
   /**
    * The Triggers its last Decision answered, by {@link askSignature}: what Intake drops that day's restatements
    * against. A Decision the judge never saw (`unavailable`) clears it, so an ask the queue never delivered is judged again.
+   * `revision` is the Source's own state for the thread that Decision answered (see `issueRevision`): an issue
+   * whose bytes moved past it is a new question, and the day's cooldown must not suppress it (design §3).
    */
-  decided?: { at: string; evalId: string; decisionId: string; kind: DecisionKind; signatures: string[] }
+  decided?: { at: string; evalId: string; decisionId: string; kind: DecisionKind; signatures: string[]; revision?: string }
   /** The {@link payloadSignature}s ever delivered here, newest last; what a sibling's copy is matched against. */
   payloads?: string[]
   cascades?: { day: string; used: number }

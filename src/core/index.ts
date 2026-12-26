@@ -10,8 +10,10 @@ export { passBar, statedBar } from './bar.ts'
 export { MemoryRepositories } from './memory.ts'
 export { canRetry, ticketStage, type TicketStage } from './stage.ts'
 export { readyFront, type ReadyFrontEntry } from './front.ts'
-export { routingCoverage, formatCoverage, cascadeRecord, ruleMatched, CASCADE_RULE, CASCADE_BOUND, CASCADE_MIN_CHARS,
-  type CascadeAnswered, type CoverageRow, type CoverageReport, type CoverageVerdict } from './coverage.ts'
+export { routingCoverage, formatCoverage, cascadeRecord, ruleMatched, triageCounts, triageState, TRIAGE_STATES,
+  type TriagePlacement,
+  CASCADE_RULE, CASCADE_BOUND, CASCADE_MIN_CHARS,
+  type CascadeAnswered, type CoverageRow, type CoverageReport, type CoverageVerdict, type TriageState } from './coverage.ts'
 export { declineMessage, declineNoticeId, declineText, isDecline, ownerOnThread } from './declines.ts'
 export { Graph } from './graph.ts'
 export { Locks, lockKey, fenceKey, type LockLease, type LockStore } from './lock.ts'

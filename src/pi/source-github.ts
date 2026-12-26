@@ -23,34 +23,37 @@ export interface IssueState {
   association: string
   createdAt: string
   updatedAt: string
-  /** Labels as GitHub spells them. `PRIORITY_LABEL` ranks a slot and `paid-model=` caps a paid delegation; no label parks or gates an issue out of the judge. */
+  /**
+   * Labels as GitHub spells them, carried and read by nothing: a label is a human act, and no launch may wait
+   * on one (operator ruling 2026-12-21, docs/design-triage-not-labels.md, superseding the gate pi-superagent#269
+   * shipped). `test/label-inert.spec.ts` is what keeps the field inert.
+   */
   labels?: string[]
 }
 
-/** The one label the router obeys: the operator put this issue in the next free worker slot. */
-export const PRIORITY_LABEL = 'priority:high'
-/** Retired park label name, kept exported for callers/tests only: the sweep no longer skips issues carrying it. */
-export const HUMAN_LABEL = 'waiting-on-human'
-/** One priority launch per pass: 38 pending tickets share 4 slots, and a priority lane that takes them all is a new starvation. */
-export const PRIORITY_GRANTS_PER_POLL = 1
-type WonSlot = 'priority' | 'unanswered' | 'oldest-starved' | 'swept'
-/** Why a thread took the slot, named for the operator: the label wins (`priority`); in the standing queue a
- *  thread with undelivered operator input is the parked-thread relaunch (`unanswered`, measured 2026-11-19:
- *  #593 relaunched on undelivered replies), and a plain win by age is `oldest-starved`. The names report the
- *  ranking — label first, then oldest updated — they never change it. `swept` is written by the ready sweep,
- *  which ranks the same way and asks the judge first, so it names a different road to the slot, not a new rule. */
-export const wonSlotReason = (priority: boolean, hasUndeliveredInput: boolean): WonSlot =>
-  priority ? 'priority' : hasUndeliveredInput ? 'unanswered' : 'oldest-starved'
+type WonSlot = 'unanswered' | 'oldest-starved' | 'swept'
+/** Why a thread took the slot, named for the operator: in the standing queue a thread with undelivered
+ *  operator input is the parked-thread relaunch (`unanswered`, measured 2026-11-19: #593 relaunched on
+ *  undelivered replies), and a plain win by age is `oldest-starved`. The names report the ranking — oldest
+ *  updated first — they never change it. `swept` is written by the ready sweep, which ranks the same way and
+ *  asks the judge first, so it names a different road to the slot, not a new rule. */
+export const wonSlotReason = (hasUndeliveredInput: boolean): WonSlot =>
+  hasUndeliveredInput ? 'unanswered' : 'oldest-starved'
 /** kv key: thread key → the reason it last won a slot, so the panel row can say it after the log scrolled. */
 export const WON_SLOT_KEY = 'router:wonslot'
-const priorityOf = (issue: IssueState): boolean => !!issue.labels?.includes(PRIORITY_LABEL)
-/** `paid-model=<model>:<usd>`: one paid model, for this ask, to this ceiling. See delegation.ts. */
-export const PAID_MODEL_LABEL_PREFIX = 'paid-model='
-export const paidLabelsOf = (issue: IssueState): string[] =>
-  (issue.labels ?? []).filter(l => l.startsWith(PAID_MODEL_LABEL_PREFIX))
-export const byPriorityThenOldest = (issues: readonly IssueState[]): IssueState[] =>
-  [...issues].sort((a, b) =>
-    (Number(priorityOf(b)) - Number(priorityOf(a))) || a.updatedAt.localeCompare(b.updatedAt))
+/** The board's launch order: oldest updated first, ties by number. A person who wants the next slot comments,
+ *  and a person's comment is an `explicit` trigger that outranks every inferred ask — a label never did. */
+export const byOldest = (issues: readonly IssueState[]): IssueState[] =>
+  [...issues].sort((a, b) => a.updatedAt.localeCompare(b.updatedAt) || a.issue - b.issue)
+
+/**
+ * The issue's own state, from the read the poll already makes: `sha1(title ‖ body)`. A title edit, a body
+ * rewrite and a mirror's re-sync all move it and none writes a comment, so before this the board's most common
+ * signal reached nobody (design §2). Content, not a timestamp: a replayed listing moves `updated_at` and buys
+ * nothing from an id derived from the bytes.
+ */
+export const issueRevision = (issue: IssueState): string =>
+  createHash('sha1').update(`${issue.title}\u0000${issue.body ?? ''}`).digest('hex').slice(0, 16)
 
 export interface GithubApi {
   comments(since?: string): Promise<IssueComment[]>
@@ -97,18 +100,22 @@ export interface GithubSourceOptions {
   /**
    * The standing queue re-earns its launch: an open issue with no worker
    * on it, is work. The router answers yes within a cap and says no after it, and the counter lives in the
-   * router's store. No label marks it: labels are gone (operator, 2026-11-10, "These labels are obsolete").
-   * A string names the grant: trigger ids are kept forever, so a second grant of an untouched issue needs a new name.
-   * `priority` says the issue carries `PRIORITY_LABEL`, so the router can log why that thread won the slot.
+   * router's store. No label marks it: labels are gone (operator, 2026-11-10, "These labels are obsolete"), and
+   * nothing on the board ranks the queue (operator, 2026-12-21). A string names the grant: trigger ids are kept
+   * forever, so a second grant of an untouched issue needs a new name.
    */
-  regrant?: (issue: number, key: string, priority?: boolean) => boolean | string
+  regrant?: (issue: number, key: string) => boolean | string
   /** The open board on every poll: the router publishes how much open work waits for a slot, and nobody
    *  downstream may re-read GitHub to find out. */
   onOpen?: (open: readonly IssueState[]) => void
   /** Count of credentials masked on the way in, never the value: a silent mask is indistinguishable from no secret arriving. */
   onCredentialMasked?: (count: number, where: IngestSurface) => void
-  requireLabel?: string
-  labelRequiredFor?: ReadonlySet<string>
+  /**
+   * The revision event's rate valve: a feed that rewrites its own descriptions buys one ask per rewrite, so ask
+   * up to the bound per issue per day (`true` spends, `false` declines and counts). A bound, not a door — a
+   * declined revision stays on the sweep's board, where the re-evaluation clock reaches it (design §4, T4).
+   */
+  revisionAsk?: (issue: number, actor: string, day: string) => boolean
 }
 
 
@@ -117,6 +124,8 @@ const sinceKey = (repo: string) => `source:github:${repo}:since`
 const groupRows = <T,>(rows: readonly T[], key: (row: T) => string): Map<string, T[]> =>
   rows.reduce((map, row) => map.set(key(row), [...map.get(key(row)) ?? [], row]), new Map<string, T[]>())
 const issuesKey = (repo: string) => `source:github:${repo}:issues`
+/** Each seen thread's {@link issueRevision}, so a change is recognised without a second read. */
+const revisionsKey = (repo: string) => `source:github:${repo}:revisions`
 const reviewsKey = (repo: string) => `source:github:${repo}:reviews`
 /** Where a source persists its read positions (the SQLite kv table in practice). */
 export interface PositionStore {
@@ -159,10 +168,6 @@ export class GithubSource {
   private lastOpen: ReadonlySet<string> | undefined
   /** The open issues of the last poll's listing: the sweep reads its board off the read the poll already made. */
   private board: readonly IssueState[] = []
-  /** The board's `priority:high` threads as of the last poll, taken from the listing that poll already makes. */
-  private priorityThreads: ReadonlySet<string> = new Set()
-  /** The paid-model grants on the last poll's open issues, by thread: the launch reads them, never re-reads GitHub. */
-  private paidByThread: ReadonlyMap<string, string[]> = new Map()
   /** Polls in a row a seen issue has been missing from the open listing without GitHub saying it closed. */
   private readonly missing = new Map<string, number>()
 
@@ -173,23 +178,12 @@ export class GithubSource {
    *  a conversation ended — merged, closed, or deleted all look the same from here, and all mean stop. */
   openThreads(): ReadonlySet<string> | undefined { return this.lastOpen }
 
-  /** A thread the board labels `priority:high`. The answer is the poll's own listing, so ranking costs no request. */
-  isPriority(thread: string): boolean { return this.priorityThreads.has(thread) }
-
-  paidLabels(thread: string): string[] { return this.paidByThread.get(thread) ?? [] }
-
-  private isAuthorizedIssue(issue: IssueState): boolean {
-    if (!this.options.requireLabel || !this.options.labelRequiredFor?.size) return true
-    if (!isListed(issue.author, this.options.labelRequiredFor)) return true
-    return !!issue.labels?.includes(this.options.requireLabel)
-  }
-
-  /** The open issues of the last poll, as the sweep's board; empty before the first poll, which is the honest answer. */
+  /** Every open issue is on the board: no label and no author removes a thread from what the triage reads. */
   sweepBoard(): SweepCandidate[] {
-    return this.board.filter(issue => this.isAuthorizedIssue(issue)).map(issue => ({
+    return this.board.map(issue => ({
       thread: { source: 'github', id: `#${issue.issue}` },
       updatedAt: issue.updatedAt,
-      priority: priorityOf(issue),
+      revision: issueRevision(issue),
       actor: { source: 'github', id: issue.author },
       // Masked like every other ingest surface: a swept body is stored as the Trigger's text and reaches a worker.
       text: `${this.mask(issue.title, 'issue')}${issue.body ? `\n\n${this.mask(issue.body, 'issue').slice(0, 4000)}` : ''}`,
@@ -251,15 +245,21 @@ export class GithubSource {
     this.board = open
     const pulls = this.api.pullsOpen ? await this.api.pullsOpen() : []
     this.lastOpen = new Set<string>([...open.map(i => `#${i.issue}`), ...pulls.map(n => `#${n}`)])
-    this.priorityThreads = new Set(open.filter(priorityOf).map(i => `#${i.issue}`))
-    this.paidByThread = new Map<string, string[]>(open.map(i => [`#${i.issue}`, paidLabelsOf(i)] as [string, string[]]).filter(([, labels]) => labels.length > 0))
     const seen = new Set(stored ?? [])
+    const revisions = new Map(Object.entries(this.store.get<Record<string, string>>(revisionsKey(this.options.repo)) ?? {}))
     // Issues already open at the first look are history: the first version fired them all as requests.
+    const seedRevisions = () => this.store.set(revisionsKey(this.options.repo),
+      Object.fromEntries(open.map(i => [`#${i.issue}`, issueRevision(i)] as [string, string])))
     if (!stored) {
       for (const issue of open) seen.add(`#${issue.issue}`)
       // The seed commits now, not at the next poll: losing it to a crash would fire the whole backlog.
       this.store.set(issuesKey(this.options.repo), [...seen])
+      seedRevisions()
       if (open.length > 0) return []
+    } else if (!this.store.get<Record<string, string>>(revisionsKey(this.options.repo))) {
+      // A board seen before the revision lane shipped: record the bytes and fire nothing, so an upgrade pass
+      // reads no issue as edited. Seeding the map is the whole upgrade path.
+      seedRevisions()
     }
     const out: Trigger[] = []
     const openKeys = new Set(open.map(i => `#${i.issue}`))
@@ -274,11 +274,15 @@ export class GithubSource {
       const state = misses > MISSING_POLLS ? 'closed' : this.api.issueState ? await this.api.issueState(Number(key.slice(1))) : 'closed'
       if (state === 'closed') { seen.delete(key); this.missing.delete(key) } else this.missing.set(key, misses)
     }
-    // Queue order, not listing order: a free slot goes to `priority:high` first, then to the oldest ask.
-    let priorityGrants = 0
-    for (const issue of byPriorityThenOldest(open)) {
+    // Queue order, not listing order: a free slot goes to the oldest ask. Labels decide nothing here.
+    const day = new Date(this.now()).toISOString().slice(0, 10)
+    for (const issue of byOldest(open)) {
       const key = `#${issue.issue}`
-      if (!this.isAuthorizedIssue(issue)) continue
+      const revision = issueRevision(issue)
+      // A changed body is a new question: the cooldown that suppresses a re-ask of the same words must not
+      // swallow it, which is the assessor's own rule ("a new trigger id is a new question") on a new surface.
+      const revised = seen.has(key) && revisions.has(key) && revisions.get(key) !== revision
+      revisions.set(key, revision)
       if (!seen.has(key)) {
         seen.add(key)
         // Every open issue is a request, whoever opened it: agents file their work as the engine's own account.
@@ -286,21 +290,41 @@ export class GithubSource {
         if (!this.isHuman(issue.author)
           || (issue.body ?? '').includes(this.options.selfMarker ?? REPLY_MARKER)) continue
         out.push(this.requestTrigger(issue, 'issue', key))
+      } else if (revised) {
+        // The bound is the router's counter and the router's log line: it names the login it spent, the source cannot.
+        if (this.options.revisionAsk?.(issue.issue, issue.author, day) === false) continue
+        out.push(this.revisionTrigger(issue, key, revision))
       } else if (this.options.regrant && this.isHuman(issue.author)) {
         // A standing ask is any open issue a person or an agent filed. The ROUTER decides, because it is
         // the only party that knows whether a worker is or was on this thread; the counter there caps the loop.
-        const priority = priorityOf(issue)
-        if (priority && priorityGrants >= PRIORITY_GRANTS_PER_POLL) continue
-        const grant = this.options.regrant(issue.issue, key, priority)
-        if (!grant) continue
-        if (priority) priorityGrants += 1
-        out.push(this.requestTrigger(issue, 'grant', key, typeof grant === 'string' ? grant : undefined))
+        const grant = this.options.regrant(issue.issue, key)
+        if (grant) out.push(this.requestTrigger(issue, 'grant', key, typeof grant === 'string' ? grant : undefined))
       }
     }
     // The cap is a decision, not an accident: past 4000 open issues the oldest key is forgotten, and an issue
     // still open that far back fires once more as a request. The watched repository has tens, not thousands.
     this.staged.push([issuesKey(this.options.repo), [...seen].slice(-4000)])
+    for (const key of [...revisions.keys()]) if (!openKeys.has(key)) revisions.delete(key)
+    this.staged.push([revisionsKey(this.options.repo), Object.fromEntries([...revisions].slice(-4000))])
     return out
+  }
+
+  /** The edit to an issue the board already knows: the same ask, in new words, judged again on that fact alone. */
+  private revisionTrigger(issue: IssueState, key: string, revision: string): Trigger {
+    return {
+      // The id is the revision's bytes, so a replayed listing is a duplicate id and the engine's seen-set ends it.
+      id: `github:${key}:revision:${revision}`,
+      source: 'github',
+      threads: [{ source: 'github', id: key }],
+      actor: { source: 'github', id: issue.author },
+      // Pinned: an edit has no author in the listing, so a board event never speaks as a person (Triage.tla T3).
+      human: false,
+      at: issue.updatedAt,
+      text: `${this.mask(issue.title, 'issue')}${issue.body ? `\n\n${this.mask(issue.body, 'issue').slice(0, 4000)}` : ''}`,
+      channel: { source: 'github', thread: key, address: { issue: String(issue.issue) } },
+      // `triage` is what the policy gate reads to admit a board event as an inferred ask, the way `sweep` does.
+      meta: { via: 'revision', triage: true, association: issue.association, author: issue.author },
+    }
   }
 
   /** A request that comes from an issue itself. The id carries `via` and the issue's update time, so a reopen,

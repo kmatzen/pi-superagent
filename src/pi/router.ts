@@ -113,8 +113,14 @@ export interface RouterConfig {
   judgeReopenWindowMs?: number
   alertIssue?: number
   alertRepo?: string
-  requireLabel?: string
-  labelRequiredFor?: ReadonlySet<string>
+  /** Judge asks one issue may cause per day by editing its own title/body. `PI_SUPERAGENT_REVISION_ASK_BOUND`, default 4. */
+  revisionAskBound?: number
+  /** Launches one login's feed may cause per day, past which the sweep's queue demotes it.
+   *  `PI_SUPERAGENT_SOURCE_STAFF_BOUND`, default 4. A bound on order, never a removal from the board. */
+  sourceStaffBound?: number
+  /** The paid-model grants this deployment declares, replacing the `paid-model=<model>:<usd>` label (design §5).
+   *  `PI_SUPERAGENT_PAID_MODEL_GRANTS=model:usd,model:usd`. */
+  paidModelGrants?: PaidGrant[]
   /** 'herdr': each worker is its own pi session in a herdr tab. Unset, workers run in-process (tests only). */
   workers?: 'herdr'
   herdrBin?: string
@@ -183,8 +189,6 @@ export interface RouterConfig {
   /** Launches one issue gets from the standing queue per day. `PI_SUPERAGENT_REGRANT_CAP`, default 2: the cap
    *  stops churn on one issue, it is not the fleet's throughput limit, so a starved lane raises it here. */
   regrantCap?: number
-  /** The same for a priority (labelled) ask. `PI_SUPERAGENT_PRIORITY_REGRANT_CAP`, unset uses 6. */
-  priorityRegrantCap?: number
   /** Unanswered judge work the standing queue will grant into before it defers. `PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG`,
    *  unset uses 4, about three 45 s beats of judge time: a grant is a Trigger, and a Trigger buys a judge turn. */
   regrantJudgeBacklog?: number

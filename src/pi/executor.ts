@@ -81,12 +81,8 @@ export interface ExecutorOptions {
   follow?(ticket: Ticket, pullRequests: readonly string[]): readonly string[]
   /** The ticket as it stands when a queued launch gets its slot, or undefined when `assignment` no longer wants a worker. */
   stillWanted?(ticket: Ticket, assignment: Assignment): Ticket | undefined
-  /** True when the ticket's thread carries the board's `priority:high` label: its launch takes the priority lane. */
-  priorityOf?(ticket: Ticket): boolean
-  /** How many priority launches may jump the queue per tick. One, because a lane that takes every slot starves the board just as well. */
-  priorityPerTick?: number
   /** Which lane a launch left the queue on, said as it takes the slot, so the deployment can log why that thread won it. */
-  laneWon?(ticket: Ticket, assignment: Assignment, lane: 'priority' | 'queue'): void
+  laneWon?(ticket: Ticket, assignment: Assignment, lane: 'queue'): void
   /** The network child (an `ssh` to a compute pod, a `kubectl exec`) a quiet run sits on, at least
    *  `minAgeSeconds` old. The deployment reads the tree and the executor only asks, so a host with no tree
    *  to read (macOS, an in-process test session) answers nothing and the ladder stays as it was. */
@@ -175,18 +171,12 @@ export class PiExecutor {
   private queued = 0
   /** Launches in the order they arrived, which is board order (oldest ask first). */
   private readonly queue: Launch[] = []
-  /** The `priority:high` launches, next in line: `priorityBudget` of them per tick, then the queue's turn. */
-  private readonly lane: Launch[] = []
   private pumping = false
-  /** Priority launches this tick may still take the lane; refilled by `drain`, which runs once per tick. */
-  private priorityBudget: number
   /** When a launch last produced a live worker: a queue whose launches all fail moves, and starts nobody. */
   private startedAt = 0
 
   constructor(private readonly engine: EngineForExecutor, private readonly launcher: WorkerLauncher,
-              private readonly options: ExecutorOptions) {
-    this.priorityBudget = options.priorityPerTick ?? 1
-  }
+              private readonly options: ExecutorOptions) {}
 
   /** Workers on a run: the number the cap bounds. */
   get running(): number { return [...this.live.values()].filter(live => live.busy).length }
@@ -232,7 +222,7 @@ export class PiExecutor {
         this.launching.delete(key)
       }
       },
-    }, this.options.priorityOf?.(ticket) === true)
+    })
   }
 
   /** A worker that outlived the previous router: bind it, do not prompt its brief again, and take a slot. */
@@ -544,10 +534,10 @@ export class PiExecutor {
   }
 
   // Launches are serialised behind each other: the cap bounds how many workers are on a run at once, and
-  // starting two sessions in one tick is how a router forks until the box dies. A `priority:high` launch goes
-  // in the lane, because a queue ordered only by age cannot hear the operator say "this one next".
-  private enqueue(launch: Launch, priority: boolean): void {
-    (priority ? this.lane : this.queue).push(launch)
+  // starting two sessions in one tick is how a router forks until the box dies. One queue, in board order: a
+  // person who wants the next slot comments, and a comment is an explicit ask that reaches the worker directly.
+  private enqueue(launch: Launch): void {
+    this.queue.push(launch)
     this.queued += 1
     if (this.pumping) return
     this.pumping = true
@@ -557,22 +547,19 @@ export class PiExecutor {
   }
 
   /**
-   * The launch queue, drained one at a time. The lane goes first while this tick has budget, then the plain
-   * queue: one labelled thread wins the slot, the rest of the board is not starved behind it. Nothing here
-   * opens a slot — the gate below is the worker cap, and a priority launch waits on it like any other.
+   * The launch queue, drained one at a time in board order (oldest ask first). Nothing here opens a slot —
+   * the gate below is the worker cap, and every launch waits on it alike.
    */
   private async pump(): Promise<void> {
-    while (this.queue.length || this.lane.length) {
+    while (this.queue.length) {
       // A slot frees when a session ends, which needs the event loop. Awaiting an already-resolved promise
       // never yields to it: the process spun at 100% with the panel dead as soon as a fifth ticket queued.
       while (this.gateClosed) await new Promise(resolve => setTimeout(resolve, this.options.slotPollMs ?? 1000))
       // Chosen with a slot in hand, not at enqueue: a job picked while the gate is closed cannot be overtaken,
-      // and at capacity the pump is parked on the gate holding the queue's head — the launch the label must pass.
-      const fromLane = this.lane.length > 0 && this.priorityBudget > 0
-      const job = (fromLane ? this.lane.shift() : this.queue.shift() ?? this.lane.shift())!
-      if (fromLane) this.priorityBudget -= 1
+      // and at capacity the pump is parked on the gate holding the queue's head.
+      const job = this.queue.shift()!
       try {
-        this.options.laneWon?.(job.ticket, job.assignment, fromLane ? 'priority' : 'queue')
+        this.options.laneWon?.(job.ticket, job.assignment, 'queue')
       } catch { /* a log line about the win is not worth losing the launch */ }
       try {
         await job.run()
@@ -610,9 +597,6 @@ export class PiExecutor {
    * every 30 s and rising back toward that stall as the board grows.
    */
   async drain(budgetMs: number): Promise<{ settled: boolean; pending: number }> {
-    // The lane's budget refills where a tick begins, before the early returns: the pass that frees a slot is
-    // not the pass that starts the launch, because the gate re-checks on its own timer.
-    this.priorityBudget = this.options.priorityPerTick ?? 1
     if (this.queued === 0) return { settled: true, pending: 0 }
     if (budgetMs <= 0) return { settled: false, pending: this.queued }
     if (this.gateClosed) return { settled: false, pending: this.queued }

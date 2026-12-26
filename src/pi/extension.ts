@@ -9,9 +9,9 @@ import { promisify } from 'node:util'
 
 const runGit = promisify(execFile)
 import { join, resolve } from 'node:path'
-import { Engine, endedByItsPulls, latestReport, Locks, ownerOnThread, passBar, reasonText, routingCoverage, UserError, declineMessage, isDecline, type AssessmentOutcome, type Assignment, type Assessor, type Candidate, type CoverageReport, type Decision, type OutboundMessage, type Policy, type Reason, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
+import { Engine, endedByItsPulls, latestReport, Locks, ownerOnThread, passBar, reasonText, routingCoverage, runningAssignment, triageCounts, UserError, declineMessage, isDecline, type AssessmentOutcome, type Assignment, type Assessor, type Candidate, type CoverageReport, type TriageState, type Decision, type OutboundMessage, type Policy, type Reason, type SweepResult, type ThreadRef, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import { SqliteRepositories } from './store.ts'
-import {GithubSource, PRIORITY_GRANTS_PER_POLL, WON_SLOT_KEY, publishBody, wonSlotReason, type GithubApi, type IssueState} from './source-github.ts'
+import {GithubSource, WON_SLOT_KEY, publishBody, wonSlotReason, type GithubApi, type IssueState} from './source-github.ts'
 import { ghApi, ghCall, ghPulls } from './gh-api.ts'
 import { followedPulls, parsePull, parseThread, pullUrl, PullFollower, threadOfPull, wakeOnChecks, type ChecksState, type CheckWakePorts, type PullApi, type PullRef, type PullState, type ReconcileReport } from './pulls.ts'
 import { mergeFloor, type MergeFloorPorts } from './merge-stack.ts'
@@ -41,7 +41,7 @@ import { workerRole } from './worker-role.ts'
 import { createPanelServer } from './server.ts'
 import { checkoutRepository, guardExtension, prepareWorkspace, setupProblems } from './workspace.ts'
 import { briefFor, ghAccounts, loadSdk, paidBrief, policyOf, pullBrief, pushCredentialBrief, scopeOf, type RouterConfig, type SdkSurface } from './router.ts'
-import { parsePaidModelLabels } from './delegation.ts'
+import { parsePaidModelLabel, parsePaidModelLabels, type PaidGrant } from './delegation.ts'
 import { mintBrief, mintPaidGrant, paidLaneEnv, readPaidSeat, type Mint } from './paid-mint.ts'
 import { paidPolicy, type Grant } from './paid-lane.ts'
 import { ghPushProbe, namedRepos, parseTokenMap, preflightRefusal, pushAccessCache, selectTokenFile, selectWorkCredential, type PullMode, type PushAccess, type WorkCredential } from './push-access.ts'
@@ -90,8 +90,24 @@ export const REGRANT_CAP = 2
 /** Evaluations in flight that stand the ready sweep down. `PI_SUPERAGENT_SWEEP_EVAL_BOUND`, default 1: any eval. */
 export const SWEEP_EVAL_BOUND = 1
 
-/** A labelled ask is an explicit operator request, so 6 a day (3x) where the queue gets 2: measured 2026-11-19, those 2 left 43 starved tickets and zero launches, and one launch per poll bounds the loop. */
-export const PRIORITY_REGRANT_CAP = 6
+/** Revision asks one issue may cause per day: a feed that rewrites its own descriptions buys one judge ask per rewrite. `PI_SUPERAGENT_REVISION_ASK_BOUND`. */
+export const REVISION_ASK_BOUND = 4
+export const REVISION_KEY = 'router:revision'
+/** Launches one login's feed may cause per day, past which the queue demotes it. `PI_SUPERAGENT_SOURCE_STAFF_BOUND`. */
+export const SOURCE_STAFF_BOUND = 4
+export const SOURCE_STAFF_KEY = 'router:sourceStaff'
+/** The paid-model grants the deployment declares, in the `paid-model=<model>:<usd>` words the mint and the
+ *  worker brief speak. A card on the board grants no money (design §5): the ceiling is deployment config. */
+export const paidGrantLabels = (cfg: RouterConfig): string[] =>
+  (cfg.paidModelGrants ?? []).map(g => `paid-model=${g.model}:${g.capUsd}`)
+
+/** The deployment's paid-model grants, from `model:usd,model:usd`. One parser, so a fixture that sets the env the
+ *  deployment sets gets the grants the deployment gets. An item that names no model and cap is dropped, not a
+ *  startup failure: the paid lane refuses a malformed grant per ticket, where a person sees it. */
+export const parsePaidGrants = (value: string | undefined): PaidGrant[] =>
+  (value ?? '').split(',').map(item => item.trim()).filter(Boolean)
+    .map(item => parsePaidModelLabel(`paid-model=${item}`))
+    .filter((g): g is PaidGrant => !!g)
 
 /**
  * Unanswered judge work the standing queue will grant into (`PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG`): a grant is a
@@ -388,7 +404,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     sdkPath: cfg.sdkPath ?? 'package-name', githubRepo: cfg.githubRepo ?? '',
     githubAs: cfg.githubTokenFile ? 'token file' : 'gh login',
     maxWorkers: cfg.maxConcurrent ?? 4, tickMs: cfg.tickMs ?? 30_000,
-    regrantCap: cfg.regrantCap ?? REGRANT_CAP, priorityRegrantCap: cfg.priorityRegrantCap ?? PRIORITY_REGRANT_CAP,
+    regrantCap: cfg.regrantCap ?? REGRANT_CAP, revisionAskBound: cfg.revisionAskBound ?? REVISION_ASK_BOUND,
+    sourceStaffBound: cfg.sourceStaffBound ?? SOURCE_STAFF_BOUND,
     regrantJudgeBacklog: cfg.regrantJudgeBacklog ?? REGRANT_JUDGE_BACKLOG,
     paidLane: process.env.PI_SUPERAGENT_PAID === 'on'
       ? (paidEnabled ? `on, seat ${paidSeat.login}` : `refused: ${paidSeat.problems.join('; ')}`) : 'off',
@@ -452,24 +469,41 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     })
   /** The judge's unanswered work this pass: read once per poll, because the lane asks per open issue. */
   let judgeQueued = 0
+  /** One judge ask per issue per day for its body changing: the valve on a feed that rewrites its own cards. */
+  const revisionAsk = (issue: number, actor: string, day: string): boolean => {
+    const key = `#${issue}`
+    const counters = repos.kv.get<RegrantCounters>(REVISION_KEY)
+    const bound = cfg.revisionAskBound ?? REVISION_ASK_BOUND
+    const next = regrantPlan(counters, key, day, bound)
+    if (!next) {
+      if (counters?.cappedOn?.[key] !== day) {
+        log.line('info', 'revision.declined', { thread: key, issue, actor, day, bound })
+        repos.kv.set(REVISION_KEY, { day, perIssue: counters?.perIssue ?? {},
+          cappedOn: { ...(counters?.cappedOn ?? {}), [key]: day } })
+      }
+      return false
+    }
+    repos.kv.set(REVISION_KEY, next)
+    log.line('info', 'revision.asked', { thread: key, issue, actor, day })
+    return true
+  }
   const github = githubApi
     ? new GithubSource(githubApi, {
         repo: cfg.githubRepo ?? '', self: cfg.githubSelf ?? cfg.self, bots: cfg.bots,
-        ...(cfg.requireLabel ? { requireLabel: cfg.requireLabel } : {}),
-        ...(cfg.labelRequiredFor ? { labelRequiredFor: cfg.labelRequiredFor } : {}),
         onOpen: (open) => { openBoard = open },
         // A mask the operator never hears about is a paste left unrevoked: log the count, never the value.
         onCredentialMasked: (count, where) => log.line('warn', 'github.ingest_credential_masked', { where, count }),
         // The standing queue, given its launch back: the source offers every open issue that is not an ask to
         // the operator, this decides whether the work qualifies, and the counter decides how often.
-        regrant: (issue, key, priority = false) => {
+        revisionAsk,
+        regrant: (issue, key) => {
           const onThread = (t: Ticket): boolean => t.channels[0]?.thread === key
           const ask = repos.tickets.open().find(onThread)
           // A new issue's request sits with the judge for a poll or two, and granting it then spent the day's cap.
           const judging = (): boolean => { const thread = repos.threads.get(`github:${key}`); return !!thread?.evaluating || !!thread?.pending.length }
           if (!regrantable(ask, () => repos.tickets.list().some(onThread), executor.workers(), judging)) return false
           const day = (deps.now ? deps.now() : new Date().toISOString()).slice(0, 10)
-          const cap = priority ? cfg.priorityRegrantCap ?? PRIORITY_REGRANT_CAP : cfg.regrantCap ?? REGRANT_CAP
+          const cap = cfg.regrantCap ?? REGRANT_CAP
           const counters = repos.kv.get<RegrantCounters>(REGRANT_KEY)
           const next = regrantPlan(counters, key, day, cap)
           // A capped line with no counter read exactly like a healthy lane: eight threads were each at 2 of 2.
@@ -494,7 +528,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
             return false
           }
           repos.kv.set(REGRANT_KEY, next)
-          const wonSlot = wonSlotReason(priority, (ask?.undelivered.length ?? 0) > 0)
+          const wonSlot = wonSlotReason((ask?.undelivered.length ?? 0) > 0)
           repos.kv.set(WON_SLOT_KEY, { ...(repos.kv.get<Record<string, string>>(WON_SLOT_KEY) ?? {}), [key]: wonSlot })
           log.line('info', 'regrant.granted', { thread: key, issue, ticket: ask?.id, day, wonSlot })
           return ask?.assignments.at(-1)?.id ?? `${day}.${next.perIssue[key]}`
@@ -529,6 +563,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       cursor: repos.kv.get<string>(SWEEP_CURSOR_KEY) ?? at,
       day,
       board: github.sweepBoard(),
+      overBudget: actor => regrantUsed(repos.kv.get<RegrantCounters>(SOURCE_STAFF_KEY), actor, day)
+        >= (cfg.sourceStaffBound ?? SOURCE_STAFF_BOUND),
       cooled: (thread, day) => regrantUsed(counters, thread, day) >= SWEEP_CAP,
       ...(reevalMs ? {
         reevalMs,
@@ -567,10 +603,17 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     const coverage = routingCoverage({ board: github.sweepBoard(), thread: key => repos.threads.get(key),
       decision: id => repos.decisions.get(id), now: at, spoken: answerReachedBoard })
     if (coverage.totals.gaps + coverage.totals.suppressed + coverage.totals.unsaid > 0) log.line('info', 'routing.coverage', coverageFields(coverage))
+    // Every open issue in exactly one of five counts, each named by the judge's answer it stands on (§3).
+    lastTriage = triageCounts(coverage, key => {
+      const t = repos.tickets.list().find(x => x.channels[0]?.thread === key.replace(/^github:/, ''))
+      if (!t) return 'none'
+      if (t.ended) return 'ended'
+      return runningAssignment(t) ? 'staffed' : 'open'
+    })
     const thread = out.swept ?? out.reasked
     if (!thread) {
       // The sibling of `sweep.emitted`, so a pass that starts nobody explains itself in the same file (agent-inbox#1084).
-      log.line('info', 'sweep.passed', sweepPassFields(out, day, rearmCounters))
+      log.line('info', 'sweep.passed', { ...sweepPassFields(out, day, rearmCounters), triage: lastTriage })
       return
     }
     // Named on the panel's ticket row and in the log, because the question a sweep raises is "why is this running?".
@@ -971,6 +1014,24 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     return true
   }
 
+  /** The five counts the beat publishes, from the last sweep pass that read the board. */
+  let lastTriage: Record<TriageState, number> | undefined
+  /** The automation lane's daily share, spent by the launch it causes (design §4). An inferred accept is the
+   *  sweep's ask starting work, so it is the one event that means "this feed put a worker in a slot"; a person's
+   *  own ask is explicit strength and spends nothing. */
+  const noteSourceStaff = (decisionId: string): void => {
+    const decision = repos.decisions.get(decisionId)
+    if (!decision || decision.kind !== 'accept' || decision.strength !== 'inferred') return
+    const actor = decision.mandate?.actor.id
+    if (!actor) return
+    const day = (deps.now ? deps.now() : new Date().toISOString()).slice(0, 10)
+    const bound = cfg.sourceStaffBound ?? SOURCE_STAFF_BOUND
+    const counters = repos.kv.get<RegrantCounters>(SOURCE_STAFF_KEY)
+    const next = regrantPlan(counters, actor, day, bound)
+    if (next) repos.kv.set(SOURCE_STAFF_KEY, next)
+    log.line('info', 'triage.source_budget', { actor, day, used: regrantUsed(next ?? counters, actor, day), bound })
+  }
+
   engine = new Engine({
     repo: repos,
     scope: scopeOf(cfg),
@@ -980,7 +1041,10 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     // The engine's record, not the judge tool's call: a memo-answered eval decides work and reaches no tool,
     // and a watchdog keyed on the tool alone alarms on a fleet that is deciding fine.
     emit: event => {
-      if (event.type === 'decision.recorded') noteDecision(event.data.kind, event.data.decisionId)
+      if (event.type === 'decision.recorded') {
+        noteDecision(event.data.kind, event.data.decisionId)
+        noteSourceStaff(event.data.decisionId)
+      }
       // One line per drop, so the count the operator wants is a grep: the judge's turns are the currency here.
       else if (event.type === 'trigger.repeat') log.line('info', 'trigger.repeat', { trigger: event.data.triggerId,
         thread: event.data.threadKey, decided: event.data.decisionId, kind: event.data.kind })
@@ -1738,7 +1802,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     const seen = paidMints.get(key)
     if (seen) return seen
     const thread = ticket.channels[0]?.thread ?? ticket.id
-    const labels = github?.paidLabels(thread) ?? []
+    const labels = paidGrantLabels(cfg)
     if (!labels.length || !cfg.allowDelegation) return undefined
     const mint = mintPaidGrant(paidLedger, {
       // The thread, not the internal id: a ticket accepted before its first poll keeps a hash the person cannot
@@ -1841,7 +1905,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       const tokenFile = works.get(ticket.id)?.file ?? selectTokenFile(targetRepo(ticket), tokenRules, cfg.workerTokenFile)
       const token = tokenFile ? workerToken(tokenFile, (event, fields) => log.line('warn', event, fields)) : undefined
       // The paid-model grants ride on the ticket's labels, read off the poll that listed the issue (#1566).
-      const paidLabels = github?.paidLabels(channel?.thread ?? ticket.id) ?? []
+      const paidLabels = paidGrantLabels(cfg)
       const paidGrant = paidMintFor(ticket, assignment)
       const workspace = prepareWorkspace({
         root: cfg.worktreeRoot, ticketId: ticket.id, stateDir: cfg.dataDir,
@@ -1948,7 +2012,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       // The paid grant the board gave this ticket, in the worker's own brief: a cap it cannot read is a cap it
       // breaks, and the sentence it may send is the one line the worker must not compose for itself (AC9, AC15).
       const paidBriefFor = (t: typeof ticket): string => {
-        const labels = github?.paidLabels(t.channels[0]?.thread ?? t.id) ?? []
+        const labels = paidGrantLabels(cfg)
         const ceiling = labels.length && cfg.allowDelegation ? paidBrief(parsePaidModelLabels(labels), cfg.paidModelLimitUsd) : ''
         const mint = paidMintFor(t, assignment)
         return [ceiling, mint ? mintBrief(mint) : ''].filter(Boolean).join('\n')
@@ -2005,13 +2069,9 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     ...(cfg.maxConcurrent ? { maxConcurrent: cfg.maxConcurrent } : {}),
     launchBlocked: () => diskCritical,
     networkChildOf: deps.networkChildOf ?? networkChildOfWorker,
-    // The label is the operator saying "this one next", and it rides the poll's own board read: no new GitHub request.
-    priorityOf: ticket => github?.isPriority(ticket.channels[0]?.thread ?? '') === true,
-    priorityPerTick: PRIORITY_GRANTS_PER_POLL,
     laneWon: (ticket, _assignment, lane) => {
       const key = ticket.channels[0]?.thread ?? ''
-      const wonSlot = wonSlotReason(lane === 'priority',
-        (repos.tickets.open().find(t => t.id === ticket.id)?.undelivered.length ?? 0) > 0)
+      const wonSlot = wonSlotReason((repos.tickets.open().find(t => t.id === ticket.id)?.undelivered.length ?? 0) > 0)
       repos.kv.set(WON_SLOT_KEY, { ...(repos.kv.get<Record<string, string>>(WON_SLOT_KEY) ?? {}), [key]: wonSlot })
       log.line('info', 'launch.granted', { ticket: ticket.id, thread: key, lane, wonSlot })
     },
@@ -2528,7 +2588,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       judgeQueued,
       running: executor.running, parked: executor.parked, cap: executor.capacity,
       open: repos.tickets.open().length, ms: finished - started,
-      ...starvation(),
+      ...starvation(), triage: lastTriage,
       gapMs, pollMs, reconcileMs, evaluateMs, drainMs,
       gh: ghCalls - callsAtStart, ghTotal: ghCalls,
       pullsDue: pulls.due, pullsRead: pulls.read, pullsDeferred: pulls.deferred, readsAtOnce: pulls.atOnce,
@@ -3963,7 +4023,6 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const regrantCap = positiveNumber('PI_SUPERAGENT_REGRANT_CAP', env.PI_SUPERAGENT_REGRANT_CAP)
   const sweepEvalBound = positiveNumber('PI_SUPERAGENT_SWEEP_EVAL_BOUND', env.PI_SUPERAGENT_SWEEP_EVAL_BOUND)
   const sweepReevalMinutes = zeroableNumber('PI_SUPERAGENT_SWEEP_REEVAL_MINUTES', env.PI_SUPERAGENT_SWEEP_REEVAL_MINUTES)
-  const priorityRegrantCap = positiveNumber('PI_SUPERAGENT_PRIORITY_REGRANT_CAP', env.PI_SUPERAGENT_PRIORITY_REGRANT_CAP)
   const regrantJudgeBacklog = positiveNumber('PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG', env.PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG)
   const workerMemoryGb = positiveNumber('PI_SUPERAGENT_WORKER_MEMORY_GB', env.PI_SUPERAGENT_WORKER_MEMORY_GB)
   const judgeReadyMs = positiveNumber('PI_SUPERAGENT_JUDGE_READY_MS', env.PI_SUPERAGENT_JUDGE_READY_MS)
@@ -3976,9 +4035,10 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const judgeReopenWindowMs = positiveNumber('PI_SUPERAGENT_JUDGE_REOPEN_WINDOW_MS', env.PI_SUPERAGENT_JUDGE_REOPEN_WINDOW_MS)
   const alertIssue = positiveNumber('PI_SUPERAGENT_ALERT_ISSUE', env.PI_SUPERAGENT_ALERT_ISSUE)
   const alertRepo = env.PI_SUPERAGENT_ALERT_REPO?.trim() || undefined
-  const requireLabel = env.PI_SUPERAGENT_REQUIRE_LABEL?.trim() || undefined
-  const labelRequiredForRaw = (env.PI_SUPERAGENT_LABEL_REQUIRED_FOR ?? '').split(',').map(s => s.trim()).filter(Boolean)
-  const labelRequiredFor = labelRequiredForRaw.length > 0 ? new Set(labelRequiredForRaw) : undefined
+  const revisionAskBound = positiveNumber('PI_SUPERAGENT_REVISION_ASK_BOUND', env.PI_SUPERAGENT_REVISION_ASK_BOUND)
+  const sourceStaffBound = positiveNumber('PI_SUPERAGENT_SOURCE_STAFF_BOUND', env.PI_SUPERAGENT_SOURCE_STAFF_BOUND)
+  // Money is declared by the deployment, never granted by a card on the board (design §5).
+  const paidModelGrants = parsePaidGrants(env.PI_SUPERAGENT_PAID_MODEL_GRANTS)
   const workerCpus = positiveNumber('PI_SUPERAGENT_WORKER_CPUS', env.PI_SUPERAGENT_WORKER_CPUS)
   const workerTasks = positiveNumber('PI_SUPERAGENT_WORKER_TASKS', env.PI_SUPERAGENT_WORKER_TASKS)
   return {
@@ -4016,8 +4076,9 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(judgeReopenWindowMs === undefined ? {} : { judgeReopenWindowMs }),
     ...(alertIssue === undefined ? {} : { alertIssue: Math.floor(alertIssue) }),
     ...(alertRepo ? { alertRepo } : {}),
-    ...(requireLabel ? { requireLabel } : {}),
-    ...(labelRequiredFor ? { labelRequiredFor } : {}),
+    ...(revisionAskBound === undefined ? {} : { revisionAskBound: Math.floor(revisionAskBound) }),
+    ...(sourceStaffBound === undefined ? {} : { sourceStaffBound: Math.floor(sourceStaffBound) }),
+    ...(paidModelGrants.length ? { paidModelGrants } : {}),
     ...(workerQuietMinutes === undefined ? {} : { workerQuietMinutes }),
     ...(workerLeaseMinutes === undefined ? {} : { workerLeaseMinutes }),
     ...(deadlineHours === undefined ? {} : { workerDeadlineHours: deadlineHours }),
@@ -4031,7 +4092,6 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(regrantCap === undefined ? {} : { regrantCap: Math.floor(regrantCap) }),
     ...(sweepEvalBound === undefined ? {} : { sweepEvalBound: Math.floor(sweepEvalBound) }),
     ...(sweepReevalMinutes === undefined ? {} : { sweepReevalMinutes }),
-    ...(priorityRegrantCap === undefined ? {} : { priorityRegrantCap: Math.floor(priorityRegrantCap) }),
     ...(regrantJudgeBacklog === undefined ? {} : { regrantJudgeBacklog: Math.floor(regrantJudgeBacklog) }),
     workerLimits: {
       ...(env.PI_SUPERAGENT_WORKER_LIMITS === 'off' ? { off: true } : {}),

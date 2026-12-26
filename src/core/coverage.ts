@@ -108,6 +108,39 @@ export function routingCoverage(input: {
   }
 }
 
+/** The five answers a board reader gets for an open issue, counted on the tick line and the panel (design §3). */
+export const TRIAGE_STATES = ['staffed', 'parked', 'needsHuman', 'duplicate', 'outOfScope'] as const
+export type TriageState = typeof TRIAGE_STATES[number]
+/** The judge's reason codes whose next move is a person's, not the fleet's. */
+const NEEDS_PERSON: ReadonlySet<string> = new Set(['directionUnsettled', 'humanStop', 'stopNotExplicit'])
+
+/** Where the thread stands with the fleet: a worker is on it, it stands open on an accept, its work
+ *  ended and waits on a person's review, or the fleet has nothing on it. */
+export type TriagePlacement = 'staffed' | 'open' | 'ended' | 'none'
+
+/** One open issue, named by the answer it got: the counts speak the judge's vocabulary, never a label's.
+ *  An accepted ask whose ticket has ENDED is the fleet's most common unreachable state — the worker
+ *  delivered, and what is owed is a person's review — so it is `needsHuman`, not `parked`. Calling it
+ *  parked is how 8 of 10 open issues read as settled (agent-inbox#1826). */
+export function triageState(row: CoverageRow, placed: TriagePlacement): TriageState {
+  if (placed === 'staffed' || (placed === 'open' && row.kind === 'accept')) return 'staffed'
+  if (row.verdict === 'suppressed') return 'duplicate'
+  if (row.rule === 'senderNotMember') return 'outOfScope'
+  if (row.kind === 'stop') return 'needsHuman'
+  if (row.rule && NEEDS_PERSON.has(row.rule)) return 'needsHuman'
+  if (placed === 'ended' && row.kind === 'accept') return 'needsHuman'
+  return 'parked'
+}
+
+/** The board counted five ways: every open issue lands in exactly one, the property agent-inbox#1826 lacked. */
+export function triageCounts(report: CoverageReport,
+                             placed: (thread: string) => TriagePlacement): Record<TriageState, number> {
+  const counts = TRIAGE_STATES.reduce((all, state) => ({ ...all, [state]: 0 }),
+    {} as Record<TriageState, number>)
+  for (const row of report.rows) counts[triageState(row, placed(row.thread))] += 1
+  return counts
+}
+
 export function formatCoverage(report: CoverageReport): string {
   const owed = report.rows.filter(row => row.verdict !== 'decided').map(row => row.verdict === 'gap'
     ? `gap        ${row.thread}  ${row.ageHours.toFixed(1)}h  no decision recorded`
