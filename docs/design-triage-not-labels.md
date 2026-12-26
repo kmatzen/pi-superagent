@@ -95,7 +95,7 @@ A design that keeps the label keeps that contradiction.
 
 | The gate's job | The instrument that does it here | Notes |
 | --- | --- | --- |
-| Keep strangers off the machine | `scopeOf` (`src/pi/router.ts:383`) — author must be `OWNER`/`MEMBER`/`COLLABORATOR`, or on `PI_SUPERAGENT_ALLOWED` | Unchanged. This is the safety control; it sits in front of the judge, and `Intake.sweep` asks it per candidate (`src/core/intake.ts:231`) |
+| Keep strangers off the machine | `scopeOf` (`src/pi/router.ts:397`) — author must be `OWNER`/`MEMBER`/`COLLABORATOR`, or on `PI_SUPERAGENT_ALLOWED` | Unchanged. This is the safety control; it sits in front of the judge, and `Intake.sweep` asks it per candidate (`src/core/intake.ts:261-262`) |
 | Keep a machine feed from looping workers | the per-login **source budget** (§4), the payload cascade (`src/core/coverage.ts`), `SWEEP_REARM_BOUND`, `REGRANT_CAP`, `REPORT_CAP`, the eval bound, the sweep cadence | All existing except the budget, which is one counter |
 | Send ops alerts off the work board | `PI_SUPERAGENT_ALERT_REPO` (shipped in #269, keep it) | This is the half of #269 that works; keep it |
 | Say what is urgent | the judge's own answer plus the age tiebreak in `sweepRank` | The `priority:high` lane goes. A person who wants the next slot comments; a person's comment is an `explicit` trigger and outranks every inferred ask, which a label never could |
@@ -103,10 +103,10 @@ A design that keeps the label keeps that contradiction.
 
 ## 1. Labels leave the router
 
-`isAuthorizedIssue` (`src/pi/source-github.ts:181`) is deleted, with its two call sites (the intake loop at
-`:281`, `sweepBoard` at `:189`) and its two knobs (`extension.ts:3973-3975`, `:4013-4014`, `:459-460`). The
+`isAuthorizedIssue` is deleted from `src/pi/source-github.ts`, with its two call sites (the intake loop,
+`sweepBoard`) and its two knobs (`extension.ts`, the account list and the label gate). The
 source reads no label and writes none: `PRIORITY_LABEL`, `HUMAN_LABEL`, `priorityOf`, `paidLabelsOf`,
-`SweepCandidate.priority`, `SweepCandidate.waitingOnHuman` and `paidByThread` go with it.
+`SweepCandidate.priority`, `SweepCandidate.waitingOnHuman` and `paidByThread` went with it.
 
 Two consequences are wanted, not tolerated:
 
@@ -208,8 +208,8 @@ in a day, which today no code expresses:
 
 ## 5. Money leaves labels too
 
-`paidLabelsOf` reads `paid-model=<model>:<usd>` off the board and grants paid delegation from it
-(`src/pi/source-github.ts:49`, `paidBrief` in `src/pi/router.ts:234`). Under §1 that read goes, and the
+`paidLabelsOf` read `paid-model=<model>:<usd>` off the board and granted paid delegation from it; §1 deleted
+that read, and the brief a worker gets is built by `paidBrief` in `src/pi/router.ts:239`. The
 grant moves to deployment config: a declared model list per deployment, with `PI_SUPERAGENT_PAID_MODEL_LIMIT_USD`
 (the daily ceiling, default $5) and the fail-closed spend guard in `paid-mint.ts` unchanged. Net effect is
 tighter, not looser: today a label on any issue on the board buys money, and the box's board accepts
