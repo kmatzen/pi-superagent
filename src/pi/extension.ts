@@ -3819,11 +3819,8 @@ export const TICK_RULES: readonly TickRule[] = [
   },
   {
     name: 'stalled-launch',
-    // A running assignment with no worker is the state every worker-walking sweep cannot see, so it gets
-    // its own sweep, on the same 15-minute window as the quiet rule.
+    // After intake, so it sees the ticket the poll just opened.
     run: ctx => {
-    // One worker per thread: the sweep runs after intake so it sees the ticket the poll just opened, and it
-    // stops the younger duplicate, which releases its agent, its tab and its slot like any other stop.
     // A running assignment with no worker is the one state every worker-walking sweep cannot see, so it gets its
     // own sweep, on the same 15-minute window as the quiet rule: long enough that a launch in flight is never
     // swept, short enough that a corpse holds a slot for minutes, not hours.
@@ -4014,10 +4011,6 @@ export const TICK_RULES: readonly TickRule[] = [
         + 'Nothing is stopped: its session, tab and workspace are kept, and a report it files later still lands. '
         + 'Reply here to steer it. On the panel, retry starts a fresh worker on the same workspace; stop ends the ticket for good.')
     }
-    // The operator's deadline, not the router's: report and let a person decide. A worker mid-legitimate
-    // work must never be terminated by a clock the router owns, so this speaks and does not kill. It speaks for a
-    // leased run too, and again every repeat window: the lease frees the lane by clearing `busy`, and a once-per-run
-    // report keyed on `busy` is the blind spot pi-superagent#234 was filed for.
     },
   },
   {
@@ -4025,6 +4018,8 @@ export const TICK_RULES: readonly TickRule[] = [
     // The operator’s deadline, not the router’s: it speaks and never kills, and it stays behind the
     // blocked rule that owns the run.
     run: ctx => {
+    // It speaks for a leased run too, and every repeat window: a once-per-run report keyed on `busy` is the
+    // blind spot pi-superagent#234 was filed for, and the lease clears `busy`.
     for (const late of ctx.executor.overdue(ctx.cfg.workerDeadlineHours ?? 6, ctx.cfg.workerDeadlineRepeatMinutes ?? 60)) {
       const assignment = ctx.latestAssignmentOf(late.ticketId)
       if (!assignment) continue

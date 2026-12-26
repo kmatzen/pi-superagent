@@ -282,13 +282,13 @@ now data — `TICK_RULES` in `src/pi/extension.ts`, in the order
 `[intake, stalled-launch, duplicate, launch-loop, quiet, overdue, idle-park, lease]` — and `tick()` iterates that
 list; it is their only call site, and each pass publishes the names it ran as `rules=` on its own `tick` trail
 line. The array above is a quote, for the reader who arrives here first: the list is the source, and
-`test/tick-rule-order.spec.ts` asserts the sequence a pass ran and names the pair a move broke, so there is no
-second source of truth to drift. The
-two facts the paragraph above had to state in prose are in the list and its test — the stalled-launch and
-duplicate sweeps run after intake, and `quiet` runs after the launch loop, because its release depends on the
-report it files in the same step. Each entry is the step of sweeps that must move together: the blocked-in-child
-sweep heads `quiet` (`quiet` skips the tickets it speaks for) and the swamp guard tails `idle-park`. The move is
-now provable without a splice — reorder a list entry, and `npm test` goes red on the pair that broke.
+`test/tick-rule-order.spec.ts` asserts the sequence a pass ran and names the pair a move broke, so there is
+no second source of truth to drift. The two facts the paragraph above had to state in prose are in the list
+and its test — the stalled-launch and duplicate sweeps run after intake, and `quiet` runs after the launch
+loop, because its release depends on the report it files in the same step. Each entry is the step of sweeps
+that must move together: the blocked-in-child sweep heads `quiet` (`quiet` skips the tickets it speaks for)
+and the swamp guard tails `idle-park`. The move is now provable without a splice — reorder a list entry, and
+`npm test` goes red on the pair that broke.
 
 ## The ready sweep (2026-11-24, agent-inbox#963)
 
