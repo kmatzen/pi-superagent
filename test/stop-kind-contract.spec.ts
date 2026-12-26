@@ -64,7 +64,7 @@ const declaredLineRefs = (): { file: string, line: number }[] => {
 }
 
 const doorPredicates = (): string[] =>
-  [...read(MODEL).matchAll(/^export (?:const|function) (\w*MandateWithdrawn\w*)/gm)].map(match => String(match[1]))
+  [...read(MODEL).matchAll(/^export (?:const|function) (\w*[Mm]andateWithdrawn\w*)/gm)].map(match => String(match[1]))
 /** Anything that reconstructs a door from the stop record is a row in the record's `door-predicates` block. */
 const declaredPredicates = (): string[] => {
   const block = /```door-predicates\n([\s\S]*?)```/.exec(read(DOC))?.[1]
