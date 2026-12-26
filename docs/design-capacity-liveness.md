@@ -56,7 +56,7 @@ starved 45 hours.
 work that is already shipped** — and the report the worker made, the only record of what it finished, is what
 gets overwritten.
 
-The code already knew the shape of the hole. `src/pi/extension.ts:303` excludes `ready` from the
+The code already knew the shape of the hole. `src/pi/extension.ts:1227-1230` excludes `ready` from the
 release-when-a-human-is-the-only-blocker rule with the comment: *"that report ends the ticket, and ending it
 needs the worker's own turn-end bookkeeping (measured: releasing on ready left the ticket unended)"*. So the
 cooperative path is load-bearing by design, and the cases above are the workers that never reach it.
@@ -73,19 +73,21 @@ What the four cost is real but smaller: a live session, a herdr tab, and a panel
 speak again, with no signal that distinguishes "waiting for a person" from "dead". What starved the queue is a
 different problem, and the doc now names it: **cap 8 against turns that run for hours, with no aging and no
 fairness among labelled asks**. Four busy workers on long builds is enough; at 04:25Z the freed slots went to
-relaunches (D2), and the queue sat, which is what the guard fixes. `executor.quiet()` (src/pi/executor.ts:302) is the only silence detector, and it *reports once per silent
+relaunches (D2), and the queue sat, which is what the guard fixes. `executor.quiet()` (src/pi/executor.ts:436) is the only silence detector, and it *reports once per silent
 stretch* — it never frees the slot it reports.
 
 Three defects follow from the same root, and each one was measured on 2026-11-10:
 
 - **D1 — parked workers are never reaped.** A settled worker keeps its session, tab, and live entry forever
   (measured: 4 parked, 5.2 to 10.7 h). It costs no slot, so it does not starve the queue; it costs tabs, memory,
-  and an honest panel. `executor.quiet()` (src/pi/executor.ts:302) is the only silence detector, and it
+  and an honest panel. `executor.quiet()` (src/pi/executor.ts:436) is the only silence detector, and it
   *reports once per silent stretch*.
-- **D2 — relaunch has no memory of the report.** `src/pi/extension.ts:310` relaunches on any `origin ===
-  'crash'` with no look at the last report's state. After the operator freed the four slots by closing the
+- **D2 — relaunch had no memory of the report.** The relaunch gate, `origin === 'crash'` at
+  `src/pi/extension.ts:1237`, fired on any crash with no look at the last report's state. After the
+  operator freed the four slots by closing the
   panes (04:25:32Z), the engine relaunched all four tickets, including the two whose workers had reported the
-  work shipped with a pull request open for review. Freed capacity went to work that was already done.
+  work shipped with a pull request open for review. Freed capacity went to work that was already done. The
+  `!saidItsPiece` test on that line is the guard the correction above shipped the same day.
 - **D3 — starvation is invisible, and unaged.** The tick publishes `running`, `parked` and `cap`, never the
   depth of labelled work waiting for a slot, and the launch order has no aging. A 45-hour wait reads as
   `running=8 cap=8`.
@@ -224,16 +226,21 @@ look at the last report (L2 in human form) before closing the panes of tickets t
 The audit that produced this document is three scripts in the operator's local scripts directory — the ticket
 census, the board/PR reconcile, and the stuck-ticket probe — and they are the scheduled check that L3 replaces.
 
-## Approved policies, not yet implemented (2026-11-10)
+## Approved policies, and what shipped from them (2026-11-10)
 
-The operator approved both of these. Nothing in the code implements them yet, so this section is the
-handoff. Measured reason: 14 of 22 open tickets sat parked on one report summary, `the worker finished its
-run without calling ticket_report`, and 5 standing asks sat 57 hours in the queue with 8 free slots.
+The operator approved both of these, and both shipped, so this section is the design record and not a
+handoff. Policy 1 is `MAX_SELF_NUDGES` (`src/pi/worker-role.ts:87`): the nudge rides the worker's inbox,
+and only the silence after it files the failure. Policy 2 is `REGRANT_CAP`
+(`src/pi/extension.ts:90`): the cap on re-grants per issue per day, with `standingAskEntitled`
+(`src/pi/extension.ts:63`) counting a re-granted ask as entitled so `starved=` keeps answering the
+question. Measured reason, as recorded on 2026-11-10: 14 of 22 open tickets sat parked on one report
+summary, `the worker finished its run without calling ticket_report`, and 5 standing asks sat 57 hours in
+the queue with 8 free slots.
 
-### 1. A silent worker gets one nudge, then the failure a person owns
+### 1. A silent worker gets one nudge, then the failure a person owns (shipped)
 
 Today `worker-role.ts` files the failure on `agent_settled` whenever no `ticket_report` landed in that run
-(`SILENT_FINISH`). New rule: the first silence writes a nudge into the worker's own inbox and files no
+(`SILENT_FINISH`). The rule: the first silence writes a nudge into the worker's own inbox and files no
 report; the second consecutive silence files the failure, which is the case a human owns.
 
 - The nudge rides the inbox as a `.json` file with `{ text, mode: 'followUp' }`. `drain()` sends it, so no
@@ -251,12 +258,13 @@ report; the second consecutive silence files the failure, which is the case a hu
   ones. A silent settle after a hand-over now logs `silentAfterHandover` and nudges nothing; a live worker
   gets `MAX_SELF_NUDGES` (2) nudges, then `selfNudgeExhausted` with the count, then the failure once.
 
-### 2. A worker that ends its turn re-earns the launch, with a cap
+### 2. A worker that ends its turn re-earns the launch, with a cap (shipped)
 
 *(Written when labels carried the grant; they are deleted, and the re-grant needs none.)* `agent-requested` was
 spent by the first worker, so a standing `agent-ready` ask entitled nothing after it.
-New rule: when a worker for an ask ends, the ask gets one fresh grant, and the cap is small (two per issue
-per day). The queue sweep in `extension.ts` then starts it.
+The rule: when a worker for an ask ends, the ask gets one fresh grant, and the cap is small —
+`REGRANT_CAP` (`src/pi/extension.ts:90`), two per issue per day, widened per deployment by
+`PI_SUPERAGENT_REGRANT_CAP`. The queue sweep in `extension.ts` then starts it.
 
 - The cap must be a stored counter with a date, not a label count: labels are the operator's surface, and a
   label the router adds and removes is a surface that lies.
@@ -323,9 +331,9 @@ that: "if someone is working on an issue, then fine. But if no one is, then the 
 - **An ended thread is eligible again**, through the same gate as a never-ticketed issue: past the cursor, in scope,
   not `waiting-on-human`, no live ticket, no mandate withdrawn, and no wake still ahead of it (`wakePending` keeps
   that skip, and `schedulesWake` is what keeps the appointment alive across the end).
-- **Bounded at two re-arms per issue per day** (`SWEEP_REARM_BOUND`, `src/core/intake.ts:80-80`, counter key
-  `router:sweep:rearm`, `src/pi/extension.ts:129-129`), so a hard issue cannot loop a worker into a slot every pass. Past
-  the bound the pass reports the `rearmExhausted` reason (`src/core/intake.ts:231-231`), which shows up in the
+- **Bounded at two re-arms per issue per day** (`SWEEP_REARM_BOUND`, `src/core/intake.ts:93`, counter key
+  `router:sweep:rearm`, `src/pi/extension.ts:153`), so a hard issue cannot loop a worker into a slot every pass. Past
+  the bound the pass reports the `rearmExhausted` reason (`src/core/intake.ts:312`), which shows up in the
   `sweep.passed` histogram beside the other reasons. The bound is per day, so the issue moves again tomorrow.
 - **It spends its own counter, not the day's one ask** (`router:sweep`), so re-arming an ended thread does not eat
   another issue's one ask of the day. Its trigger id carries the attempt (`sweep:<thread>:<day>:rearm:<n>`) because
@@ -340,12 +348,12 @@ does not close; every sweep step leaves the poll variables alone, so C1-C6 carry
 
 The panel says so: `swept` joins the load line (issues the sweep asked the judge about today), and a ticket opened
 by a swept ask shows `swept` in its `wonSlot` column, which is the answer to "why is this running?". The engine log
-says the other half: a pass that emits nothing (`skipped` at `src/core/intake.ts:63-63`, `SweepResult` at `src/core/intake.ts:58-72`) writes
+says the other half: a pass that emits nothing (`skipped` at `src/core/intake.ts:76`, `SweepResult` at `src/core/intake.ts:71-85`) writes
 `sweep.passed` with its reason and the issues it went by counted per reason in first-met order (agent-inbox#1084),
 next to the day's re-arm tallies, `rearmed=` (re-arms spent today) and `rearmExhausted=` (issues past the
-`SWEEP_REARM_BOUND`, `src/core/intake.ts:80-80`, so the lane stopped putting them back in the lane). Both are read from
-the day's counter row by `sweepPassFields` (`src/pi/extension.ts:155-158`), because a pass that re-arms returns
-`swept` (`src/core/intake.ts:256-256`) and writes `sweep.emitted` instead — so a pass line that names no re-arm says the
+`SWEEP_REARM_BOUND`, `src/core/intake.ts:93`, so the lane stopped putting them back in the lane). Both are read from
+the day's counter row by `sweepPassFields` (`src/pi/extension.ts:179-183`), because a pass that re-arms returns
+`swept` (`src/core/intake.ts:354`) and writes `sweep.emitted` instead — so a pass line that names no re-arm says the
 lane re-armed nothing today either, which is what separates a re-armed issue from one that never had a ticket
 (agent-inbox#1459).
 

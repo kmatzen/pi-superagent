@@ -36,11 +36,11 @@ of the other.
 | # | Rule | Where | What it mixes | What it cost |
 | --- | --- | --- | --- | --- |
 | 1 | A `ready` report ends the ask only once the delivery closed | `src/core/tickets.ts:84-95` (`followsDone`), `:399` (`unfinished`) | the ask's completion gated on a pull request's merge | the 2 tickets in the table above sit in that limbo, and the panel calls them ready |
-| 2 | A `ready` report frees the worker | `src/pi/extension.ts:314` with `awaitsAHuman` at `:295` | a worker's lifetime keyed on a pull request being open | pull request #37 (2026-11-09) |
+| 2 | A `ready` report frees the worker | `src/pi/extension.ts:1284` with `awaitsAHuman` at `:1230` | a worker's lifetime keyed on a pull request being open | pull request #37 (2026-11-09) |
 | 3 | The silence sweep frees the worker | `src/pi/extension.ts:~805` | the same fact, a second copy, because the sweep files its report through the domain | 6 tickets held finished workers until the copy existed (#40) |
 | 4 | A person's reply resurrects the ask only when its own pull request closed | `src/pi/extension.ts:456-457` | a person's ability to reopen work gated on the delivery | "nobody is answering my comment" (2026-11-10, issue #350) |
-| 5 | Absence from the open set stops the ask | `src/pi/extension.ts:754-761`, `openThreads` | open issues and open pull requests in one set, and absence read as closed | #350's ticket stopped at 00:12:11 while its issue sat open; the reply at 00:21:59 reached a stopped ticket, which takes no comment by design |
-| 6 | A closed pull request ends the ask | `src/pi/pulls.ts:241` → `closed()` → the core's end | the delivery ending the ask, outcome `merged`/`closed` | 73 tickets, and `follows.own`/`follows.closed` existing at all |
+| 5 | Absence from the open set stops the ask | `src/pi/extension.ts:2389-2392`, `openThreads` | open issues and open pull requests in one set, and absence read as closed | #350's ticket stopped at 00:12:11 while its issue sat open; the reply at 00:21:59 reached a stopped ticket, which takes no comment by design |
+| 6 | A closed pull request ends the ask | `src/pi/pulls.ts:447` → `closed()` → the core's end | the delivery ending the ask, outcome `merged`/`closed` | 73 tickets, and `follows.own`/`follows.closed` existing at all |
 | 7 | A pull request cannot be an ask | `src/pi/extension.ts:413` (`trigger.source === 'pull'`) | review speech on a delivery cannot create work | a reviewer must open a second issue to ask for a change |
 
 The identity is shared too: `threadKey` (`src/core/model.ts:12`) is `github:#350` for an issue and
