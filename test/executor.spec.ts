@@ -26,8 +26,7 @@ interface Call { fn: string; args: unknown[] }
 function fixture(extra: { maxConcurrent?: number; slotPollMs?: number; launchBlocked?: () => boolean; follow?: (t: Ticket, urls: readonly string[]) => readonly string[];
                           reportDropped?: (fields: Record<string, unknown>) => void;
                           stillWanted?: (t: Ticket, a: Assignment) => Ticket | undefined;
-                          priorityOf?: (t: Ticket) => boolean;
-                          laneWon?: (t: Ticket, a: Assignment, lane: 'priority' | 'queue') => void } = {},
+                          laneWon?: (t: Ticket, a: Assignment, lane: 'queue') => void } = {},
                  fail: { launch?: string; report?: string } = {},
                  launcher?: (input: { ticket: Ticket; report: Reporter }) => WorkerSession | Promise<WorkerSession>) {
   const calls: Call[] = []
@@ -202,52 +201,26 @@ describe('PiExecutor', () => {
     expect(f.sessions).toHaveLength(2)
   })
 
-  it('a priority:high launch wins the free slot ahead of the queued work that arrived first', async () => {
-    // inbox#660: the operator labels an ask urgent and it takes the next slot; age is the tie-break, not the rule.
+  it('the queue starts in board order, and a label takes no slot ahead of the work queued before it', async () => {
+    // The retired design ranked a `priority:high` label above the queue, so the next slot went to
+    // whoever labelled last. The operator ruling of 2026-12-21 — a human labelling task must not
+    // decide who works — retires the lane. `Ticket` carries no label field, so a label cannot reach
+    // this file at all: the queue's only input is the order the board put the work in.
     const lanes: string[] = []
-    const f = fixture({ maxConcurrent: 1, slotPollMs: 5, priorityOf: t => t.id === 'T3',
+    const f = fixture({ maxConcurrent: 1, slotPollMs: 5,
                         laneWon: (t, _a, lane) => lanes.push(`${t.id}:${lane}`) })
     f.executor.start(ticket({ id: 'T1' }), assignment('A1'))
     await f.executor.idle()
     f.executor.start(ticket({ id: 'T2' }), assignment('A2'))
     f.executor.start(ticket({ id: 'T3' }), assignment('A3'))
     f.executor.stop(ticket({ id: 'T1' }), assignment('A1'), 'done')
-    // `idle()` waits for the whole queue, and the queue is behind a running worker: watch the starts instead.
+    // `idle()` waits for the whole queue, and the queue is behind a running worker: watch the starts.
     await new Promise(resolve => setTimeout(resolve, 30))
-    expect(f.calls_of('assignmentStarted').map(c => c.args[1])).toEqual(['A1', 'A3'])
-    f.executor.stop(ticket({ id: 'T3' }), assignment('A3'), 'done')
-    await f.executor.idle()
-    expect(f.calls_of('assignmentStarted').map(c => c.args[1])).toEqual(['A1', 'A3', 'A2'])
-    expect(lanes).toEqual(['T1:queue', 'T3:priority', 'T2:queue'])
-  })
-
-  it('one priority launch per tick: the second labelled thread waits behind the plain queue', async () => {
-    const f = fixture({ maxConcurrent: 1, slotPollMs: 5, priorityOf: t => t.id === 'T2' || t.id === 'T3' })
-    f.executor.start(ticket({ id: 'T1' }), assignment('A1'))
-    await f.executor.idle()
-    f.executor.start(ticket({ id: 'T2' }), assignment('A2'))
-    f.executor.start(ticket({ id: 'T3' }), assignment('A3'))
-    f.executor.start(ticket({ id: 'T4' }), assignment('A4'))
-    f.executor.stop(ticket({ id: 'T1' }), assignment('A1'), 'done')
-    await new Promise(resolve => setTimeout(resolve, 30))
-    expect(f.calls_of('assignmentStarted').map(c => c.args[1])).toEqual(['A1', 'A2'])
+    expect(f.calls_of('assignmentStarted').map(c => c.args[1]), 'the queue in its own order, with nothing to rank it').toEqual(['A1', 'A2'])
     f.executor.stop(ticket({ id: 'T2' }), assignment('A2'), 'done')
-    await new Promise(resolve => setTimeout(resolve, 30))
-    expect(f.calls_of('assignmentStarted').map(c => c.args[1]), 'the lane is spent, so T4 goes first').toEqual(['A1', 'A2', 'A4'])
-    f.executor.stop(ticket({ id: 'T4' }), assignment('A4'), 'done')
     await f.executor.idle()
-    // T2 took the lane; the lane's budget is spent, so the queue keeps its order and T3 waits its turn.
-    expect(f.calls_of('assignmentStarted').map(c => c.args[1])).toEqual(['A1', 'A2', 'A4', 'A3'])
-  })
-
-  it('the priority lane ranks the queue and never opens a slot', async () => {
-    const f = fixture({ maxConcurrent: 1, slotPollMs: 5, priorityOf: () => true })
-    f.executor.start(ticket({ id: 'T1' }), assignment('A1'))
-    await f.executor.idle()
-    f.executor.start(ticket({ id: 'T2' }), assignment('A2'))
-    await new Promise(resolve => setTimeout(resolve, 30))
-    expect(f.sessions).toHaveLength(1)
-    expect(f.executor.running).toBe(1)
+    expect(f.calls_of('assignmentStarted').map(c => c.args[1])).toEqual(['A1', 'A2', 'A3'])
+    expect(lanes, 'there is one lane, and every start is reported on it').toEqual(['T1:queue', 'T2:queue', 'T3:queue'])
   })
 
   it('a nearly full disk holds new launches, leaves running workers alone, and the queue starts once it clears', async () => {
