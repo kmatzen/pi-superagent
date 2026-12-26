@@ -1,6 +1,7 @@
 /** The superagent inside a worker's own pi: report tool, guard, and a file bridge to the router in another process. */
 import { ghCall } from './gh-api.ts'
 import { issuePage, makeJudge, MAX_JUDGE_REFUSALS, piJudge, reportReviewer, type JudgeVerdict } from './report-judge.ts'
+import { contractGates } from './intake-contract.ts'
 import {appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync} from 'node:fs'
 import { basename, join } from 'node:path'
 import { reportTool, type AsyncReportTool } from './report-tool.ts'
@@ -182,12 +183,21 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   // source. The three facts are read from GitHub, and the report is held while they are read: the tool_call hook
   // is synchronous, so this is the report judge's shape, and the worker is told to call again in a moment.
   let mergeRead: { key: string; settled: boolean; problems: EvidenceProblem[]; failed: boolean } | undefined
+  const ticketContract = { gates: [] as string[], read: false }
+  const contractGates = async (): Promise<string[]> => {
+    if (!ticketContract.read) {
+      ticketContract.read = true
+      ticketContract.gates = await issueContractGates().catch(() => [])
+    }
+    return ticketContract.gates
+  }
   const mergeGate = (state: string, pullRequests: readonly string[]): { block?: string } => {
     if (state !== 'ready' || env.PI_SUPERAGENT_MERGE_SURFACE !== 'true' || !pullRequests.length) return {}
     const key = pullRequests.join(',')
     if (!mergeRead || mergeRead.key !== key) {
       mergeRead = { key, settled: false, problems: [], failed: false }
-      mergeSurfaceProblems(pullRequests, pullEvidence.read).then(
+      void contractGates()
+      mergeSurfaceProblems(pullRequests, pullEvidence.read, ticketContract.gates).then(
         problems => { if (mergeRead?.key === key) { mergeRead.problems = problems; mergeRead.settled = true } },
         error => {
           // A gate whose own read failed must not read as "the merge is proven", and must not pass the claim:
@@ -224,6 +234,9 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   const gh = deps.gh ?? ghCall(tokenFile ? { tokenFile } : {})
   const judgeGh = tokenFile || deps.gh ? gh : undefined
   const issue = env.PI_SUPERAGENT_ISSUE ? Number(env.PI_SUPERAGENT_ISSUE) : undefined
+  const issueContractGates = async (): Promise<string[]> => issue && judgeGh
+    ? contractGates((await issuePage(env.PI_SUPERAGENT_HOME_REPO ?? '', issue, judgeGh)).body)
+    : []
   const ghJson = async (args: string[]): Promise<unknown> => JSON.parse(await gh(args) || 'null')
   // The merge surface, read from GitHub (agent-inbox#1430): the test line the fleet's own order puts in the pull
   // request body, the checks at the head GitHub graded, and the arming the API reports back. Every one is a read,

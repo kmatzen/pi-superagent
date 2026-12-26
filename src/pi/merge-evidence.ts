@@ -17,6 +17,7 @@
  */
 import { spawn } from 'node:child_process'
 import { parsePull } from './pulls.ts'
+import { contractGateProblems } from './intake-contract.ts'
 import type { AsyncReportTool } from './report-tool.ts'
 
 /** One pull request, as GitHub answers for it. Every field is a read; nothing is the worker's word. */
@@ -205,6 +206,7 @@ export const MERGE_SURFACE_UNREADABLE = (pullRequests: string): string =>
 export async function mergeSurfaceProblems(
   pullRequests: readonly string[],
   read: PullEvidenceReader,
+  contractGates: readonly string[] = [],
 ): Promise<EvidenceProblem[]> {
   const problems: EvidenceProblem[] = []
   for (const url of pullRequests) {
@@ -212,6 +214,15 @@ export async function mergeSurfaceProblems(
     if (!ref) continue // report-tool.ts refuses a URL the router cannot follow; that refusal owns the wording
     const problem = evidenceProblems(await read(ref.repo, ref.number), url)
     if (problem) problems.push(problem)
+  }
+  const ungated = await contractGateProblems(contractGates, pullRequests, read)
+  if (ungated.length) {
+    problems.push({
+      url: pullRequests.join(', '),
+      missing: [`the ticket's intake contract names ${ungated.length} gate(s) these links carry no receipt for: `
+        + ungated.map(g => `\`${g}\``).join(', ')
+        + ' — add one line per gate to a pull request body: `Gate receipt: <gate> | <command> -> <last output line>`'],
+    })
   }
   return problems
 }
