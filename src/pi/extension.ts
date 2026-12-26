@@ -35,6 +35,7 @@ import { reportTool, type ReportOrigin } from './report-tool.ts'
 import { chainRebaseLockTool } from './stack-tool.ts'
 import { LINKS_KEY, RebaseLocks, wakeStackAbove } from './stack.ts'
 import { pullEndText, receiptText, type PullReport, type ReportedRun } from './receipts.ts'
+import { declaredTargetRepo, targetRepoBrief, type TargetRepo } from './target-repo.ts'
 import { archivePatch, isPublished, isSaved, publishThenArchive, type PatchFailure, type SavedPatch } from './patch-archive.ts'
 import { isListed } from './authors.ts'
 import { workerRole } from './worker-role.ts'
@@ -1871,13 +1872,25 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   const modes = new Map<string, PullMode>()
   // The pair the preflight verified as pushable: the launch and the brief must hand over that pair, not the board's.
   const works = new Map<string, WorkCredential>()
+  // The declaration is read off the row the poll already fetched, so it costs no second read (#1929).
+  const declaredRepo = (ticket: Ticket): TargetRepo => {
+    const number = Number((ticket.channels[0]?.address as { issue?: string } | undefined)?.issue ?? '')
+    const row = Number.isInteger(number) && number > 0 ? openBoard.find(i => i.issue === number) : undefined
+    return declaredTargetRepo({
+      labels: row?.labels ?? [], labelDescriptions: row?.labelDescriptions ?? {},
+      texts: [row?.title, row?.body, ticket.title, ticket.mandate?.scope],
+    })
+  }
+  const targets = new Map<string, TargetRepo>()
   const preflight = async (ticket: Ticket): Promise<string | undefined> => {
-    const repo = targetRepo(ticket)
+    const board = targetRepo(ticket)
     if (cfg.blockedCommands?.includes('gh')) return undefined
-    const named = namedRepos([ticket.title, ticket.mandate?.scope]).filter(r => r !== repo)
-    // The channel is the ask board and the ticket's own text names the code, so probe that pair as well; a name GitHub
-    // does not know (prose, a path) is no candidate, and only a repository the rules cover moves the credential.
-    const work = selectWorkCredential(repo, named, tokenRules, cfg.workerTokenFile)
+    const target = declaredRepo(ticket)
+    targets.set(ticket.id, target)
+    const named = namedRepos([ticket.title, ticket.mandate?.scope]).filter(r => r !== board)
+    // A declared repository outranks a name the preflight scraped out of prose, and only a covered repo moves a credential.
+    const work = selectWorkCredential(board, target.repo ? [target.repo, ...named.filter(r => r !== target.repo?.toLowerCase())] : named,
+      tokenRules, cfg.workerTokenFile)
     const access = await probeAccess(work.repo ?? '', work.file)
     const checked: PushAccess[] = [access]
     for (const candidate of named) {
@@ -1890,8 +1903,12 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     if (mode) modes.set(ticket.id, mode)
     // A ticket-named credential moves only on GitHub's word that it can push; a read-only mapping stays patch-and-receipt.
     if (access.push === true) works.set(ticket.id, work)
+    // `repo=` answers with the ticket's declaration, never the board's name: a fact-shaped wrong answer is what starved #1917.
     log.line('info', 'worker.preflight', {
-      ticket: ticket.id, repo: work.repo ?? null, mode: mode ?? 'unchanged',
+      ticket: ticket.id, repo: target.repo ?? 'UNDECLARED',
+      ...(target.by ? { declaredBy: target.by } : {}),
+      ...(target.repo ? {} : { labels: target.labels, ...(target.rejected ? { rejected: target.rejected } : {}) }),
+      board, mode: mode ?? 'unchanged',
       repos: checked.map(c => `${c.repo}:${c.verdict}`),
       credential: work.file ? work.file.split('/').pop() ?? null : null, detail: access.detail.slice(0, 200),
     })
@@ -1936,6 +1953,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
             ...(paidGrant?.ok ? { PI_SUPERAGENT_PAID_GRANT: paidGrant.grant.id, PI_SUPERAGENT_WORKER_SESSION: assignment.id } : {}),
             // The board's repository, whose issues only the router closes: the worker role refuses a closing keyword for one.
             ...(cfg.githubRepo ? { PI_SUPERAGENT_HOME_REPO: cfg.githubRepo } : {}),
+            // Set only when the ticket DECLARED a repo, so no tool can print the board's name as if the ticket said it (#1929).
+            ...(targets.get(ticket.id)?.repo ? { PI_SUPERAGENT_TARGET_REPO: targets.get(ticket.id)!.repo } : {}),
             // The judge reads the ticket's own page, so it needs the number the router already knows. A
             // number scraped from the mandate text can belong to another ticket the mandate quotes.
             ...((channel?.address as { issue?: string } | undefined)?.issue && channel?.source === 'github'
@@ -2042,8 +2061,9 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       // The mandate scope, the title, the person's words, the last worker's notes and its failure summary all
       // ride out here, so the whole rendered brief is armored in one place: idempotent, so the engine's own
       // prose (which carries no control tokens) passes through untouched (agent-inbox#1085).
+      const target = targets.get(ticket.id) ?? declaredRepo(ticket)
       const full = (head: string): string => escapeControlTokens(head + pulls + words)
-      if (!issue || !repo) return full(brief)
+      if (!issue || !repo) return full(`${brief}\n${targetRepoBrief(target)}`)
       // A comment the worker posts itself carries no reply footer, so the router would read it as the
       // operator asking again on this thread.
       const clone = cfg.watchRepoIsAsks
@@ -2052,7 +2072,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
           + 'and if it names none, report blocked and say what you need. '
         : ''
       return full(`${brief}\nThe request is GitHub issue ${repo}#${issue}: read it with \`gh issue view ${issue} --repo ${repo} --comments\`. `
-        + clone + 'Do not comment on the issue yourself; ticket_report is how your result reaches it.')
+        + clone + 'Do not comment on the issue yourself; ticket_report is how your result reaches it.'
+        + `\n\n${targetRepoBrief(target, repo)}`)
     },
     renderInput,
     reported,

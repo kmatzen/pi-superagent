@@ -106,6 +106,19 @@ describe('ghApi', () => {
     ])
   })
 
+  it('carries a label\'s description on the row it came with, because the target repo can be spelled there once', async () => {
+    const gh = fakeGh('[]', JSON.stringify([{
+      number: 7, title: 'Rank the priced pool', body: 'x', user: { login: 'octocat' }, author_association: 'OWNER',
+      created_at: '2026-11-05T09:00:00Z', updated_at: '2026-11-05T10:00:00Z',
+      labels: [{ name: 'agent-ready' }, { name: 'video-lab', description: 'Work lives in acme/video-lab' }],
+    }]))
+    expect(await ghApi({ repo: 'o/r', bin: gh.bin, followed: () => [] }).issues('open')).toEqual([
+      { issue: 7, title: 'Rank the priced pool', body: 'x', author: 'octocat', association: 'OWNER',
+        createdAt: '2026-11-05T09:00:00Z', updatedAt: '2026-11-05T10:00:00Z', labels: ['agent-ready', 'video-lab'],
+        labelDescriptions: { 'video-lab': 'Work lives in acme/video-lab' } },
+    ])
+  })
+
   it('reads the issue body for the judge, and leaves pull requests out', async () => {
     const gh = fakeGh('[]', JSON.stringify([
       { number: 3, title: 'DO: x', body: 'the details', labels: [], user: { login: 'octocat' }, created_at: '2026-11-05T09:00:00Z', updated_at: '2026-11-05T10:00:00Z' },

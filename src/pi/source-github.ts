@@ -23,12 +23,9 @@ export interface IssueState {
   association: string
   createdAt: string
   updatedAt: string
-  /**
-   * Labels as GitHub spells them, carried and read by nothing: a label is a human act, and no launch may wait
-   * on one (operator ruling 2026-12-21, docs/design-triage-not-labels.md, superseding the gate pi-superagent#269
-   * shipped). `test/label-inert.spec.ts` is what keeps the field inert.
-   */
+  /** Inert for intake (ruling 2026-12-21, docs/design-triage-not-labels.md, `test/label-inert.spec.ts`); read only by the target-repo declaration, src/pi/target-repo.ts (#1929). */
   labels?: string[]
+  labelDescriptions?: Record<string, string>
 }
 
 type WonSlot = 'unanswered' | 'oldest-starved' | 'swept'

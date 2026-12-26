@@ -886,7 +886,10 @@ describe('the router extension', () => {
       .toMatchObject({ PI_SUPERAGENT_WORKER_TOKEN_FILE: personal })
     expect(JSON.stringify(h.envs[0]), 'and the token value is nowhere in the tab environment').not.toContain('ghp_personal')
     const trail = readFileSync(join(f.dir, 'engine.log'), 'utf8')
-    expect(trail, 'the check and the handover name the same pair').toMatch(/repo=kmatzen\/pi-superagent/)
+    // #1929 changed `repo=`'s meaning: a repository named in prose is a credential candidate, no longer a target.
+    expect(trail, 'nothing was declared, so nothing is claimed').toMatch(/repo=UNDECLARED/)
+    expect(trail, 'the prose-named repository is probed and named as a candidate, with its verdict')
+      .toMatch(/repos=\["kmatzen\/pi-superagent:push"\]/)
     expect(trail).toMatch(/credential=kmatzen-token/)
     expect(trail).toMatch(/mode=pull-request/)
   })
@@ -913,6 +916,104 @@ describe('the router extension', () => {
     expect(readFileSync(join(f.dir, 'engine.log'), 'utf8'), 'the mode is the one that says a person pushes')
       .toMatch(/mode=patch-and-receipt/)
   })
+
+  // agent-inbox#1929: `repo=` answered with the issues board for every ticket, so a worker read a guess as a fact.
+  it('hands the worker the repository the ticket declared, and prints it as the preflight read it', async () => {
+    const h = memoryHerdr()
+    const dir = tmp()
+    const board = join(dir, 'github-token')
+    const study = join(dir, 'acme-token')
+    writeFileSync(board, 'ghp_board\n')
+    writeFileSync(study, 'ghp_acme\n')
+    const bin = join(dir, 'gh')
+    writeFileSync(bin, [
+      '#!/bin/bash',
+      'for a in "$@"; do case "$a" in repos/*) repo="${a#repos/}";; esac; done',
+      'if [ "$repo" = "acme/widget-lab" ] && [ "$GH_TOKEN" = "ghp_acme" ]; then echo true; else echo false; fi',
+      ''].join('\n'))
+    chmodSync(bin, 0o755)
+    const f = fixture(true, undefined, undefined, h.herdr,
+      { workerTokenFile: board, workerTokenMap: `acme/*=${study} o/*=${board}`, ghBin: bin })
+    f.addComment('1917', 'octocat', 'the optimizer admits a cell twice, so the run spends the budget on a dead row')
+    // The label is the declaration, and the poll's listing is where the router reads a label (#1929).
+    f.feed.issues[0]!.labels = ['video-control-lab', 'repo:acme/widget-lab']
+    await f.running.tick()
+    await settle()
+    f.decide('accept', 'freeze the objective before the acquisition gate')
+    await until(() => h.envs.length === 1)
+    // The trail is awaited, not assumed: under a loaded file the read can land before the tick that wrote it.
+    await until(() => readFileSync(join(f.dir, 'engine.log'), 'utf8').includes('worker.preflight'), 10_000)
+    const trail = readFileSync(join(f.dir, 'engine.log'), 'utf8')
+    expect(trail, 'the declared repository, and the carrier that said it').toMatch(/repo=acme\/widget-lab declaredBy=repo-label/)
+    expect(trail, 'the board, named as the board, never in the target\'s place').toMatch(/\bboard=o\/r\b/)
+    expect(h.envs[0]).toMatchObject({ PI_SUPERAGENT_WORKER_TOKEN_FILE: study })
+    expect(h.envs[0], 'the declaration rides to the worker').toMatchObject({ PI_SUPERAGENT_TARGET_REPO: 'acme/widget-lab' })
+  }, 20_000)
+
+  it('prints UNDECLARED with the labels it saw for a ticket that declares none, and never the issues board', async () => {
+    const h = memoryHerdr()
+    const dir = tmp()
+    const board = join(dir, 'github-token')
+    writeFileSync(board, 'ghp_board\n')
+    const bin = join(dir, 'gh')
+    writeFileSync(bin, '#!/bin/bash\necho false\n')
+    chmodSync(bin, 0o755)
+    const f = fixture(true, undefined, undefined, h.herdr, { ghBin: bin, workerTokenFile: board })
+    f.addComment('1904', 'octocat', '3 tests are red on trunk and CI is green, so the lane is a coin flip')
+    f.feed.issues[0]!.labels = ['agent-ready']
+    await f.running.tick()
+    await settle()
+    f.decide('accept', 'make the three red tests green')
+    await until(() => h.envs.length === 1)
+    const trail = readFileSync(join(f.dir, 'engine.log'), 'utf8')
+    expect(trail, 'the absence is the answer, and it prints as an absence').toMatch(/repo=UNDECLARED/)
+    expect(trail, 'the labels the read saw ride beside the absence').toMatch(/labels=\["agent-ready"\]/)
+    expect(trail, 'the board is named as the board, beside the absence').toMatch(/\bboard=o\/r\b/)
+    expect(trail.match(/repo=\S+/g) ?? [], 'the issues board is never a target').not.toContain('repo=o/r')
+    expect(h.envs[0], 'no declaration, so no target repository reaches the worker environment')
+      .not.toHaveProperty('PI_SUPERAGENT_TARGET_REPO')
+  }, 20_000)
+
+  it('tells a worker with no declared repository what GitHub said, and that the board is the tree NOT to work in', async () => {
+    const dir = tmp()
+    const board = join(dir, 'github-token')
+    writeFileSync(board, 'ghp_board\n')
+    const bin = join(dir, 'gh')
+    writeFileSync(bin, '#!/bin/bash\necho true\n')
+    chmodSync(bin, 0o755)
+    const f = fixture(true, undefined, undefined, undefined, { ghBin: bin, workerTokenFile: board })
+    f.addComment('1904', 'octocat', '3 tests are red on trunk and CI is green, so the lane is a coin flip')
+    f.feed.issues[0]!.labels = ['agent-ready']
+    await f.running.tick()
+    await settle()
+    f.decide('accept', 'make the three red tests green')
+    // Captured inside the poll: a worker's brief is readable only while that worker is live.
+    let brief = ''
+    await until(() => { brief = f.workers[0]?.prompts[0] ?? ''; return brief.includes('Target repo:') }, 10_000)
+    expect(brief).toContain("Target repo: UNDECLARED \u2014 this ticket declares no target repository. GitHub's labels on it are: agent-ready.")
+    expect(brief, 'the board is named only as the tree NOT to work in').toContain('The issues board o/r is NOT the answer')
+    expect(brief, 'the way to fix it for the next run is in the worker\'s hand').toContain('Target repo: <owner>/<name>')
+  }, 20_000)
+
+  it('sends a worker that declares its repository straight to the clone, with no search for the tree', async () => {
+    const dir = tmp()
+    const board = join(dir, 'github-token')
+    writeFileSync(board, 'ghp_board\n')
+    const bin = join(dir, 'gh')
+    writeFileSync(bin, '#!/bin/bash\necho true\n')
+    chmodSync(bin, 0o755)
+    const f = fixture(true, undefined, undefined, undefined, { ghBin: bin, workerTokenFile: board })
+    f.addComment('1912', 'octocat', 'the epoch a stamp carries is anchored to the round, not the surrogate')
+    f.feed.issues[0]!.body = 'Target repo: acme/widget-lab\n\nRound-anchored stamps drift when the surrogate moves.'
+    await f.running.tick()
+    await settle()
+    f.decide('accept', 'anchor the epoch to the surrogate')
+    await until(() => f.workers.length === 1)
+    const brief = f.workers[0]!.prompts[0]!
+    expect(brief).toContain('Target repo: acme/widget-lab — declared on this ticket in its own text.')
+    expect(brief).toContain('git clone https://github.com/acme/widget-lab.git')
+    await until(() => readFileSync(join(f.dir, 'engine.log'), 'utf8').includes('declaredBy=body-field'), 10_000)
+  }, 20_000)
 
   it('the claims ledger the deployment names reaches every worker, and none is named when it names none', async () => {
     const h = memoryHerdr()
