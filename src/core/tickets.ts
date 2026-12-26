@@ -1,7 +1,7 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { endedByItsPulls, latestAssignment, latestReport, liveTicket, mandateWithdrawn, readUntil, runningAssignment, settled, threadKey, waitsForPerson, waitsForTrigger } from './model.ts'
+import { endedByItsPulls, latestAssignment, latestReport, liveTicket, mandateWithdrawn, readUntil, runningAssignment, settled, stopBy, stopDoor, threadKey, waitsForPerson, waitsForTrigger } from './model.ts'
 import type { Assignment, ChannelRef, ClosedEnd, Evaluation, Follow, Mandate, MandateBasis, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome, TicketStopKind,
   Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
@@ -197,14 +197,15 @@ export class Tickets extends EnginePart {
   /**
    * Stops a ticket, ending any active assignments. `kind` says whose act it was: `operator` is a person's
    * (panel, CLI) and `loop`/`conversation` are the router's, recorded `by: 'router'` — one field for whose
-   * act, one for what the act meant. `conversation` does not withdraw the Mandate (see `mandateWithdrawn`).
+   * act, one for what the act meant. The end records the door that act leaves (`ended.door`, see `stopDoor`), so
+   * a consumer asks the door and never names a kind (`conversation` is the one act that withdraws nothing).
    * @throws UserError when the ticket is unknown, or has already ended: a stop of an ended ticket would
    *   record nothing and withdraw no mandate, so the caller is told instead of left with a lever that moved
    *   nowhere (the panel answers 409 with this message).
    */
   stop(ticketId: string, reason?: string, kind: TicketStopKind = 'operator'): Ticket {
     if (!liveTicket(this.require(ticketId))) throw new UserError('ticketEnded')
-    const by: TicketEndBy = kind === 'operator' ? 'human' : 'router'
+    const by: TicketEndBy = stopBy(kind)
     this.end(ticketId, by, 'stopped', this.now(), reason, kind)
     return this.require(ticketId)
   }
@@ -464,7 +465,8 @@ export class Tickets extends EnginePart {
     const left = this.untaken(ticket, ticket.inputs.flatMap(input => input.kind === 'trigger'
       && (!readBefore(input, until) || ticket.undelivered.includes(input.id)) ? [input.id] : []))
     // An end dated earlier, such as a PR's merge, does not move the ticket's last change back.
-    ticket.ended = { at, by, outcome, ...why, ...(kind ? { kind } : {}) }; ticket.undelivered = []; ticket.updatedAt = this.now()
+    // The stop's door is derived here, at the one write site, so a reader of the door never reads a kind.
+    ticket.ended = { at, by, outcome, ...why, ...(kind ? { kind, door: stopDoor(kind) } : {}) }; ticket.undelivered = []; ticket.updatedAt = this.now()
     delete ticket.attention; delete ticket.delivery
     // The Assignments the end stops end with it; the ticket's end says why.
     for (const assignment of stopping) { assignment.state = 'ended'; assignment.endedAt = at }
