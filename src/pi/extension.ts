@@ -2344,7 +2344,10 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     const rulesRan: TickRuleName[] = []
     for (const rule of TICK_RULES) {
       rulesRan.push(rule.name)
-      await rule.run(pass)
+      const ran = rule.run(pass)
+      // Await only what is async: a sync rule behind `await` yields the pass once per rule, which the inline
+      // bodies never did — with six yields per pass one judge session became two (agent-inbox#2034).
+      if (ran instanceof Promise) await ran
     }
     outbox.flush()
     // The disk floor is checked every beat, and swept only when breached: the startup pass only runs at startup.
