@@ -23,7 +23,7 @@ import { IssueCloser } from './issue-closer.ts'
 import { PiExecutor } from './executor.ts'
 import { renderCandidateFor, SessionAssessor, type SessionPilot } from './assessor.ts'
 import { openJudge, type Judge } from './judge.ts'
-import { openLog } from './log.ts'
+import { openLog, type EngineLog } from './log.ts'
 import { armRouterSignals } from './signal-guard.ts'
 import { openWorkerView } from './worker-view.ts'
 import { herdrCli, type Herdr } from './herdr.ts'
@@ -1611,7 +1611,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   }
   // Marks telling each (ticket, pull request) pair that its pull request is unreadable, so a restart says it once.
   const BLIND_KEY = 'pull-blind-notices'
-  const CLOSED_NOTICE_KEY = 'conversation-closed-notices'
+
   const follower = new PullFollower({
     home, api: pullApi,
     openThreads: () => github?.openThreads(), positions: repos.kv,
@@ -2297,11 +2297,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     const enter = (name: string): void => { if (mine === generation) enterStage(name) }
     const callsAtStart = ghCalls
     let pollMs = 0
-    let reconcileMs = 0
-    let evaluateMs = 0
     let drainMs = 0
     let drain = { settled: true, pending: 0 }
-    let pulls: ReconcileReport = { due: 0, read: 0, deferred: 0, atOnce: 0 }
     // The startup sweep, the takeover of surviving workers, and the orphan retire all live behind this one
     // await, and every pass waits on it: named as a stage so a router that never gets past it says so (#303).
     enter('recovery')
@@ -2334,249 +2331,20 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       if (pollFailures) { pollFailures = 0; sourceHealth = null; publishHealth() }
       pollMs = Date.now() - pollAt
     }
-    for (const trigger of triggers) engine.receive(trigger)
-    fireWakes()
-    // One worker per thread: the sweep runs after intake so it sees the ticket the poll just opened, and it
-    // stops the younger duplicate, which releases its agent, its tab and its slot like any other stop.
-    // A running assignment with no worker is the one state every worker-walking sweep cannot see, so it gets its
-    // own sweep, on the same 15-minute window as the quiet rule: long enough that a launch in flight is never
-    // swept, short enough that a corpse holds a slot for minutes, not hours.
-    for (const id of stalledTickets(repos.tickets.open(), executor.workers(), Date.now(), 15 * 60_000)) {
-      const a = repos.tickets.get(id)?.assignments.at(-1)
-      if (!a) continue
-      log.line('warn', 'assignment.stalled', { ticket: id, assignment: a.id, state: a.state, startedAt: a.startedAt })
-      releaseIfWaiting(id, a.id, 'stale')
+    // The liveness rules, in the order `TICK_RULES` states; this loop is their only call site, and the
+    // `rules=` field on the `tick` line below is the order test/tick-rule-order.spec.ts asserts.
+    const stats: TickStats = { reconcileMs: 0, evaluateMs: 0, pulls: { due: 0, read: 0, deferred: 0, atOnce: 0 } }
+    const pass: TickContext = {
+      repos, engine, executor, cfg, log, outbox, follower, tracker, github, triggers, stats,
+      childStalled: new Map(),
+      enter, bumpSweeps: () => { sweeps += 1 }, now: () => deps.now?.(),
+      fireWakes, releaseIfWaiting, sayOnThread, latestAssignmentOf, staleDispatch,
+      followConversations, pullEnded, refreshTracker, readySweep,
     }
-    for (const id of duplicateLiveTickets(repos.tickets.open(), executor.workers())) {
-      log.line('warn', 'ticket.duplicate_swept', { ticket: id })
-      try { engine.stopTicket(id, 'duplicate live ticket on the same thread; the older ticket keeps the job', 'duplicate') } catch {
-        // A ticket that refuses to stop (already ended between the scan and here) is the outcome we wanted.
-      }
-    }
-    const reconcileAt = Date.now()
-    enter('follows')
-    await followConversations()
-    // The question has to be read before the end, which clears it: the closing note is the thread's last word.
-    const asked = new Map(repos.tickets.open().filter(t => t.attention).map(t => [t.id, t.attention?.question]))
-    for (const id of engine.closeAnsweredAsks(deps.now?.())) {
-      pullEnded(id, asked.get(id))
-      refreshTracker(id)
-      log.line('info', 'ticket.ask_moot', { ticket: id, outcome: repos.tickets.get(id)?.ended?.outcome })
-    }
-    enter('reconcile')
-    try {
-      pulls = await follower.reconcile(repos.tickets.open())
-    } catch (error) {
-      // The rest of the pass still runs: judgements, launches and replies must not wait on one pull request.
-      log.line('error', 'pull.reconcile_failed', { error: String(error).slice(0, 200) })
-    }
-    reconcileMs = Date.now() - reconcileAt
-    for (const open of repos.tickets.open()) if ((open.follows?.length ?? 0) > 1) void tracker.refresh(open)
-    // The conversation a ticket lives in can end on GitHub: a merge closes the issue it names, and
-    // closing without merging is a person saying no. Either way the ticket stops and says so, unless it
-    // follows its own pull request, whose close ends it (above).
-    const openThreads = github?.openThreads()
-    enter('conversations')
-    if (openThreads) {
-      // One closed conversation says it ONCE. A thread can carry more than one ticket — a re-dispatch leaves the
-      // first row bound to the same issue — and this notice was keyed per ticket, so measured 2026-11-09 the board
-      // read "Stopped: this conversation closed on GitHub" twice within 46 ms and a third time 30 s later: three
-      // sentences for one fact. Every ticket is still stopped; only the speech is keyed by the thread, which is the
-      // thing that closed. A router post is speech on a thread, and speech is what recruits a session (#309).
-      const closedSaid = repos.kv.get<Record<string, string>>(CLOSED_NOTICE_KEY) ?? {}
-      const saidAt = deps.now ? deps.now() : new Date().toISOString()
-      let closedSpoke = false
-      for (const ticket of repos.tickets.open()) {
-        const channel = ticket.channels[0]
-        if (!channel || channel.source !== 'github' || !channel.thread.startsWith('#')) continue
-        if (openThreads.has(channel.thread)) {
-          // Open again, so its next close is a new fact: drop the mark, rather than let a 30-day window be the
-          // reason a reopened issue that closes a second time is silent about it.
-          if (closedSaid[channel.thread]) { delete closedSaid[channel.thread]; closedSpoke = true }
-          continue
-        }
-        // A merge closes the issue it names: the ticket ends with its pull request once the work finishes, not as a stop.
-        if (ticket.follows?.some(f => f.own && f.closed)) continue
-        // Absence from the open list is the hint; GitHub's answer on this issue is the fact. Measured
-        // 2026-11-09: a thread missing from the list stopped a live ticket whose issue was open all along, and
-        // the stopped ticket then took no comment, so a person's reply reached nothing.
-        const state = github?.issueState ? await github.issueState(Number(channel.thread.slice(1))) : 'closed'
-        if (state !== 'closed') {
-          if (state === 'unknown') log.line('warn', 'conversation.state_unknown', { ticket: ticket.id, thread: channel.thread })
-          continue
-        }
-        try {
-          engine.stopTicket(ticket.id, 'the conversation closed on GitHub', 'conversation')
-          const said = Boolean(closedSaid[channel.thread])
-          if (!said) {
-            closedSaid[channel.thread] = saidAt
-            closedSpoke = true
-            outbox.send({
-              // The outbox is idempotent by id, and a reopened conversation resumes the SAME ticket, so an id keyed
-              // by the ticket would make the second close of a thread undeliverable. The pass's stamp is the event.
-              id: `closed:${channel.thread}:${saidAt}`,
-              channel,
-              kind: 'notice', ticketId: ticket.id,
-              text: 'Stopped: this conversation closed on GitHub. Reopen it, or comment on it, and the work resumes.',
-            })
-          }
-          log.line('info', 'ticket.conversation_closed', { ticket: ticket.id, thread: channel.thread, said })
-        } catch {
-          // A stop raced with this poll; the ticket is already ended, which is the same outcome.
-        }
-      }
-      if (closedSpoke) {
-        repos.kv.set(CLOSED_NOTICE_KEY, Object.fromEntries(Object.entries(closedSaid)
-          .filter(([, when]) => Date.parse(when) > Date.parse(saidAt) - 30 * 86_400_000)))
-      }
-    }
-    // evaluateDue runs on every pass: it is the only thing that expires a stuck eval, and gating it once left
-    // 54 stale judgements in flight forever. The judge's load is bounded by the assessor, one question at a time.
-    sweeps += 1
-    // Before `evaluateDue`, so the sweep's trigger is judged in this pass: queued behind it, it waits a whole tick.
-    enter('sweep')
-    readySweep()
-    enter('evaluate')
-    const evaluateAt = Date.now()
-    engine.evaluateDue()
-    evaluateMs = Date.now() - evaluateAt
-    enter('launch')
-    for (const ticket of repos.tickets.open()) {
-      const assignment = ticket.assignments.at(-1)
-      if (assignment && assignment.state === 'pending') {
-        if (!(await staleDispatch(ticket, 'poll'))) executor.start(ticket, assignment)
-      }
-      // The answer to a released worker is the request that starts the next one (formal/Ticket.tla R2): wake
-      // appends the fresh Assignment and the resumed marker, and the next poll launches it.
-      else if (assignment && assignment.state === 'ended' && assignment.endedReason === 'released'
-        && ticket.undelivered.length && !executor.workers().some(w => w.ticketId === ticket.id)) {
-        // Asked and not answered, delivered and not moved: the ask is still what the last receipt said it was, so
-        // this pass does not wake it, and the Inputs wait where they are.
-        if (!(await staleDispatch(ticket, 'wake'))) engine.wake(ticket.id)
-      }
-    }
-    // The other half of the conversation door. Intake attaches a person's message to a ticket the router stopped
-    // because its conversation closed, and `wake` starts a worker on it — but the loop above visits open tickets
-    // only, so the attachment had no partner: measured 2026-11-10, #350's reply at 00:21:59 became an Input on a
-    // ticket that nothing visited, and the ask died there with the label that spent it. `wake` holds the guard.
-    for (const stopped of repos.tickets.active()) {
-      if (stopped.ended?.kind !== 'conversation' || !stopped.undelivered.length) continue
-      if (executor.workers().some(w => w.ticketId === stopped.id)) continue
-      engine.wake(stopped.id)
-    }
-    // A turn silent while the worker's own tree sits on an `ssh` is blocked on a connection whose far side will
-    // never answer, not work: agent-inbox#1688 measured one `ssh` alive 3 h 32 m after its command answered.
-    const stalled = new Map(executor.blockedOnChild(cfg.workerStallMinutes ?? cfg.workerQuietMinutes ?? 15,
-      cfg.workerStallReportMinutes ?? 60).map(s => [s.ticketId, s]))
-    for (const [ticketId, run] of stalled) {
-      log.line('info', 'worker.stalled', {
-        ticket: ticketId, session: run.sessionId, child: run.child.comm, command: run.child.command,
-        childPid: run.child.pid, childAgeSeconds: run.child.ageSeconds,
-        quietSeconds: run.quietSeconds, stallReports: run.stallReports, said: run.due,
-      })
-      const assignment = latestAssignmentOf(ticketId)
-      if (!assignment || !run.due) continue
-      engine.report(ticketId, {
-        state: 'blocked',
-        summary: `the worker has been inside \`${run.child.command}\` for ${ageOf(run.child.ageSeconds)} with no output from it`,
-        question: 'reply here, or stop it on the panel; the work it launched on the far side is unaffected',
-      } as never)
-      sayOnThread(ticketId, `stall:${assignment.id}:${run.stallReports}`,
-        `Blocked: this ticket's worker has been inside \`${run.child.command}\` for ${ageOf(run.child.ageSeconds)} `
-        + 'with no output. A connection in that state has usually printed its result already and is holding a '
-        + 'pipe the far side will never close, so the command it launched runs on untouched. '
-        + 'Nothing is stopped: its session, tab and workspace are kept, and a report it files later still lands. '
-        + 'Reply here to steer it. On the panel, retry starts a fresh worker on the same workspace; stop ends the ticket for good.')
-    }
-    // Quiet for 15 minutes: a question on the panel AND on the thread, and the worker stays bound. Silence is a long
-    // command as often as a hang, and a released worker's late report is never read (2026-11-11: 6 of 10 traced
-    // releases lost one, 4 `ready`). It reached the panel only until 2026-12-09: pi-superagent#234.
-    for (const quiet of executor.quiet(cfg.workerQuietMinutes ?? 15)) {
-      const assignment = latestAssignmentOf(quiet.ticketId)
-      if (!assignment) continue
-      // `quiet()` has already spent this silent stretch, so skipping here is what stops a second comment.
-      if (stalled.has(quiet.ticketId)) continue
-      const summary = `the worker sent no event for ${Math.round(quiet.quietSeconds / 60)} minutes in ${quiet.workspace}`
-      engine.report(quiet.ticketId, {
-        state: 'blocked', summary,
-        question: 'steer it, stop it, or accept the work it has done',
-      } as never)
-      sayOnThread(quiet.ticketId, `quiet:${assignment.id}:${createHash('sha1').update(summary).digest('hex').slice(0, 12)}`,
-        `Quiet: this ticket's worker has sent no event for ${Math.round(quiet.quietSeconds / 60)} minutes in ${quiet.workspace}. `
-        + 'Nothing is stopped: its session, tab and workspace are kept, and a report it files later still lands. '
-        + 'Reply here to steer it. On the panel, retry starts a fresh worker on the same workspace; stop ends the ticket for good.')
-    }
-    // The operator's deadline, not the router's: report and let a person decide. A worker mid-legitimate
-    // work must never be terminated by a clock the router owns, so this speaks and does not kill. It speaks for a
-    // leased run too, and again every repeat window: the lease frees the lane by clearing `busy`, and a once-per-run
-    // report keyed on `busy` is the blind spot pi-superagent#234 was filed for.
-    for (const late of executor.overdue(cfg.workerDeadlineHours ?? 6, cfg.workerDeadlineRepeatMinutes ?? 60)) {
-      const assignment = latestAssignmentOf(late.ticketId)
-      if (!assignment) continue
-      // The blocked rule speaks for this run, and the deadline resumes the moment its child goes away.
-      if (stalled.has(late.ticketId)) continue
-      engine.report(late.ticketId, {
-        state: 'blocked',
-        summary: `the worker has run ${Math.round(late.ageSeconds / 3600)} hours in ${late.workspace} without finishing`,
-        question: 'accept the work, steer it, or stop it on the panel',
-      } as never)
-      sayOnThread(late.ticketId, `deadline:${assignment.id}:${late.deadlineReports}`,
-        `Overdue: this ticket's worker has run ${Math.round(late.ageSeconds / 3600)} hours in ${late.workspace} without finishing`
-        + (late.leased ? ', and its slot has been leased to the queue' : '') + '. '
-        + 'Nothing is stopped: this deadline speaks and never kills, and it repeats every '
-        + `${cfg.workerDeadlineRepeatMinutes ?? 60} minutes while the worker runs. `
-        + 'Reply here to steer it. On the panel, retry starts a fresh worker on the same workspace; stop ends the ticket for good.')
-    }
-    // Idle slot reclamation (agent-inbox#1085): a parked worker quiet past the threshold is not work in
-    // progress. Measured 2026-11-28: one sat `busy: false` for 58 minutes while 20 asks starved, and a
-    // person's `stop-ticket` freed two launches within 40 s — the slot was real and held by nothing.
-    // Releasing keeps the worktree and the ticket; the released assignment is the resume path (a message
-    // on the thread wakes a fresh worker into the same workspace), and the panel's `running` drops at once.
-    for (const idle of executor.idleParked(cfg.workerIdleParkMinutes ?? 20)) {
-      const parked = repos.tickets.get(idle.ticketId)
-      const assignment = parked?.assignments.at(-1)
-      if (!parked || !assignment) continue
-      releaseIfWaiting(idle.ticketId, assignment.id, 'idle')
-      log.line('info', 'worker.idle_parked', { ticket: idle.ticketId, assignment: assignment.id,
-        quietSeconds: idle.quietSeconds, thresholdMinutes: cfg.workerIdleParkMinutes ?? 20 })
-      const channel = parked.channels[0]
-      if (channel) outbox.send({ id: `idle:${assignment.id}`, channel, kind: 'notice', ticketId: idle.ticketId,
-        text: `Parked: this ticket's worker ran dry — ${Math.round(idle.quietSeconds / 60)} minutes with no turn. `
-          + 'Its slot is released to the queue and its tab closed; the workspace and every change in it are kept. '
-          + 'Comment here to start a fresh worker on the same workspace.' })
-    }
-    // The swamp guard (agent-inbox#1085): turns that write, test, commit and open nothing are reasoning
-    // eating a slot. Measured the same day: 17 h, 60 assistant turns, no artifact — hand-built tokenizer
-    // fixtures the mandate never asked for. Stop once, quote the last reasoning block, let a person redirect;
-    // the worktree is preserved by the release, and the streak flag makes this fire exactly once per streak.
-    for (const spin of executor.spinning(cfg.workerSpinTurns ?? 12)) {
-      const spinning = repos.tickets.get(spin.ticketId)
-      const assignment = spinning?.assignments.at(-1)
-      if (!spinning || !assignment) continue
-      releaseIfWaiting(spin.ticketId, assignment.id, 'spinning')
-      log.line('info', 'worker.spinning', { ticket: spin.ticketId, assignment: assignment.id, turns: spin.spinTurns })
-      const channel = spinning.channels[0]
-      if (channel) outbox.send({ id: `spin:${assignment.id}`, channel, kind: 'notice', ticketId: spin.ticketId,
-        text: `Stopped the worker: ${spin.spinTurns} turns in a row wrote no file, ran no test, made no commit and opened no pull request. `
-          + 'What it was reasoning about last:\n\n'
-          + (spin.reasoning ? spin.reasoning.split('\n').map(line => `> ${line}`).join('\n') : '> (it emitted no text to quote)')
-          + '\n\nThe workspace and every change in it are kept. Comment here to redirect it.' })
-    }
-    // The lease takes the slot, not the worker: a run silent this long leaves the lane, keeps its session, and
-    // reclaims the slot on its next event, so the queue drains behind a worker a person has not answered. It says so
-    // on the thread: a leased worker is the state every later watchdog rule used to go deaf to, so the person who can
-    // answer is the one who has to see it (pi-superagent#234).
-    for (const leased of executor.lease(cfg.workerLeaseMinutes ?? 20)) {
-      log.line('info', 'worker.leased', {
-        ticket: leased.ticketId, agent: leased.watch, quietMinutes: Math.round(leased.quietSeconds / 60),
-      })
-      const assignment = latestAssignmentOf(leased.ticketId)
-      if (!assignment) continue
-      sayOnThread(leased.ticketId, `lease:${assignment.id}:${leased.leases}`,
-        `Leased: this ticket's worker went quiet for ${Math.round(leased.quietSeconds / 60)} minutes mid-turn, so its worker slot `
-        + 'went back to the queue. Nothing is stopped: its session, tab, workspace and every change in it are kept, and a '
-        + 'report it files later still lands. Reply here to steer it. On the panel, retry starts a fresh worker on the '
-        + 'same workspace; stop ends the ticket for good.')
+    const rulesRan: TickRuleName[] = []
+    for (const rule of TICK_RULES) {
+      rulesRan.push(rule.name)
+      await rule.run(pass)
     }
     outbox.flush()
     // The disk floor is checked every beat, and swept only when breached: the startup pass only runs at startup.
@@ -2610,9 +2378,11 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       running: executor.running, parked: executor.parked, cap: executor.capacity,
       open: repos.tickets.open().length, ms: finished - started,
       ...starvation(), triage: lastTriage,
-      gapMs, pollMs, reconcileMs, evaluateMs, drainMs,
+      gapMs, pollMs, reconcileMs: stats.reconcileMs, evaluateMs: stats.evaluateMs, drainMs,
+      // The order this pass ran the rules in: the test asserts this line, so it asserts the real tick, not a copy of the list.
+      rules: rulesRan.join(','),
       gh: ghCalls - callsAtStart, ghTotal: ghCalls,
-      pullsDue: pulls.due, pullsRead: pulls.read, pullsDeferred: pulls.deferred, readsAtOnce: pulls.atOnce,
+      pullsDue: stats.pulls.due, pullsRead: stats.pulls.read, pullsDeferred: stats.pulls.deferred, readsAtOnce: stats.pulls.atOnce,
       launchPending: drain.pending, drained: drain.settled,
     })
     publishHealth(tickHealth('ok', { ms: finished - started }))
@@ -3974,6 +3744,371 @@ export function stalledTickets(
   }
   return out
 }
+
+/**
+ * The router tick's liveness rules, as data, in the one order their bodies allow. The order was prose in
+ * `docs/design-capacity-liveness.md`, and moving `quiet` ahead of the launch loop — a rule acting on state its
+ * prerequisite has not written, filing reports against workers the launch loop is starting and holding their
+ * slots — was a refactor every test passed (agent-inbox#2034). `tick()` iterates this list, its only call site,
+ * and publishes the names it ran as `rules=` on the pass's `tick` trail line; `test/tick-rule-order.spec.ts`
+ * asserts that sequence, so a reorder is a red `npm test` naming the pair that broke.
+ *
+ * Bodies moved out of `tick()` verbatim on `TickContext`; `ctx.enter` keeps the #303 stage labels where they
+ * were, so a wedged pass still names the stage it parked in. Two entries are a step of two sweeps, because
+ * splitting them would move work: the blocked-in-child sweep heads `quiet`, the swamp guard tails `idle-park`.
+ */
+export type TickRuleName = 'intake' | 'stalled-launch' | 'duplicate' | 'launch-loop' | 'quiet' | 'overdue' | 'idle-park' | 'lease'
+
+/** One liveness rule: the name the pass publishes, and the body that runs at that point in the pass. */
+export interface TickRule {
+  readonly name: TickRuleName
+  run(ctx: TickContext): void | Promise<void>
+}
+
+/** What one pass spent on the pull reconcile and the judge, filled in by the rules and read by its `tick` trail line. */
+export interface TickStats {
+  reconcileMs: number
+  evaluateMs: number
+  pulls: ReconcileReport
+}
+
+/** A run quiet past `workerStallMinutes` inside a child process: `quiet` finds them, `overdue` defers to them. */
+type BlockedOnChildRun = ReturnType<PiExecutor['blockedOnChild']>[number]
+
+/** Hoisted with the conversation sweep that uses it, in the launch-loop step; keyed by thread, not ticket. */
+const CLOSED_NOTICE_KEY = 'conversation-closed-notices'
+
+/** One pass as the rules see it. Built per pass: a superseded pass must write its own stage label and timings, as the inline bodies did. */
+export interface TickContext {
+  readonly repos: SqliteRepositories
+  readonly engine: Engine
+  readonly executor: PiExecutor
+  readonly cfg: RouterConfig
+  readonly log: EngineLog
+  readonly outbox: CommentOutbox
+  readonly follower: PullFollower
+  readonly tracker: PullTracker
+  readonly github: GithubSource | undefined
+  readonly triggers: readonly Trigger[]
+  readonly stats: TickStats
+  childStalled: Map<string, BlockedOnChildRun>
+  /** Name the stage this pass is parked in, for the stall report (#303). Guarded: only the pass holding it calls. */
+  enter(name: string): void
+  /** The pass counter, bumped where the ready sweep ran. */
+  bumpSweeps(): void
+  now(): string | undefined
+  fireWakes(): void
+  releaseIfWaiting(ticketId: string, assignmentId: string, state: string): void
+  sayOnThread(ticketId: string, id: string, text: string): void
+  latestAssignmentOf(ticketId: string): Assignment | undefined
+  staleDispatch(ticket: Ticket, via: string): Promise<boolean>
+  followConversations(): Promise<void>
+  pullEnded(ticketId: string, question?: string): void
+  refreshTracker(ticketId: string): void
+  readySweep(): void
+}
+
+export const TICK_RULES: readonly TickRule[] = [
+  {
+    name: 'intake',
+    // Intake first: every rule below walks the tickets this pass opened.
+    run: ctx => {
+    for (const trigger of ctx.triggers) ctx.engine.receive(trigger)
+    ctx.fireWakes()
+    },
+  },
+  {
+    name: 'stalled-launch',
+    // A running assignment with no worker is the state every worker-walking sweep cannot see, so it gets
+    // its own sweep, on the same 15-minute window as the quiet rule.
+    run: ctx => {
+    // One worker per thread: the sweep runs after intake so it sees the ticket the poll just opened, and it
+    // stops the younger duplicate, which releases its agent, its tab and its slot like any other stop.
+    // A running assignment with no worker is the one state every worker-walking sweep cannot see, so it gets its
+    // own sweep, on the same 15-minute window as the quiet rule: long enough that a launch in flight is never
+    // swept, short enough that a corpse holds a slot for minutes, not hours.
+    for (const id of stalledTickets(ctx.repos.tickets.open(), ctx.executor.workers(), Date.now(), 15 * 60_000)) {
+      const a = ctx.repos.tickets.get(id)?.assignments.at(-1)
+      if (!a) continue
+      ctx.log.line('warn', 'assignment.stalled', { ticket: id, assignment: a.id, state: a.state, startedAt: a.startedAt })
+      ctx.releaseIfWaiting(id, a.id, 'stale')
+    }
+    },
+  },
+  {
+    name: 'duplicate',
+    // One worker per thread: the sweep runs after intake so it sees the ticket the poll just opened, and it
+    // stops the younger duplicate, which releases its agent, its tab and its slot like any other stop.
+    run: ctx => {
+    for (const id of duplicateLiveTickets(ctx.repos.tickets.open(), ctx.executor.workers())) {
+      ctx.log.line('warn', 'ticket.duplicate_swept', { ticket: id })
+      try { ctx.engine.stopTicket(id, 'duplicate live ticket on the same thread; the older ticket keeps the job', 'duplicate') } catch {
+        // A ticket that refuses to stop (already ended between the scan and here) is the outcome we wanted.
+      }
+    }
+    },
+  },
+  {
+    name: 'launch-loop',
+    // The state a launch reads is refreshed before it, exactly where the tick did it: follows, answered asks,
+    // the pull reconcile, closed conversations, the ready sweep, the due judgements. Each is a precondition
+    // of a launch, and none may follow one.
+    run: async ctx => {
+    const reconcileAt = Date.now()
+    ctx.enter('follows')
+    await ctx.followConversations()
+    // The question has to be read before the end, which clears it: the closing note is the thread's last word.
+    const asked = new Map(ctx.repos.tickets.open().filter(t => t.attention).map(t => [t.id, t.attention?.question]))
+    for (const id of ctx.engine.closeAnsweredAsks(ctx.now())) {
+      ctx.pullEnded(id, asked.get(id))
+      ctx.refreshTracker(id)
+      ctx.log.line('info', 'ticket.ask_moot', { ticket: id, outcome: ctx.repos.tickets.get(id)?.ended?.outcome })
+    }
+    ctx.enter('reconcile')
+    try {
+      ctx.stats.pulls = await ctx.follower.reconcile(ctx.repos.tickets.open())
+    } catch (error) {
+      // The rest of the pass still runs: judgements, launches and replies must not wait on one pull request.
+      ctx.log.line('error', 'pull.reconcile_failed', { error: String(error).slice(0, 200) })
+    }
+    ctx.stats.reconcileMs = Date.now() - reconcileAt
+    for (const open of ctx.repos.tickets.open()) if ((open.follows?.length ?? 0) > 1) void ctx.tracker.refresh(open)
+    // The conversation a ticket lives in can end on GitHub: a merge closes the issue it names, and
+    // closing without merging is a person saying no. Either way the ticket stops and says so, unless it
+    // follows its own pull request, whose close ends it (above).
+    const openThreads = ctx.github?.openThreads()
+    ctx.enter('conversations')
+    if (openThreads) {
+      // One closed conversation says it ONCE. A thread can carry more than one ticket — a re-dispatch leaves the
+      // first row bound to the same issue — and this notice was keyed per ticket, so measured 2026-11-09 the board
+      // read "Stopped: this conversation closed on GitHub" twice within 46 ms and a third time 30 s later: three
+      // sentences for one fact. Every ticket is still stopped; only the speech is keyed by the thread, which is the
+      // thing that closed. A router post is speech on a thread, and speech is what recruits a session (#309).
+      const closedSaid = ctx.repos.kv.get<Record<string, string>>(CLOSED_NOTICE_KEY) ?? {}
+      const saidAt = ctx.now() ?? new Date().toISOString()
+      let closedSpoke = false
+      for (const ticket of ctx.repos.tickets.open()) {
+        const channel = ticket.channels[0]
+        if (!channel || channel.source !== 'github' || !channel.thread.startsWith('#')) continue
+        if (openThreads.has(channel.thread)) {
+          // Open again, so its next close is a new fact: drop the mark, rather than let a 30-day window be the
+          // reason a reopened issue that closes a second time is silent about it.
+          if (closedSaid[channel.thread]) { delete closedSaid[channel.thread]; closedSpoke = true }
+          continue
+        }
+        // A merge closes the issue it names: the ticket ends with its pull request once the work finishes, not as a stop.
+        if (ticket.follows?.some(f => f.own && f.closed)) continue
+        // Absence from the open list is the hint; GitHub's answer on this issue is the fact. Measured
+        // 2026-11-09: a thread missing from the list stopped a live ticket whose issue was open all along, and
+        // the stopped ticket then took no comment, so a person's reply reached nothing.
+        const state = ctx.github?.issueState ? await ctx.github.issueState(Number(channel.thread.slice(1))) : 'closed'
+        if (state !== 'closed') {
+          if (state === 'unknown') ctx.log.line('warn', 'conversation.state_unknown', { ticket: ticket.id, thread: channel.thread })
+          continue
+        }
+        try {
+          ctx.engine.stopTicket(ticket.id, 'the conversation closed on GitHub', 'conversation')
+          const said = Boolean(closedSaid[channel.thread])
+          if (!said) {
+            closedSaid[channel.thread] = saidAt
+            closedSpoke = true
+            ctx.outbox.send({
+              // The outbox is idempotent by id, and a reopened conversation resumes the SAME ticket, so an id keyed
+              // by the ticket would make the second close of a thread undeliverable. The pass's stamp is the event.
+              id: `closed:${channel.thread}:${saidAt}`,
+              channel,
+              kind: 'notice', ticketId: ticket.id,
+              text: 'Stopped: this conversation closed on GitHub. Reopen it, or comment on it, and the work resumes.',
+            })
+          }
+          ctx.log.line('info', 'ticket.conversation_closed', { ticket: ticket.id, thread: channel.thread, said })
+        } catch {
+          // A stop raced with this poll; the ticket is already ended, which is the same outcome.
+        }
+      }
+      if (closedSpoke) {
+        ctx.repos.kv.set(CLOSED_NOTICE_KEY, Object.fromEntries(Object.entries(closedSaid)
+          .filter(([, when]) => Date.parse(when) > Date.parse(saidAt) - 30 * 86_400_000)))
+      }
+    }
+    // evaluateDue runs on every pass: it is the only thing that expires a stuck eval, and gating it once left
+    // 54 stale judgements in flight forever. The judge's load is bounded by the assessor, one question at a time.
+    ctx.bumpSweeps()
+    // Before `evaluateDue`, so the sweep's trigger is judged in this pass: queued behind it, it waits a whole tick.
+    ctx.enter('sweep')
+    ctx.readySweep()
+    ctx.enter('evaluate')
+    const evaluateAt = Date.now()
+    ctx.engine.evaluateDue()
+    ctx.stats.evaluateMs = Date.now() - evaluateAt
+    ctx.enter('launch')
+    for (const ticket of ctx.repos.tickets.open()) {
+      const assignment = ticket.assignments.at(-1)
+      if (assignment && assignment.state === 'pending') {
+        if (!(await ctx.staleDispatch(ticket, 'poll'))) ctx.executor.start(ticket, assignment)
+      }
+      // The answer to a released worker is the request that starts the next one (formal/Ticket.tla R2): wake
+      // appends the fresh Assignment and the resumed marker, and the next poll launches it.
+      else if (assignment && assignment.state === 'ended' && assignment.endedReason === 'released'
+        && ticket.undelivered.length && !ctx.executor.workers().some(w => w.ticketId === ticket.id)) {
+        // Asked and not answered, delivered and not moved: the ask is still what the last receipt said it was, so
+        // this pass does not wake it, and the Inputs wait where they are.
+        if (!(await ctx.staleDispatch(ticket, 'wake'))) ctx.engine.wake(ticket.id)
+      }
+    }
+    // The other half of the conversation door. Intake attaches a person's message to a ticket the router stopped
+    // because its conversation closed, and `wake` starts a worker on it — but the loop above visits open tickets
+    // only, so the attachment had no partner: measured 2026-11-10, #350's reply at 00:21:59 became an Input on a
+    // ticket that nothing visited, and the ask died there with the label that spent it. `wake` holds the guard.
+    for (const stopped of ctx.repos.tickets.active()) {
+      if (stopped.ended?.kind !== 'conversation' || !stopped.undelivered.length) continue
+      if (ctx.executor.workers().some(w => w.ticketId === stopped.id)) continue
+      ctx.engine.wake(stopped.id)
+    }
+    },
+  },
+  {
+    name: 'quiet',
+    // Quiet runs after the launch loop, whose report it files; the blocked-in-child sweep heads the step
+    // because `quiet` skips a ticket that sweep speaks for, so the two cannot be split.
+    run: ctx => {
+    // A turn silent while the worker's own tree sits on an `ssh` is blocked on a connection whose far side will
+    // never answer, not work: agent-inbox#1688 measured one `ssh` alive 3 h 32 m after its command answered.
+    ctx.childStalled = new Map(ctx.executor.blockedOnChild(ctx.cfg.workerStallMinutes ?? ctx.cfg.workerQuietMinutes ?? 15,
+      ctx.cfg.workerStallReportMinutes ?? 60).map(s => [s.ticketId, s]))
+    for (const [ticketId, run] of ctx.childStalled) {
+      ctx.log.line('info', 'worker.stalled', {
+        ticket: ticketId, session: run.sessionId, child: run.child.comm, command: run.child.command,
+        childPid: run.child.pid, childAgeSeconds: run.child.ageSeconds,
+        quietSeconds: run.quietSeconds, stallReports: run.stallReports, said: run.due,
+      })
+      const assignment = ctx.latestAssignmentOf(ticketId)
+      if (!assignment || !run.due) continue
+      ctx.engine.report(ticketId, {
+        state: 'blocked',
+        summary: `the worker has been inside \`${run.child.command}\` for ${ageOf(run.child.ageSeconds)} with no output from it`,
+        question: 'reply here, or stop it on the panel; the work it launched on the far side is unaffected',
+      } as never)
+      ctx.sayOnThread(ticketId, `stall:${assignment.id}:${run.stallReports}`,
+        `Blocked: this ticket's worker has been inside \`${run.child.command}\` for ${ageOf(run.child.ageSeconds)} `
+        + 'with no output. A connection in that state has usually printed its result already and is holding a '
+        + 'pipe the far side will never close, so the command it launched runs on untouched. '
+        + 'Nothing is stopped: its session, tab and workspace are kept, and a report it files later still lands. '
+        + 'Reply here to steer it. On the panel, retry starts a fresh worker on the same workspace; stop ends the ticket for good.')
+    }
+    // Quiet for 15 minutes: a question on the panel AND on the thread, and the worker stays bound. Silence is a long
+    // command as often as a hang, and a released worker's late report is never read (2026-11-11: 6 of 10 traced
+    // releases lost one, 4 `ready`). It reached the panel only until 2026-12-09: pi-superagent#234.
+    for (const quiet of ctx.executor.quiet(ctx.cfg.workerQuietMinutes ?? 15)) {
+      const assignment = ctx.latestAssignmentOf(quiet.ticketId)
+      if (!assignment) continue
+      // `quiet()` has already spent this silent stretch, so skipping here is what stops a second comment.
+      if (ctx.childStalled.has(quiet.ticketId)) continue
+      const summary = `the worker sent no event for ${Math.round(quiet.quietSeconds / 60)} minutes in ${quiet.workspace}`
+      ctx.engine.report(quiet.ticketId, {
+        state: 'blocked', summary,
+        question: 'steer it, stop it, or accept the work it has done',
+      } as never)
+      ctx.sayOnThread(quiet.ticketId, `quiet:${assignment.id}:${createHash('sha1').update(summary).digest('hex').slice(0, 12)}`,
+        `Quiet: this ticket's worker has sent no event for ${Math.round(quiet.quietSeconds / 60)} minutes in ${quiet.workspace}. `
+        + 'Nothing is stopped: its session, tab and workspace are kept, and a report it files later still lands. '
+        + 'Reply here to steer it. On the panel, retry starts a fresh worker on the same workspace; stop ends the ticket for good.')
+    }
+    // The operator's deadline, not the router's: report and let a person decide. A worker mid-legitimate
+    // work must never be terminated by a clock the router owns, so this speaks and does not kill. It speaks for a
+    // leased run too, and again every repeat window: the lease frees the lane by clearing `busy`, and a once-per-run
+    // report keyed on `busy` is the blind spot pi-superagent#234 was filed for.
+    },
+  },
+  {
+    name: 'overdue',
+    // The operator’s deadline, not the router’s: it speaks and never kills, and it stays behind the
+    // blocked rule that owns the run.
+    run: ctx => {
+    for (const late of ctx.executor.overdue(ctx.cfg.workerDeadlineHours ?? 6, ctx.cfg.workerDeadlineRepeatMinutes ?? 60)) {
+      const assignment = ctx.latestAssignmentOf(late.ticketId)
+      if (!assignment) continue
+      // The blocked rule speaks for this run, and the deadline resumes the moment its child goes away.
+      if (ctx.childStalled.has(late.ticketId)) continue
+      ctx.engine.report(late.ticketId, {
+        state: 'blocked',
+        summary: `the worker has run ${Math.round(late.ageSeconds / 3600)} hours in ${late.workspace} without finishing`,
+        question: 'accept the work, steer it, or stop it on the panel',
+      } as never)
+      ctx.sayOnThread(late.ticketId, `deadline:${assignment.id}:${late.deadlineReports}`,
+        `Overdue: this ticket's worker has run ${Math.round(late.ageSeconds / 3600)} hours in ${late.workspace} without finishing`
+        + (late.leased ? ', and its slot has been leased to the queue' : '') + '. '
+        + 'Nothing is stopped: this deadline speaks and never kills, and it repeats every '
+        + `${ctx.cfg.workerDeadlineRepeatMinutes ?? 60} minutes while the worker runs. `
+        + 'Reply here to steer it. On the panel, retry starts a fresh worker on the same workspace; stop ends the ticket for good.')
+    }
+    },
+  },
+  {
+    name: 'idle-park',
+    // A parked worker quiet past the threshold is a slot held by nothing; the swamp guard shares the
+    // step, right where the tick ran it.
+    run: ctx => {
+    // Idle slot reclamation (agent-inbox#1085): a parked worker quiet past the threshold is not work in
+    // progress. Measured 2026-11-28: one sat `busy: false` for 58 minutes while 20 asks starved, and a
+    // person's `stop-ticket` freed two launches within 40 s — the slot was real and held by nothing.
+    // Releasing keeps the worktree and the ticket; the released assignment is the resume path (a message
+    // on the thread wakes a fresh worker into the same workspace), and the panel's `running` drops at once.
+    for (const idle of ctx.executor.idleParked(ctx.cfg.workerIdleParkMinutes ?? 20)) {
+      const parked = ctx.repos.tickets.get(idle.ticketId)
+      const assignment = parked?.assignments.at(-1)
+      if (!parked || !assignment) continue
+      ctx.releaseIfWaiting(idle.ticketId, assignment.id, 'idle')
+      ctx.log.line('info', 'worker.idle_parked', { ticket: idle.ticketId, assignment: assignment.id,
+        quietSeconds: idle.quietSeconds, thresholdMinutes: ctx.cfg.workerIdleParkMinutes ?? 20 })
+      const channel = parked.channels[0]
+      if (channel) ctx.outbox.send({ id: `idle:${assignment.id}`, channel, kind: 'notice', ticketId: idle.ticketId,
+        text: `Parked: this ticket's worker ran dry — ${Math.round(idle.quietSeconds / 60)} minutes with no turn. `
+          + 'Its slot is released to the queue and its tab closed; the workspace and every change in it are kept. '
+          + 'Comment here to start a fresh worker on the same workspace.' })
+    }
+    // The swamp guard (agent-inbox#1085): turns that write, test, commit and open nothing are reasoning
+    // eating a slot. Measured the same day: 17 h, 60 assistant turns, no artifact — hand-built tokenizer
+    // fixtures the mandate never asked for. Stop once, quote the last reasoning block, let a person redirect;
+    // the worktree is preserved by the release, and the streak flag makes this fire exactly once per streak.
+    for (const spin of ctx.executor.spinning(ctx.cfg.workerSpinTurns ?? 12)) {
+      const spinning = ctx.repos.tickets.get(spin.ticketId)
+      const assignment = spinning?.assignments.at(-1)
+      if (!spinning || !assignment) continue
+      ctx.releaseIfWaiting(spin.ticketId, assignment.id, 'spinning')
+      ctx.log.line('info', 'worker.spinning', { ticket: spin.ticketId, assignment: assignment.id, turns: spin.spinTurns })
+      const channel = spinning.channels[0]
+      if (channel) ctx.outbox.send({ id: `spin:${assignment.id}`, channel, kind: 'notice', ticketId: spin.ticketId,
+        text: `Stopped the worker: ${spin.spinTurns} turns in a row wrote no file, ran no test, made no commit and opened no pull request. `
+          + 'What it was reasoning about last:\n\n'
+          + (spin.reasoning ? spin.reasoning.split('\n').map(line => `> ${line}`).join('\n') : '> (it emitted no text to quote)')
+          + '\n\nThe workspace and every change in it are kept. Comment here to redirect it.' })
+    }
+    },
+  },
+  {
+    name: 'lease',
+    // Last: a leased run is the state every later watchdog used to go deaf to (pi-superagent#234).
+    run: ctx => {
+    // The lease takes the slot, not the worker: a run silent this long leaves the lane, keeps its session, and
+    // reclaims the slot on its next event, so the queue drains behind a worker a person has not answered. It says so
+    // on the thread: a leased worker is the state every later watchdog rule used to go deaf to, so the person who can
+    // answer is the one who has to see it (pi-superagent#234).
+    for (const leased of ctx.executor.lease(ctx.cfg.workerLeaseMinutes ?? 20)) {
+      ctx.log.line('info', 'worker.leased', {
+        ticket: leased.ticketId, agent: leased.watch, quietMinutes: Math.round(leased.quietSeconds / 60),
+      })
+      const assignment = ctx.latestAssignmentOf(leased.ticketId)
+      if (!assignment) continue
+      ctx.sayOnThread(leased.ticketId, `lease:${assignment.id}:${leased.leases}`,
+        `Leased: this ticket's worker went quiet for ${Math.round(leased.quietSeconds / 60)} minutes mid-turn, so its worker slot `
+        + 'went back to the queue. Nothing is stopped: its session, tab, workspace and every change in it are kept, and a '
+        + 'report it files later still lands. Reply here to steer it. On the panel, retry starts a fresh worker on the '
+        + 'same workspace; stop ends the ticket for good.')
+    }
+    },
+  },
+]
 
 /** The panel's POST secret, made once per state directory: pause and stop are writes, and localhost is not a credential. */
 export function panelToken(dataDir: string): string {
