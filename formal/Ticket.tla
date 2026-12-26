@@ -282,12 +282,15 @@ Wake(k) ==
 (* Tickets.stop (tickets.ts): end(outcome = 'stopped'); every unfinished Assignment
   ends with it. `by` is whose act it was ("human" for the panel's, "router" for the
   router's own) and `stopKind` says which: "operator" from the panel, "loop" from the
-  router's repeat guard, "conversation" from GitHub closing the thread. Only the last
-  one leaves the Wake door open (code: `mandateWithdrawn` in model.ts). *)
+  router's repeat guard, "conversation" from GitHub closing the thread, "duplicate" from
+  the router closing a second ticket on a thread an older live ticket already owns
+  (extension.ts, `stopTicket(.., 'duplicate')`). Only "conversation" leaves the Wake door
+  open (code: `mandateWithdrawn` in model.ts); a duplicate stop withdraws its ticket's
+  Mandate, and the older ticket is what the thread keeps. *)
 StopByRouter(th, k, kind) ==
   /\ tickets[k].state = "live"
   /\ th \in tickets[k].subs
-  /\ kind \in {"loop", "conversation"}
+  /\ kind \in {"loop", "conversation", "duplicate"}
   /\ tickets' = [tickets EXCEPT ![k].state = "stopped",
                              ![k].stopKind = kind,
                              ![k].asg = [i \in 1..Len(tickets[k].asg) |-> "end"]]
@@ -337,7 +340,7 @@ Next ==
   \/ \E k \in TicketIds : Retry(k)
   \/ \E k \in TicketIds : Wake(k)
   \/ \E th \in Threads, k \in TicketIds : StopByHuman(th, k)
-  \/ \E th \in Threads, k \in TicketIds, kind \in {"loop", "conversation"} : StopByRouter(th, k, kind)
+  \/ \E th \in Threads, k \in TicketIds, kind \in {"loop", "conversation", "duplicate"} : StopByRouter(th, k, kind)
   \/ \E a \in Msgs : SendAck(a)
 
 Fairness ==
@@ -357,13 +360,16 @@ TypeOK ==
   /\ batch \in SUBSET Msgs
   /\ tickets \in [TicketIds -> [state: States, asg: Seq(AsgStates), lastReport: Reports,
                                 subs: SUBSET Threads, humanIn: SUBSET Msgs,
-                                stopKind: {"none", "operator", "loop", "conversation"}]]
+                                stopKind: {"none", "operator", "loop", "conversation", "duplicate"}]]
   /\ delivered \in SUBSET Msgs /\ evalQ \in SUBSET Msgs /\ evaluating \in SUBSET Threads
   /\ ackPend \in SUBSET Msgs /\ ackSent \in SUBSET Msgs
 
-(* I1. A stop is absorbing, for the stops that withdraw the Mandate: the panel's and the
-   repeat guard's. The conversation stop is the exception the operator's notices promise —
-   GitHub closed the thread, and the person who closed it can reopen it (see `Wake`). *)
+(* I1. A stop is absorbing, for the stops that withdraw the Mandate: the panel's, the
+   repeat guard's, and the dedupe's. The conversation stop is the exception the operator's
+   notices promise — GitHub closed the thread, and the person who closed it can reopen it
+   (see `Wake`). Every kind in `TicketStopKind` is in TypeOK above and produced by a stop
+   action, so the kind this quantifies over is the kind the code records; `test/stop-kind-
+   contract.spec.ts` fails when the two sets part company. *)
 I1_StopAbsorbing == [][\A k \in TicketIds
   : tickets[k].state = "stopped" /\ tickets[k].stopKind # "conversation"
     => tickets[k].state' = "stopped"]_vars
