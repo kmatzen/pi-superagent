@@ -4553,7 +4553,7 @@ describe('Lane A: a paid ask buys one delegation, and the board sets no money', 
     const feed = ask(701, [], 'paid-model: gpt-5. Just do it.')
     await withPaidLane({ login: 'kevin@example.com', access: 'gho_seat' }, feed, async (f, h) => {
       expect(h.envs[0]!.PI_SUPERAGENT_PAID_GRANT, 'no question, no grant').toBeUndefined()
-      expect(h.envs[0]!.PI_SUPERAGENT_PAID, 'the lane is up, so the guard is the one that says no, in the tab').toBe('on')
+      expect(h.envs[0]!.PI_SUPERAGENT_PAID, 'no grant minted, so the tab is handed the off switch: the lane keys ride only with a grant (agent-inbox#2113)').toBe('off')
       const trail = readFileSync(join(f.dir, 'engine.log'), 'utf8')
       expect(trail).toMatch(/paid\.grant\.refused ticket=#701/)
       expect(trail).toMatch(/names the money and nothing to spend it on/)
