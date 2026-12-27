@@ -27,7 +27,7 @@
 #            a worker froze with `kill -STOP` read `engine: up` to every health pass for as long as it stood.
 set -uo pipefail
 
-usage() { echo "usage: superagent [--session NAME] [--state DIR] [--respect-stop] [--allow-dirty] {init OWNER/REPO|start|stop|stop-ticket ID [REASON]|abandon-pull ID THREAD [REASON]|restart|status|remedy|backup}"; }
+usage() { echo "usage: superagent [--session NAME] [--state DIR] [--respect-stop] [--allow-dirty] {init OWNER/REPO|start|stop|stop-ticket ID [REASON]|abandon-pull ID THREAD [REASON]|restart|status|remedy|backup|restore ARCHIVE_DIR}"; }
 
 # Flags come first because every path below derives from the state directory: parsed after them, --state
 # moved the router's tab but left its stop marker, its place file and its settings in the default one.
@@ -42,6 +42,10 @@ while [ $# -gt 0 ]; do
       [ "$#" -eq 2 ] && [[ "$2" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]] && [[ "${2#*/}" != "." && "${2#*/}" != ".." ]] || { usage >&2; exit 2; }
       CMD=init; INIT_REPO="$2"; shift 2 ;;
     start|stop|restart|status|remedy|backup) CMD="$1"; shift ;;
+    restore)
+      # The archive directory is required: a bare `restore` would name no source to recreate the state from.
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { usage >&2; exit 2; }
+      CMD=restore; RESTORE_DIR="$2"; shift 2 ;;
     stop-ticket)
       # Parsed with the verbs, not in the dispatch: the loop below shifts every known verb, so a verb it does
       # not know arrives here with its arguments already eaten.
@@ -200,7 +204,7 @@ worker_refusal() {
   case "$live" in ??*/) live="${live%/}" ;; esac
   [ "$STATE" = "$live" ] || return 0
   case "$CMD" in
-    start|stop|restart|remedy|status|backup|stop-ticket|abandon-pull)
+    start|stop|restart|remedy|status|backup|restore|stop-ticket|abandon-pull)
       echo "refused: a worker session does not drive the router it runs under (here: $CMD on the live state dir $STATE)." >&2
       echo "Signal only a process you started in this run — never one found by pgrep/ps, and never this router. To" >&2
       echo "work with a router of your own, make one: superagent --state \"\$TMPDIR/router-test\" <verb>" >&2
@@ -1000,16 +1004,68 @@ abandon_pull() {
   case "$out" in *'"abandoned"'*) return 0 ;; *) return 1 ;; esac
 }
 
-# One sqlite-safe copy of the engine's memory per day, kept in the state directory's archive. A box that dies
-# with the disk takes the queue, the seen set and the outbox with it; a fresh clone of the repo rebuilds the code
-# in a minute, and this file is the only copy of what the fleet was doing.
+# Daily copies of everything the state directory cannot be rebuilt without, kept in <state>/archive. A box
+# that dies with the disk takes the queue, the seen set and the outbox, and takes the spend record with
+# them: paid-ledger.jsonl is the ledger every grant, token, charge and refusal is written to, and
+# paid-delegations.jsonl carries the per-day cap counters the paid lane reads. A copy of a file being
+# appended to can hold a half line, so every copy is checked before it is kept -- pragma integrity_check
+# for the database, a non-empty file whose last line parses as JSON for a ledger -- and a copy that fails
+# is deleted, leaving the last good one. The archive lives on the disk it protects, so retention is both a
+# count (14 daily copies per artifact) and a byte cap (PI_SUPERAGENT_BACKUP_MAX_BYTES, default 2 GiB) that
+# evicts the oldest history and never today's copy.
+BACKUP_DURABLE=(tickets.db paid-ledger.jsonl paid-delegations.jsonl)
+
+# tickets.db -> "tickets db", paid-ledger.jsonl -> "paid-ledger jsonl". backup names the copy with this and
+# restore reads it back; one owner of the name is what keeps the two commands from disagreeing.
+artifact_kind() {
+  case "$1" in
+    *.db) echo "tickets db" ;;
+    *.jsonl) echo "${1%.jsonl} jsonl" ;;
+  esac
+}
+
+# A ledger copy is good only if a reader can finish reading it: non-empty, last line parses as JSON. A
+# truncated ledger answers "what did we spend" with a record nobody can read, so it is not a backup.
+ledger_ok() {
+  python3 - "$1" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], "rb") as f:
+    lines = [ln for ln in f.read().splitlines() if ln.strip()]
+try:
+    json.loads(lines[-1])
+except Exception:
+    sys.exit(1)
+sys.exit(0)
+PYEOF
+}
+
+# Integrity of a finished database file, read-only: the same check backup runs on the copy it just wrote.
+db_ok() {
+  python3 - "$1" <<'PYEOF'
+import sqlite3, sys
+try:
+    con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+    ok = con.execute("pragma integrity_check").fetchone()[0]
+except Exception:
+    ok = ""
+sys.exit(0 if ok == "ok" else 1)
+PYEOF
+}
+
 backup() {
-  local db="$STATE/tickets.db" day dest
-  [ -f "$db" ] || { echo "backup: no $db, nothing to back up"; return 0; }
-  day="$(date -u +%Y%m%d)"; dest="$STATE/archive/tickets-$day.db"
+  local day f stem ext dest rc=0 present=0
+  for f in "${BACKUP_DURABLE[@]}"; do [ -f "$STATE/$f" ] && present=1; done
+  [ "$present" = 1 ] || { echo "backup: no durable state in $STATE, nothing to back up"; return 0; }
+  day="$(date -u +%Y%m%d)"
   mkdir -p "$STATE/archive"
-  if [ -f "$dest" ]; then echo "backup: today's copy exists: $dest"; return 0; fi
-  if ! python3 - "$db" "$dest" <<'PYEOF'
+  for f in "${BACKUP_DURABLE[@]}"; do
+    [ -f "$STATE/$f" ] || continue
+    read -r stem ext <<< "$(artifact_kind "$f")"
+    dest="$STATE/archive/$stem-$day.$ext"
+    if [ -f "$dest" ]; then echo "backup: today's copy exists: $dest"; continue; fi
+    case "$ext" in
+      db)
+        if ! python3 - "$STATE/$f" "$dest" <<'PYEOF'
 import sqlite3, sys
 src, dest = sys.argv[1], sys.argv[2]
 dst = sqlite3.connect(dest)
@@ -1018,9 +1074,61 @@ ok = dst.execute("pragma integrity_check").fetchone()[0]
 dst.close()
 sys.exit(0 if ok == "ok" else 1)
 PYEOF
-  then rm -f "$dest"; echo "backup: the copy failed its integrity check, keeping only the last good one" >&2; return 1; fi
-  ls -1t "$STATE"/archive/tickets-*.db 2>/dev/null | tail -n +15 | while read -r old; do rm -f "$old"; done
-  echo "backup: wrote $dest ($(du -h "$dest" | cut -f1))"
+        then rm -f "$dest"; echo "backup: the copy of $f failed its integrity check, keeping only the last good one" >&2; rc=1; continue; fi ;;
+      *)
+        cp "$STATE/$f" "$dest"
+        if ! ledger_ok "$dest"; then rm -f "$dest"; echo "backup: the copy of $f failed its integrity check, keeping only the last good one" >&2; rc=1; continue; fi ;;
+    esac
+    echo "backup: wrote $dest ($(du -h "$dest" | cut -f1))"
+  done
+  # Retention per artifact: today plus the 13 newest dated copies of each.
+  for f in "${BACKUP_DURABLE[@]}"; do
+    read -r stem ext <<< "$(artifact_kind "$f")"
+    ls -1t "$STATE"/archive/"$stem"-*."$ext" 2>/dev/null | tail -n +15 | while read -r old; do rm -f "$old"; done
+  done
+  python3 - "$STATE/archive" "${PI_SUPERAGENT_BACKUP_MAX_BYTES:-2147483648}" "$day" <<'PYEOF'
+import os, sys
+d, cap, day = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+def total():
+    return sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(d) for f in fs)
+for p in sorted((os.path.join(dp, f) for dp, _, fs in os.walk(d) for f in fs), key=os.path.getmtime):
+    if total() <= cap:
+        break
+    if p.endswith(f"-{day}.{p.rsplit('.', 1)[-1]}"):
+        continue  # the cap evicts history, never the copy a restore needs first
+    os.remove(p)
+PYEOF
+  return "$rc"
+}
+
+# The counterpart of backup: point --state at the directory to recreate and name the archive, and the
+# newest intact copy of every artifact lands there, so the router starts on its history instead of on an
+# empty queue. An artifact the target already holds is kept, never overwritten: restore fills the holes a
+# disk loss left, it is not a deploy. A copy failing the check backup would have written it with is skipped,
+# an older one taking its place.
+restore() {
+  local dir="$1" f stem ext cand src restored=0 kept=0 missing=0
+  [ -n "$dir" ] || { echo "usage: superagent restore <archive-dir>"; return 2; }
+  [ -d "$dir" ] || { echo "restore: no archive directory $dir" >&2; return 1; }
+  mkdir -p "$STATE"
+  for f in "${BACKUP_DURABLE[@]}"; do
+    if [ -f "$STATE/$f" ]; then echo "restore: keeping the existing $STATE/$f"; kept=1; continue; fi
+    read -r stem ext <<< "$(artifact_kind "$f")"
+    src=""
+    while read -r cand; do
+      case "$ext" in
+        db) db_ok "$cand" ;;
+        *)  ledger_ok "$cand" ;;
+      esac && { src="$cand"; break; }
+    done < <(ls -1 "$dir"/"$stem"-*."$ext" 2>/dev/null | sort -r)
+    if [ -z "$src" ]; then echo "restore: no intact $stem copy in $dir" >&2; missing=1; continue; fi
+    cp "$src" "$STATE/$f"
+    echo "restore: $STATE/$f from $src"
+    restored=1
+  done
+  [ "$restored" = 1 ] || [ "$kept" = 1 ] && return 0
+  [ "$missing" = 1 ] && { echo "restore: $dir holds no copy of anything" >&2; return 1; }
+  return 0
 }
 
 case "${CMD:-status}" in
@@ -1036,5 +1144,6 @@ case "${CMD:-status}" in
   status) status ;;
   remedy) remedy ;;
   backup) backup ;;
+  restore) restore "$RESTORE_DIR" ;;
   *) usage >&2; exit 2 ;;
 esac

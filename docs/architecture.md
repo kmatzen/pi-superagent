@@ -216,7 +216,7 @@ The router stores its local state under `~/.pi/superagent`. Set `PI_SUPERAGENT_S
 | `health.json`, `setup.json`, `ready` | what `superagent status` reads |
 | `stopped` | the operator's stop marker: the health check leaves the router stopped |
 | `watchdog-restart` | when the health check last restarted the router, in epoch seconds (its cooldown; the next healthy beat deletes it) |
-| `archive/tickets-<YYYYMMDD>.db` | daily `superagent backup` copy of `tickets.db`, integrity-checked, last 14 kept |
+| `archive/<artifact>-<YYYYMMDD>.{db,jsonl}` | daily `superagent backup` copy of `tickets.db` and of the two paid ledgers (`paid-ledger.jsonl`, `paid-delegations.jsonl`), each integrity-checked, last 14 per artifact kept under the `PI_SUPERAGENT_BACKUP_MAX_BYTES` cap; `superagent restore <archive-dir>` recreates a state dir from the newest intact copies |
 | `workers/<session>/` | one directory per worker: its record, inbox, events and reports |
 | `workers/<session>/corrupt.jsonl` | a line the router could not parse, with its reason, kept as the cursor passes it |
 | `work/<ticket>/` | one workspace per ticket |

@@ -551,6 +551,64 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect(readdirSync(join(state, 'archive')).length, 'today plus the 13 newest').toBe(14)
   })
 
+  it('backup copies the paid ledgers with the same retention, and restore recreates a state dir the router starts on', async () => {
+    // agent-inbox#2118: a disk loss used to keep the queue and lose the spend record the paid lane is audited by.
+    sqlite(join(state, 'tickets.db'), 'create table t(x); insert into t values (42);')
+    const ledger = '{"grant":1,"usd":0.5}\n{"charge":2,"usd":1.25}\n'
+    writeFileSync(join(state, 'paid-ledger.jsonl'), ledger)
+    writeFileSync(join(state, 'paid-delegations.jsonl'), '{"delegation":"x","usd":2}\n')
+    expect((await run(['backup'])).status).toBe(0)
+    const day = new Date().toISOString().slice(0, 10).replace(/-/g, '')
+    expect(existsSync(join(state, 'archive', `tickets-${day}.db`)), "today's copy of the queue").toBe(true)
+    expect(readFileSync(join(state, 'archive', `paid-ledger-${day}.jsonl`), 'utf8'), "today's copy of the ledger").toBe(ledger)
+    expect(existsSync(join(state, 'archive', `paid-delegations-${day}.jsonl`)), "today's copy of the second ledger").toBe(true)
+
+    const dbBefore = readFileSync(join(state, 'tickets.db'))
+    rmSync(join(state, 'paid-ledger.jsonl'))
+    const r = await run(['restore', join(state, 'archive')])
+    expect(r.status, r.stderr).toBe(0)
+    expect(readFileSync(join(state, 'paid-ledger.jsonl'), 'utf8'), 'byte-identically from the archive').toBe(ledger)
+    expect(readFileSync(join(state, 'tickets.db'))).toEqual(dbBefore)
+
+    const fresh = join(dirname(state), 'restored-state')
+    expect((await run(['--state', fresh, 'restore', join(state, 'archive')])).status).toBe(0)
+    expect(existsSync(join(fresh, 'tickets.db')), 'a state dir the router starts on').toBe(true)
+    expect(sqlite(join(fresh, 'tickets.db'), 'select x from t').trim()).toBe('42')
+    expect(readFileSync(join(fresh, 'paid-ledger.jsonl'), 'utf8')).toBe(ledger)
+    expect(readFileSync(join(fresh, 'paid-delegations.jsonl'), 'utf8')).toBe('{"delegation":"x","usd":2}\n')
+
+    rmSync(join(state, 'archive', `paid-ledger-${day}.jsonl`))
+    for (let i = 1; i <= 15; i++) {
+      const old = join(state, 'archive', `paid-ledger-202610${String(i).padStart(2, '0')}.jsonl`)
+      writeFileSync(old, '{"x":1}\n')
+      const when = new Date(Date.parse('2026-10-01T00:00:00Z') + i * 86_400_000)
+      utimesSync(old, when, when)
+    }
+    await run(['backup'])
+    expect(readdirSync(join(state, 'archive')).filter(f => f.startsWith('paid-ledger-')).length, 'today plus the 13 newest').toBe(14)
+    const capped = await run(['backup'], { PI_SUPERAGENT_BACKUP_MAX_BYTES: '500' })
+    expect(capped.status, capped.stderr).toBe(0)
+    const left = readdirSync(join(state, 'archive'))
+    expect(left, 'the cap evicts the old copies').not.toContain('paid-ledger-20261001.jsonl')
+    expect(left, 'and never today\'s copy').toContain(`paid-ledger-${day}.jsonl`)
+  })
+
+  it('backup refuses a ledger whose last line is not JSON, and restore skips to the newest copy that passes', async () => {
+    const day = new Date().toISOString().slice(0, 10).replace(/-/g, '')
+    writeFileSync(join(state, 'paid-ledger.jsonl'), '{"grant":1}\nthis line is not json\n')
+    const r = await run(['backup'])
+    expect(r.status, 'a half-written ledger is not a backup').not.toBe(0)
+    expect(existsSync(join(state, 'archive', `paid-ledger-${day}.jsonl`)), 'the bad copy is not kept').toBe(false)
+
+    const seed = join(dirname(state), 'seed-archive')
+    mkdirSync(seed, { recursive: true })
+    writeFileSync(join(seed, 'paid-ledger-20261001.jsonl'), '{"usd":1}\n')
+    writeFileSync(join(seed, 'paid-ledger-20261002.jsonl'), '{"usd":2}\ntruncat\n')
+    const fresh = join(dirname(state), 'restored-state')
+    expect((await run(['--state', fresh, 'restore', seed])).status).toBe(0)
+    expect(readFileSync(join(fresh, 'paid-ledger.jsonl'), 'utf8'), 'the truncated copy is skipped, not restored').toBe('{"usd":1}\n')
+  })
+
   it('the stall restart is rate limited, so a fault a restart cannot fix cannot restart the router forever', restartCase, async () => {
     await started()
     const stalled = '{"runtime":{"state":"ready"},"tick":{"state":"error","stage":"poll"}}'
