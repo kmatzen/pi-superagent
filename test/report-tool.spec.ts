@@ -1,5 +1,14 @@
-import { describe, expect, it } from 'vitest'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { describe, afterAll, expect, it } from 'vitest'
 import { reportTool, type ReportOutcome, type Reporter } from '../src/pi/report-tool.ts'
+import { liveChildrenOf } from '../src/pi/worker-stall.ts'
+
+/** Poll a condition the way the stall specs do: procfs visibility of a just-spawned child is not instant. */
+const untilOk = async (ok: () => boolean, ms = 3000) => {
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise(resolve => setTimeout(resolve, 25))) if (ok()) return true
+  return ok()
+}
 
 /** What the worker's tool call answers, for a reporter whose verdict is `outcome`. */
 const answer = (outcome: ReportOutcome | void): string => {
@@ -148,4 +157,54 @@ describe('a ready report that delivers a path on the box (agent-inbox#1504)', ()
       state: 'blocked', question: 'Who pushes it?', summary: `Committed on ${WORK}. Someone with rights must push the branch.`,
     }).isError, 'naming the missing grant is exactly the report this change asks for').toBeUndefined()
   })
+})
+
+// agent-inbox#2037: `ready` frees the slot, so a process the run left running must not outlive it (git 715ca8f: one `ssh` lived 3 h 32 m).
+describe('a ready report gated on the processes this run left alive (agent-inbox#2037)', () => {
+  const linux = process.platform === 'linux'
+  const children: ChildProcess[] = []
+  afterAll(() => { for (const c of children) c.kill('SIGKILL') })
+
+  /** A real child, so the probe runs against procfs exactly as it does inside a worker. */
+  const spawnChild = (): ChildProcess => {
+    const child = spawn('sleep', ['120'], { stdio: 'ignore' })
+    children.push(child)
+    return child
+  }
+
+  it.skipIf(!linux)('refuses a ready report while a child this run started is alive, and files no report', async (ctx) => {
+    const child = spawnChild()
+    const visible = await untilOk(() => {
+      try { return existsSync(`/proc/${String(child.pid)}/stat`) && existsSync(`/proc/${String(process.pid)}/stat`) } catch { return false }
+    })
+    if (!visible) ctx.skip(`this runner's procfs shows no spawned child (pid ${String(child.pid)})`)
+    const filed: string[] = []
+    const tool = reportTool(state => { filed.push(state); return 'recorded' }, { liveChild: () => liveChildrenOf([child.pid], process.pid, 0) })
+
+    const verdict = tool.execute('r1', { state: 'ready', summary: 'The fix is merged.' })
+    expect(verdict.isError, 'the #1688 shape: result in, ssh alive, slot freed').toBe(true)
+    expect(verdict.content[0]!.text, 'the worker is told which process to stop').toContain(String(child.pid))
+    expect(verdict.content[0]!.text).toContain('sleep')
+    expect(verdict.content[0]!.text, 'the second exit is written into the refusal').toContain('wakeInMinutes')
+    expect(filed, 'the refusal files nothing, so the worker can fix it and re-report').toEqual([])
+
+    // `waiting` stays open on purpose: a worker parked behind a live child must not be pushed to kill it.
+    expect(tool.execute('r2', { state: 'waiting', wakeInMinutes: 30, summary: 'The build runs.' }).isError).toBeUndefined()
+    expect(filed).toEqual(['waiting'])
+
+    child.kill('SIGKILL')
+    const gone = await untilOk(() => !existsSync(`/proc/${String(child.pid)}/stat`), 5000)
+    expect(gone, 'the fixture child left the process table').toBe(true)
+    expect(tool.execute('r3', { state: 'ready', summary: 'The fix is merged.' }).isError).toBeUndefined()
+    expect(filed).toEqual(['waiting', 'ready'])
+  }, 30000)
+
+  it.skipIf(!linux)('forgives a live child younger than the grace window, so a finishing turn is not refused', async (ctx) => {
+    const child = spawnChild()
+    const visible = await untilOk(() => existsSync(`/proc/${String(child.pid)}/stat`))
+    if (!visible) ctx.skip(`this runner's procfs shows no spawned child (pid ${String(child.pid)})`)
+    // The fixture child is seconds old; 3600 is the grace, and the probe's window is what a test pins.
+    expect(liveChildrenOf([child.pid], process.pid, 3600), 'a child being closed by the turn is not a leak').toBeUndefined()
+    child.kill('SIGKILL')
+  }, 30000)
 })
