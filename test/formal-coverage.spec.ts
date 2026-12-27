@@ -32,7 +32,7 @@ const numberValue = (word: string) => NUMBER_WORDS[word.toLowerCase()] ?? Number
 const countClaims = (file: string) =>
   [...readFileSync(join(ROOT, file), 'utf8')
     .matchAll(/\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|\d{1,3})\b(?:[ \t]+[A-Za-z0-9_+-]+){0,2}[ \t]+models\b/gi)]
-    .map((m) => ({ claim: m[0], value: numberValue(m[1]) }))
+    .map((m) => ({ claim: m[0], value: numberValue(m[1] ?? "") }))
 
 const DOCS = ['README.md', 'formal/README.md', 'docs/formal-verification.md']
 
