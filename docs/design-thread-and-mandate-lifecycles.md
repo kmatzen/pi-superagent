@@ -18,11 +18,11 @@ or stopped. Those are two facts with two deciders, and `Tickets.stop()` writes o
 | Field | Written by | What it means |
 | --- | --- | --- |
 | `ended.outcome` | `Tickets.end` (`src/core/tickets.ts:457`) | how the ticket ended: `completed`, `merged`, `closed`, `dropped`, `stopped` |
-| `ended.by` | `stop()` / `end()` | **whose act** it was — `human`, `router`, `executor` (`src/core/model.ts:300`) |
-| `ended.kind` | `stop()` | **which act** it was — `operator` (the panel), `loop` (the repeat guard), `conversation` (GitHub closed the thread) (`src/core/model.ts:311`) |
+| `ended.by` | `stop()` / `end()` | **whose act** it was — `human`, `router`, `executor` (`src/core/model.ts:324`) |
+| `ended.kind` | `stop()` | **which act** it was — `operator` (the panel), `loop` (the repeat guard), `conversation` (GitHub closed the thread) (`src/core/model.ts:334`) |
 
 Nothing in the record says "the mandate stands, the thread is shut". `mandateWithdrawn`
-(`src/core/model.ts:370`) reconstructs it:
+(`src/core/model.ts:387`) reconstructs it:
 
 ```ts
 ticket.ended?.outcome === 'stopped' && ticket.ended.kind !== 'conversation'
@@ -30,8 +30,8 @@ ticket.ended?.outcome === 'stopped' && ticket.ended.kind !== 'conversation'
 
 That one line is the whole exception: the `conversation` stop ended the *conduit*, so it withdrew nothing, and
 the person who closed the issue is the one who reopens it. Every door — intake's resume, `wake`, `attachable`,
-`recall`, `parkedWaiting`, the owner rule, the sweep — reads that reconstruction. `docs/architecture.md:215`
-lists it as a guarantee, and `formal/Ticket.tla:368` (I1) proves it.
+`recall`, `parkedWaiting`, the owner rule, the sweep — reads that reconstruction. The guarantee is
+`mandateWithdrawn`'s row in `docs/architecture.md:233`, and `I1_StopAbsorbing` (`formal/Ticket.tla:368`) proves it.
 
 ## Current behaviour, as measured
 
@@ -40,17 +40,17 @@ it was, and every door reads one predicate") set out to achieve:
 
 | Reader | Site |
 | --- | --- |
-| intake's resume rule | `src/core/intake.ts:117` |
-| the ready sweep's pass reason | `src/core/intake.ts:178` |
-| `attachable` | `src/core/tickets.ts:153` |
-| `wake` | `src/core/tickets.ts:335` |
+| `resumes` (intake's resume rule) | `src/core/intake.ts:194` |
+| `skipped` (the ready sweep's pass reason) | `src/core/intake.ts:76` |
+| `attachable` | `src/core/tickets.ts:145` |
+| `wake` | `src/core/tickets.ts:327` |
 | `recall` (a timer's own wake-up) | `src/core/tickets.ts:362` |
 | `followupOwners` (who decides a message) | `src/core/model.ts:100` |
-| `parkedWaiting` | `src/core/model.ts:429` |
+| `parkedWaiting` | `src/core/model.ts:447` |
 
 Four of the eight places that decide a door name the kind directly instead of calling it. The router's own loop
-over stopped tickets reads the record — `src/pi/extension.ts:1940`, `stopped.ended?.kind !== 'conversation'` —
-and the formal model names it in three guards (`formal/Ticket.tla:78`, `:272`, `:368`) plus three kind sets
+over stopped tickets reads the record — `src/pi/extension.ts:2085`, `stopped.ended?.kind !== 'conversation'` —
+and the formal model names it in three guards (`stopKind` at `formal/Ticket.tla:78`, `:272`, `:368`) plus three kind sets
 (`:290`, `:340`, `:360`). The
 tests are parametric tables that take a new kind as a row
 (`test/core-engine.spec.ts:728`, `:771`, `:783`; `test/sqlite-engine.spec.ts:1672`, `:1681`).
@@ -62,7 +62,7 @@ The shape of the record was paid for three times before it settled:
 - **2026-11-10** — a thread's close recorded a *person's* stop, so the person who reopened the issue and
   replied met a refusal on all three doors; `#350`'s reply at 00:21:59 became an Input on a ticket nothing
   visited, and the ask died there with the label that spent it. That is the operator's
-  "nobody is answering my comment" report (`test/core-engine.spec.ts:725-727`, `src/pi/extension.ts:1936-1938`).
+  "nobody is answering my comment" report (`test/core-engine.spec.ts:725-727`, the `human` gate at `src/pi/extension.ts:1835`).
 - **2026-11-11** — the audit: `by: 'human'` recorded the router's acts, so every reader of the field had to
   know it lied (#108); `attachable()` kept the pre-door rule after intake and `wake` had learned it (#109).
   Both fixed in `ce4f639`.
@@ -73,16 +73,16 @@ Not a defect. The cost of encoding two lifecycles in one record, in the three pl
 
 1. **The door is a comparison, not data.** "Which stops have doors" lives in a `kind !== 'conversation'`
    test at five sites — two in code, three in the model. A second resumable kind is five guard edits, and one
-   of the two code sites sits outside `core`, where the "one predicate is every door" comment in
-   `src/core/model.ts:365` does not reach. Counted today: `src/core/model.ts:371`, `src/pi/extension.ts:1940`,
-   `formal/Ticket.tla:78`, `:272`, `:368`.
-2. **One expression still encodes both axes.** `intake.ts:117` is
+   of the two code sites sits outside `core`, where `mandateWithdrawn` (`src/core/model.ts:387`) does not
+   reach. Counted today: `mandateWithdrawn` (`src/core/model.ts:388`), the router's own comparison of
+   `stopped.ended?.kind` (`src/pi/extension.ts:2463`), and the model's guards at `stopKind` (`formal/Ticket.tla:78`, `:272`, `:368`).
+2. **One expression still encodes both axes.** `resumes` at `src/core/intake.ts:194` is
    `trigger.human && !!ticket && !mandateWithdrawn(ticket) && !followed`: whose speech (thread), a ticket
    exists (index), the mandate stands (mandate), the thread is not context-only (thread). It is shorter than
    the four-term boolean #110 recorded, and it still interleaves the two axes.
 3. **Consumers that read the record instead of the predicate recur.** `attachable()` was the first (#109,
-   fixed); `src/pi/extension.ts:1940` is the second, and it is alive today — it works, and it is the class,
-   not the bug. Two of them in the three weeks since the door landed.
+   fixed); the router's `stopped.ended?.kind` at `src/pi/extension.ts:2463` is the second, and it is alive
+   today — it works, and it is the class, not the bug. Two of them in the three weeks since the door landed.
 
 ## The proposed rule, when this is taken up
 
@@ -116,8 +116,9 @@ router, three model guards) and three more enumerate the kinds; seven readers go
 ## The one risk
 
 **The door is a safety property, and the fail-closed direction is "no door".**
-`docs/architecture.md:215` promises a person's stop is final, and stops recorded before `kind` existed carry
-no kind and read as withdrawn (`src/core/model.ts:367`) — deliberately, with no migration. A `door` field
+`docs/architecture.md:233`'s `mandateWithdrawn` row promises a person's stop is final, and stops recorded before
+`kind` existed carry no kind and read as withdrawn by `mandateWithdrawn` (`src/core/model.ts:388`) — deliberately,
+with no migration. A `door` field
 derived the wrong way, or defaulted on read, re-opens a stop a person made final: a withdrawn mandate starts
 answering comments and intake starts a worker on work someone stopped. So the derivation must keep the closed
 reading as the default, and the change must keep the assertions that already prove the *refusals* —
