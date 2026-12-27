@@ -18,3 +18,7 @@ export { declineMessage, declineNoticeId, declineText, isDecline, ownerOnThread 
 export { Graph } from './graph.ts'
 export { Locks, lockKey, fenceKey, type LockLease, type LockStore } from './lock.ts'
 export { key } from './ids.ts'
+export { classifySpend, decideSpend, approvalRequest, envelopeView, setEnvelope, appendSpendRecord,
+  readSpendLedger, spendLedgerPath, SpendGuardViolation,
+  type SpendClass, type SpendRequest, type SpendVerdict, type AskReason, type EnvelopeView,
+  type SpendLedgerRecord } from './spend-guard.ts'
