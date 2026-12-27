@@ -181,7 +181,7 @@ describe('a ready report gated on the processes this run left alive (agent-inbox
     } catch { return -1 }
   }
   const procfsAnswers = async (pid: number): Promise<boolean> =>
-    untilOk(() => starttime(pid) > 0 && starttime(process.pid) > 0)
+    untilOk(() => starttime(pid) > 0 && starttime(pid) !== starttime(process.pid))
 
   it.skipIf(!linux)('refuses a ready report while a child this run started is alive, and files no report', async (ctx) => {
     const { child, pid } = spawnChild()

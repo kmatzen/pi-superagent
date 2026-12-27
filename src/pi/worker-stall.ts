@@ -12,6 +12,7 @@ export interface WorkerProcess {
   comm: string
   command: string
   ageSeconds: number
+  startTicks: number
 }
 
 /** These are the commands whose read can block forever on a connection that died with no FIN. */
@@ -92,17 +93,17 @@ export function networkChildrenOf (pids: readonly number[], minAgeSeconds: numbe
   return stalledNetworkChild(procs, minAgeSeconds)
 }
 
-/** The processes of `pids` that outlived the work that opened them: older than `minAgeSeconds` and younger than `rootPid` — scope members predating the report are the lane's, not the run's. */
+/** The processes of `pids` that outlived the work that opened them: older than `minAgeSeconds` and started after `rootPid` — scope members predating the report are the lane's, not the run's. */
 export function liveChildrenOf (pids: readonly number[], rootPid: number, minAgeSeconds: number, paths: StallProbePaths = {}): NetworkChild | undefined {
   const proc = paths.proc ?? '/proc'
   const root = procInfo(rootPid, proc, paths.clockTicks)
   if (!root) return undefined
-  // Whole-second ages: a child born in `rootPid`'s own tick reads its age and goes with the boundary — the grace window forgives that.
+  // Attribution compares start ticks to start ticks: a procfs answering the field in non-100 Hz units (the CI runner) clamps every whole-second age to 0 and collapses age order to 0 < 0.
   const hits = pids
     .filter(pid => pid !== rootPid)
     .map(pid => procInfo(pid, proc, paths.clockTicks))
     .filter((p): p is WorkerProcess => p !== undefined)
-    .filter(p => p.ageSeconds >= minAgeSeconds && p.ageSeconds < root.ageSeconds)
+    .filter(p => p.ageSeconds >= minAgeSeconds && p.startTicks > root.startTicks)
   if (hits.length === 0) return undefined
   const oldest = hits.reduce((a, b) => (b.ageSeconds > a.ageSeconds ? b : a))
   return { pid: oldest.pid, comm: oldest.comm, command: named(oldest), ageSeconds: oldest.ageSeconds }
@@ -153,7 +154,7 @@ function procInfo (pid: number, proc: string, clockTicks?: number): WorkerProces
     const uptime = Number(readFileSync(join(proc, 'uptime'), 'utf8').split(' ')[0])
     if (!Number.isFinite(uptime)) return undefined
     const hz = clockTicks ?? CLOCK_TICKS
-    return { pid, comm, command: command || comm, ageSeconds: Math.max(0, Math.round(uptime - ticks / hz)) }
+    return { pid, comm, command: command || comm, ageSeconds: Math.max(0, Math.round(uptime - ticks / hz)), startTicks: ticks }
   } catch {
     return undefined
   }
