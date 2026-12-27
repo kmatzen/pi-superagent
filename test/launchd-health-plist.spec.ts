@@ -106,14 +106,14 @@ describe('superagent launchd check / install', () => {
     expect(r.status, say(r)).toBe(1)
     expect(say(r)).toContain(`cd ${home}/git/pi-superagent && ./scripts/superagent status`) // the installed spelling
     expect(say(r)).toContain('superagent --respect-stop remedy') // the shipped spelling
-  })
+  }, 30000) // Its own budget: one spawn of scripts/superagent is 90 ms idle, 2.5 s under a full-suite run (measured 2026-12-27), and the 5 s default loses it at the box's core count.
 
   it('names a box with no job installed, and points at the command that fixes it', () => {
     const home = tmp()
     const r = run(home, ['launchd', 'check'])
     expect(r.status, say(r)).toBe(1)
     expect(say(r)).toContain('launchd install')
-  })
+  }, 30000) // Same budget as its neighbours: every case here spawns the script.
 
   it('install renders with HOME, boots out the stale job before it bootstraps, and check is clean after', () => {
     const home = tmp()
@@ -131,7 +131,7 @@ describe('superagent launchd check / install', () => {
     const after = run(home, ['launchd', 'check'])
     expect(after.status, say(after)).toBe(0)
     expect(say(after)).toContain(installed(home)) // the clean answer prints the rendered path
-  })
+  }, 30000) // Two spawns (install, then check) inside the 5 s default: timed out at 6.6 s under a full-file run (2026-12-27).
 
   it('compares the job launchctl has loaded, not only the file on disk', () => {
     const home = tmp()
@@ -141,7 +141,7 @@ describe('superagent launchd check / install', () => {
     expect(r.status, say(r)).toBe(1)
     expect(say(r)).toContain('cd /Users/dev/git/pi-superagent && ./scripts/superagent status')
     expect(say(r)).toContain('superagent --respect-stop remedy')
-  })
+  }, 30000) // Three spawns (install, check with a fake loaded job) inside the 5 s default: timed out at 5.4 s under a full-file run (2026-12-27).
 
   it('refuses a loaded job that runs no remedy, even with no checkout path involved', () => {
     const home = tmp()
@@ -150,5 +150,5 @@ describe('superagent launchd check / install', () => {
     expect(r.status, say(r)).toBe(1)
     expect(say(r)).toContain('/usr/local/bin/superagent status')
     expect(say(r)).toContain('--respect-stop remedy')
-  })
+  }, 30000) // Two spawns inside the 5 s default: timed out at 5.6 s under a full-file run (2026-12-27).
 })
