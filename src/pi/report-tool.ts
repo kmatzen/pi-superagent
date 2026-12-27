@@ -1,5 +1,5 @@
 import { parsePull } from './pulls.ts'
-import { REPORT_EXAMPLES, REPORT_WRITING } from './voice.ts'
+import { LEAD_WORDS, REPORT_EXAMPLES, REPORT_WRITING, SHAPE_RULE_TEXT, VOICE_REFUSED, voiceProblems } from './voice.ts'
 import { ageOf, type LiveChildProbe } from './worker-stall.ts'
 import type { SpendEnvelope } from './delegation.ts'
 
@@ -50,6 +50,10 @@ export const REPORT_CATEGORIES = ['spend', 'environment', 'credential', 'route',
 /** The tool's word for the ask (`blocked`) and the board's word for it (`needs_decision`): the gate guards both. */
 const ASK_STATES = new Set(['blocked', 'needs_decision'])
 
+/** How many failing calls the shape gate refuses before posting with the hints — mirrors MAX_JUDGE_REFUSALS
+ *  (report-judge.ts): the gate teaches, it does not censor, so a ticket is never held open forever on shape. */
+export const MAX_SHAPE_REFUSALS = 2
+
 const usd = (n: number): string => `$${n.toFixed(2)}`
 
 export interface ReportToolDeps {
@@ -81,12 +85,16 @@ const LOCAL_DELIVERY_HELP = 'a ready report means GitHub holds the work. Push th
   + 'Nothing was reported; call ticket_report again.'
 
 export function reportTool(report: Reporter, deps: ReportToolDeps = {}): ReportTool {
+  // Counted per tool instance; the worker role registers one per run (worker-role.ts), so the budget is per worker, not per call.
+  let shapeRefusals = 0
   return {
     name: 'ticket_report', label: 'Report the ticket result',
     description: 'Report the result of this ticket. Call it once, at the end. state=blocked requires one yes/no question for the operator. '
       + 'state=waiting means something you started still runs (training, CI, a deploy): set wakeInMinutes to when a fresh worker '
       + `should check on it (${WAKE_MIN}-${WAKE_MAX}), and say in notes what to check. `
-      + 'summary is posted on the issue for the person who asked. ' + REPORT_WRITING + '\n' + REPORT_EXAMPLES + '\n'
+      + 'summary is posted on the issue for the person who asked. It is checked before it is posted: a summary that fails the '
+      + `plain-language shape check is refused for the first ${MAX_SHAPE_REFUSALS} calls, then it posts with the hints appended. `
+      + SHAPE_RULE_TEXT + ' ' + REPORT_WRITING + '\n' + REPORT_EXAMPLES + '\n'
       + 'notes is private: what the next worker on this ticket needs (where things are, commands, what to check). It is never posted. '
       + 'pullRequests lists the URLs of the pull requests this work opened; leave it out when the work changed no repository. '
       + 'Every entry must be the URL gh pr create printed, on github.com — an entry the router cannot follow refuses the report. '
@@ -114,6 +122,19 @@ export function reportTool(report: Reporter, deps: ReportToolDeps = {}): ReportT
           isError: true,
           content: [{ type: 'text', text: `not a pull request URL: ${unreadable.map(u => u.slice(0, 200)).join(', ')} — ${PULL_URL_HELP}. Nothing was reported; fix the entry and call ticket_report again.` }],
         }
+      }
+      // agent-inbox#2134: the brief told the worker its summary "is checked before it is posted and refused" while
+      // the checker sat exported and unimported (2026-12-03: "word-shape rules are advice"). Re-armed: the first
+      // MAX_SHAPE_REFUSALS failing calls are refused with the checker's own reasons and record nothing, so the
+      // worker can fix the shape and re-report; after that the report posts with the hints appended.
+      const shape = voiceProblems(a.summary ?? '', a.question ?? null, { leadWords: LEAD_WORDS })
+      let shapeHints = ''
+      if (shape.length) {
+        if (shapeRefusals < MAX_SHAPE_REFUSALS) {
+          shapeRefusals += 1
+          return { isError: true, content: [{ type: 'text', text: VOICE_REFUSED(shape) }] }
+        }
+        shapeHints = `\n\nWord-shape hints from the plain-language check: ${shape.join('; ')}`
       }
       // The engine refuses a question on a ready result; saying so here lets the worker fix it in this turn, where the
       // router's refusal reached no one (2026-11-12: a ready report asking for owner approval was dropped unread).
@@ -165,7 +186,7 @@ export function reportTool(report: Reporter, deps: ReportToolDeps = {}): ReportT
       const outcome = report(a.state, a.summary, a.question ?? null, undefined, pulls.length ? pulls : undefined, wake, notes, branch)
       // A reporter that answers nothing (the worker pane's file bridge) cannot know the verdict; say the plain
       // thing. The router process says `dropped` loudly in its own log, which is where the operator reads it.
-      return { content: [{ type: 'text', text: outcome === 'dropped' ? NOT_RECORDED : 'reported' }] }
+      return { content: [{ type: 'text', text: outcome === 'dropped' ? NOT_RECORDED : `reported${shapeHints}` }] }
     },
   }
 }

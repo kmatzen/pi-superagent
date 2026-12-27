@@ -32,14 +32,32 @@ describe('ticket_report', () => {
     expect(calls).toEqual([60, 30])
   })
 
-  it('leaves readability to the page review rather than attaching a conflicting shape formula', async () => {
+  // agent-inbox#2134: the gate refuses twice with VOICE_REFUSED, files nothing, then posts with the hints — a ticket is never held open forever on shape.
+  it('refuses a 30-word line 1 with the shape rules, files nothing, and the third call posts with the hints appended', () => {
     const seen: string[] = []
-    const tool = reportTool(state => { seen.push(state); return 'recorded' })
-    const wall = 'x '.repeat(400)
-    const out = await tool.execute('r1', { state: 'ready', summary: wall })
-    expect(out.isError, 'a word wall no longer blocks a report').toBeFalsy()
-    expect(out.content[0]?.text).toBe('reported')
-    expect(seen).toEqual(['ready'])
+    const tool = reportTool((_state, summary) => { seen.push(summary); return 'recorded' })
+    const summary = Array.from({ length: 30 }, (_, i) => `word${i + 1}`).join(' ')
+    const first = tool.execute('r1', { state: 'ready', summary })
+    expect(first.isError, 'the gate refuses, it does not hint').toBe(true)
+    expect(first.content[0]!.text).toContain('line 1 is')
+    expect(first.content[0]!.text, 'the refusal names the rules that pass, so the worker can meet them').toContain('What passes')
+    expect(seen, 'a refused report files nothing, so the worker can fix it and re-report').toEqual([])
+    expect(tool.execute('r2', { state: 'ready', summary }).isError, 'the second call is refused too').toBe(true)
+    expect(seen).toEqual([])
+    const third = tool.execute('r3', { state: 'ready', summary })
+    expect(third.isError, 'after MAX_SHAPE_REFUSALS the report goes out').toBeUndefined()
+    expect(third.content[0]!.text).toContain('reported')
+    expect(third.content[0]!.text, 'the post carries the hints it was refused on').toContain('line 1 is 30 words')
+    expect(seen, 'the report reaches the router once').toEqual([summary])
+  })
+
+  it('lets a summary that reads plainly through on the first call, unhinted', () => {
+    const seen: string[] = []
+    const out = reportTool((_state, summary) => { seen.push(summary); return 'recorded' })
+      .execute('r1', { state: 'ready', summary: 'The fix is merged and the checks are green; nothing here needs you.' })
+    expect(out.isError).toBeUndefined()
+    expect(out.content[0]!.text).toBe('reported')
+    expect(seen.length).toBe(1)
   })
 
   it('hands private notes to the reporter beside a summary that reads plainly', () => {
@@ -154,7 +172,9 @@ describe('a ready report that delivers a path on the box (agent-inbox#1504)', ()
       pullRequests: ['https://github.com/o/r/pull/9'],
     }).isError, 'a pointer beside a pull request is not a delivery').toBeUndefined()
     expect(said({
-      state: 'blocked', question: 'Who pushes it?', summary: `Committed on ${WORK}. Someone with rights must push the branch.`,
+      state: 'blocked', question: 'Who pushes it?',
+      summary: 'The work is committed on a branch on this box, and someone with rights must push it.',
+      notes: `Committed on ${WORK}.`,
     }).isError, 'naming the missing grant is exactly the report this change asks for').toBeUndefined()
   })
 })

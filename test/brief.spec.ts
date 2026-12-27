@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { briefFor, pullBrief } from '../src/pi/router.ts'
 import { receiptText } from '../src/pi/receipts.ts'
-import { REPORT_WRITING } from '../src/pi/voice.ts'
+import { DETAIL_BULLETS, HEAD_WORDS, LEAD_WORDS, REPORT_WRITING, SHAPE_RULE_TEXT } from '../src/pi/voice.ts'
 import type { Mandate, Ticket } from '../src/core/index.ts'
 
 const mandate = { strength: 'explicit', policyVersion: 'v1', basis: { via: 'listed' }, actor: { id: 'matzen' }, scope: 'open the proxy on 8080 only' } as unknown as Mandate
@@ -18,6 +18,15 @@ describe('the worker brief', () => {
     const brief = briefFor({ id: 'T1', title: 'open the proxy', channels: [{ thread: '#7' }], mandate: withBar } as unknown as Ticket, '/wt/T1')
     expect(brief).toMatch(/Mandate: open the proxy on 8080 only\nPass bar: `npm run check` green/)
     expect(brief).toMatch(/Pass bar: `npm run check` green\nThe pass bar is what your report is judged against/)
+  })
+
+  // agent-inbox#2134: the brief's numbers are the checker's exports, so a brief promising 23 words beside a checker enforcing 30 cannot exist.
+  it('renders the report shape from the checker\'s own constants, so the brief and the gate cannot drift', () => {
+    const brief = briefFor({ id: 'T1', title: 'x', channels: [] } as unknown as Ticket, '/wt/T1')
+    expect(brief, 'the brief carries the same rule text the refusal posts').toContain(SHAPE_RULE_TEXT)
+    expect(brief, 'the lead cap is the checker\'s number, not a literal').toContain(`at most ${LEAD_WORDS} plain words`)
+    expect(brief, 'the cap before Details is the checker\'s number').toContain(`at most ${HEAD_WORDS} words`)
+    expect(brief, 'the Details bullet cap is the checker\'s number').toContain(`at most ${DETAIL_BULLETS} short bullets`)
   })
 
   it('says so when a mandate written before bars carries none', () => {

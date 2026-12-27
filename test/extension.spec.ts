@@ -2392,7 +2392,7 @@ describe('a pull request per ticket', () => {
     pulls.open('o/r', 92, { headSha: 'sha-loop', updatedAt: '2026-11-09T04:00:00Z' })
     f.workers[0]!.report!({
       state: 'ready',
-      summary: 'The fleet runs the gate now; the proof is the replay of #213 in the test suite.',
+      summary: 'The fleet runs the check now; the proof is the replay of #213 in the test suite.',
       pullRequests: ['https://github.com/o/r/pull/92'],
     })
     await f.running.tick()

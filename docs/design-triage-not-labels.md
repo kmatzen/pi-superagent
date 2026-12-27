@@ -95,7 +95,7 @@ A design that keeps the label keeps that contradiction.
 
 | The gate's job | The instrument that does it here | Notes |
 | --- | --- | --- |
-| Keep strangers off the machine | `scopeOf` (`src/pi/router.ts:409`) — author must be `OWNER`/`MEMBER`/`COLLABORATOR`, or on `PI_SUPERAGENT_ALLOWED` | Unchanged. This is the safety control; it sits in front of the judge, and `Intake.sweep` asks it per candidate (`src/core/intake.ts:231`) |
+| Keep strangers off the machine | `scopeOf` (`src/pi/router.ts:415`) — author must be `OWNER`/`MEMBER`/`COLLABORATOR`, or on `PI_SUPERAGENT_ALLOWED` | Unchanged. This is the safety control; it sits in front of the judge, and `Intake.sweep` asks it per candidate (`src/core/intake.ts:231`) |
 | Keep a machine feed from looping workers | the per-login **source budget** (§4), the payload cascade (`src/core/coverage.ts`), `SWEEP_REARM_BOUND`, `REGRANT_CAP`, `REPORT_CAP`, the eval bound, the sweep cadence | All existing except the budget, which is one counter |
 | Send ops alerts off the work board | `PI_SUPERAGENT_ALERT_REPO` (shipped in #269, keep it) | This is the half of #269 that works; keep it |
 | Say what is urgent | the judge's own answer plus the age tiebreak in `sweepRank` | The `priority:high` lane goes. A person who wants the next slot comments; a person's comment is an `explicit` trigger and outranks every inferred ask, which a label never could |

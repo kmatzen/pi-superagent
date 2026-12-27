@@ -1,7 +1,8 @@
 /** The router's shared surface: config, the SDK seam, the worker brief, and the admissibility policy. */
 import { isListed } from './authors.ts'
 import { POST_STRUCTURE } from './firstpost.ts'
-import { REPORT_EXAMPLES, REPORT_WRITING } from './voice.ts'
+import { REPORT_EXAMPLES, REPORT_WRITING, SHAPE_RULE_TEXT } from './voice.ts'
+import { MAX_SHAPE_REFUSALS } from './report-tool.ts'
 import { mandateBar } from '../core/index.ts'
 import { PAID_MODEL_LIMIT_USD, type PaidGrant } from './delegation.ts'
 import type { PullMode } from './push-access.ts'
@@ -271,7 +272,10 @@ export const briefFor = (ticket: Ticket, worktree: string): string => [
   'you do on your own afterwards is read.',
   REPORT_WRITING,
   REPORT_EXAMPLES,
-  'The report review checks whether the person can understand the result and act, not whether it follows a wording formula.',
+  // agent-inbox#2134: this sentence promises the checker, so it renders the caps from the checker's own constants —
+  // a brief quoting 30 words beside a gate enforcing 23 cannot exist.
+  `summary is checked before it is posted: a summary that fails the plain-language shape check is refused for the first ${MAX_SHAPE_REFUSALS} calls, then it posts with the hints appended. ${SHAPE_RULE_TEXT}`,
+  'The report review also checks whether the person can understand the result and act.',
   'You cannot edit the ticket or post reply comments: the guard refuses `gh issue comment`/`edit`/`close` and `gh pr comment` in',
   'your bash, the router writes the receipts, and ticket_report is the only channel from you to the thread.',
   'Write in English: every pull request title and body, issue comment, commit message, code comment and ticket_report,',
