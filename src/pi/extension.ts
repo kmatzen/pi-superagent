@@ -489,6 +489,44 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     log.line('info', 'revision.asked', { thread: key, issue, actor, day })
     return true
   }
+  // Named, not inline, because the formal models' headers cite `regrant`: test/formal-model-symbols.spec.ts resolves header names to declarations here.
+  const regrant = (issue: number, key: string): boolean | string => {
+    const onThread = (t: Ticket): boolean => t.channels[0]?.thread === key
+    const ask = repos.tickets.open().find(onThread)
+    // A new issue's request sits with the judge for a poll or two, and granting it then spent the day's cap.
+    const judging = (): boolean => { const thread = repos.threads.get(`github:${key}`); return !!thread?.evaluating || !!thread?.pending.length }
+    if (!regrantable(ask, () => repos.tickets.list().some(onThread), executor.workers(), judging)) return false
+    const day = (deps.now ? deps.now() : new Date().toISOString()).slice(0, 10)
+    const cap = cfg.regrantCap ?? REGRANT_CAP
+    const counters = repos.kv.get<RegrantCounters>(REGRANT_KEY)
+    const next = regrantPlan(counters, key, day, cap)
+    // A capped line with no counter read exactly like a healthy lane: eight threads were each at 2 of 2.
+    if (!next) {
+      // Said once per thread per day: the queue polls every 45 seconds, and six threads that re-read their
+      // own body logged 480 refusals in an hour, which the operator read as the batch churning (2026-11-24).
+      if (counters?.cappedOn?.[key] !== day) {
+        log.line('info', 'regrant.capped', { thread: key, issue, day, used: regrantUsed(counters, key, day), cap })
+        repos.kv.set(REGRANT_KEY, { day, perIssue: counters?.perIssue ?? {},
+          cappedOn: { ...(counters?.cappedOn ?? {}), [key]: day } })
+      }
+      return false
+    }
+    // A grant buys a judge turn: a backed-up judge defers it, and the deferral spends no grant (agent-inbox#1410).
+    const backlogLimit = cfg.regrantJudgeBacklog ?? REGRANT_JUDGE_BACKLOG
+    if (regrantDefers(judgeQueued, backlogLimit)) {
+      if (counters?.deferredOn?.[key] !== day) {
+        log.line('info', 'regrant.deferred', { thread: key, issue, day, queued: judgeQueued, limit: backlogLimit })
+        repos.kv.set(REGRANT_KEY, { day, perIssue: counters?.perIssue ?? {}, cappedOn: counters?.cappedOn ?? {},
+          deferredOn: { ...(counters?.deferredOn ?? {}), [key]: day } })
+      }
+      return false
+    }
+    repos.kv.set(REGRANT_KEY, next)
+    const wonSlot = wonSlotReason((ask?.undelivered.length ?? 0) > 0)
+    repos.kv.set(WON_SLOT_KEY, { ...(repos.kv.get<Record<string, string>>(WON_SLOT_KEY) ?? {}), [key]: wonSlot })
+    log.line('info', 'regrant.granted', { thread: key, issue, ticket: ask?.id, day, wonSlot })
+    return ask?.assignments.at(-1)?.id ?? `${day}.${next.perIssue[key]}`
+  }
   const github = githubApi
     ? new GithubSource(githubApi, {
         repo: cfg.githubRepo ?? '', self: cfg.githubSelf ?? cfg.self, bots: cfg.bots,
@@ -498,43 +536,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         // The standing queue, given its launch back: the source offers every open issue that is not an ask to
         // the operator, this decides whether the work qualifies, and the counter decides how often.
         revisionAsk,
-        regrant: (issue, key) => {
-          const onThread = (t: Ticket): boolean => t.channels[0]?.thread === key
-          const ask = repos.tickets.open().find(onThread)
-          // A new issue's request sits with the judge for a poll or two, and granting it then spent the day's cap.
-          const judging = (): boolean => { const thread = repos.threads.get(`github:${key}`); return !!thread?.evaluating || !!thread?.pending.length }
-          if (!regrantable(ask, () => repos.tickets.list().some(onThread), executor.workers(), judging)) return false
-          const day = (deps.now ? deps.now() : new Date().toISOString()).slice(0, 10)
-          const cap = cfg.regrantCap ?? REGRANT_CAP
-          const counters = repos.kv.get<RegrantCounters>(REGRANT_KEY)
-          const next = regrantPlan(counters, key, day, cap)
-          // A capped line with no counter read exactly like a healthy lane: eight threads were each at 2 of 2.
-          if (!next) {
-            // Said once per thread per day: the queue polls every 45 seconds, and six threads that re-read their
-            // own body logged 480 refusals in an hour, which the operator read as the batch churning (2026-11-24).
-            if (counters?.cappedOn?.[key] !== day) {
-              log.line('info', 'regrant.capped', { thread: key, issue, day, used: regrantUsed(counters, key, day), cap })
-              repos.kv.set(REGRANT_KEY, { day, perIssue: counters?.perIssue ?? {},
-                cappedOn: { ...(counters?.cappedOn ?? {}), [key]: day } })
-            }
-            return false
-          }
-          // A grant buys a judge turn: a backed-up judge defers it, and the deferral spends no grant (agent-inbox#1410).
-          const backlogLimit = cfg.regrantJudgeBacklog ?? REGRANT_JUDGE_BACKLOG
-          if (regrantDefers(judgeQueued, backlogLimit)) {
-            if (counters?.deferredOn?.[key] !== day) {
-              log.line('info', 'regrant.deferred', { thread: key, issue, day, queued: judgeQueued, limit: backlogLimit })
-              repos.kv.set(REGRANT_KEY, { day, perIssue: counters?.perIssue ?? {}, cappedOn: counters?.cappedOn ?? {},
-                deferredOn: { ...(counters?.deferredOn ?? {}), [key]: day } })
-            }
-            return false
-          }
-          repos.kv.set(REGRANT_KEY, next)
-          const wonSlot = wonSlotReason((ask?.undelivered.length ?? 0) > 0)
-          repos.kv.set(WON_SLOT_KEY, { ...(repos.kv.get<Record<string, string>>(WON_SLOT_KEY) ?? {}), [key]: wonSlot })
-          log.line('info', 'regrant.granted', { thread: key, issue, ticket: ask?.id, day, wonSlot })
-          return ask?.assignments.at(-1)?.id ?? `${day}.${next.perIssue[key]}`
-        },
+        regrant,
       }, repos.kv)
     : undefined
   github?.bootstrap()
