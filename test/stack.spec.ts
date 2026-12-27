@@ -5,8 +5,9 @@
  */
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { basename, join } from 'node:path'
+import { afterAll, describe, expect, it, vi } from 'vitest'
+import { workerRole, type WorkerPi } from '../src/pi/worker-role.ts'
 import { SqliteRepositories } from '../src/pi/store.ts'
 import { LINKS_KEY, LOCKS_KEY, RebaseLocks, REBASE_LOCK_STALE_MS, linksAbove, rebaseLockName, wakeStackAbove, type ChainLink, type RebaseLock, type StackWake } from '../src/pi/stack.ts'
 import { lockKey } from '../src/core/index.ts'
@@ -155,6 +156,92 @@ describe('the chain rebase lock', () => {
       .toContain('released: chain kmatzen/cubist#61 is free')
     expect(noRepo.execute('c', { action: 'acquire', branch: 'wt/report-bar', pr: 63, basePr: 62 }).isError,
       'a chain lock with no repository named is a question, not a lock').toBe(true)
+  })
+})
+
+describe('the activity heartbeat on the chain lock (agent-inbox#2128)', () => {
+  /** The pi the worker role runs in; the lock keeper under it is the real store, so the test proves the wiring, not a mock. */
+  function fakePi() {
+    const handlers = new Map<string, Array<(event?: unknown) => unknown>>()
+    const tools: Array<{ name: string; execute: (id: string, args: Record<string, unknown>) => { content: { text: string }[] } }> = []
+    const pi: WorkerPi = {
+      registerTool: tool => { tools.push(tool as never) },
+      on: (event, handler) => { handlers.set(event, [...(handlers.get(event) ?? []), handler]) },
+      sendUserMessage: () => {},
+    }
+    const emit = (event: string, payload?: unknown) => (handlers.get(event) ?? []).map(h => h(payload))
+    return { pi, tools, emit }
+  }
+
+  function workerSession() {
+    const dir = tmp()
+    const state = tmp()
+    const f = fakePi()
+    expect(workerRole(f.pi, {
+      PI_SUPERAGENT_ROLE: 'worker', PI_SUPERAGENT_WORKER_DIR: dir, PI_SUPERAGENT_STATE: state,
+      PI_SUPERAGENT_ISSUE: '62', PI_SUPERAGENT_HOME_REPO: REPO, PI_REPORT_JUDGE: 'off',
+    })).toBe(true)
+    const tool = f.tools.find(t => t.name === 'chain_rebase_lock')
+    expect(tool, 'a worker whose router names a state dir is offered the chain lock').toBeDefined()
+    return { dir, state, f, tool: tool! }
+  }
+
+  it('keeps a holder that emits tool activity for 40 simulated minutes the holder, and refuses the second worker', () => {
+    const { dir, state, f, tool } = workerSession()
+    vi.useFakeTimers({ now: Date.parse(T0) })
+    try {
+      expect(tool.execute('c', { action: 'acquire', branch: 'wt/ci-smoke-honesty', pr: 62, basePr: 61 }).content[0]!.text)
+        .toContain('lock held')
+      // 5 s is `activity()`'s own cadence; 40 min is the long rebase the prose used to hand to a model's memory.
+      for (const _tick of Array.from({ length: 40 * 12 })) {
+        vi.advanceTimersByTime(5_000)
+        f.emit('tool_execution_start')
+      }
+      const fresh = new RebaseLocks(new SqliteRepositories(join(state, 'tickets.db')))
+      const chain = fresh.chainOf(link63)
+      expect(fresh.locks[chain]!.holder, 'at t+40min of tool activity the lock is still the worker\'s').toBe(`#62 (${basename(dir)})`)
+      expect(fresh.acquire(link63).granted, 'the second worker rebasing the chain is refused at t+40min').toBe(false)
+    } finally { vi.useRealTimers() }
+  })
+
+  it('hands the chain to the next worker once the holder\'s activity goes silent for the stale bound', () => {
+    const { state, tool } = workerSession()
+    vi.useFakeTimers({ now: Date.parse(T0) })
+    try {
+      expect(tool.execute('c', { action: 'acquire', branch: 'wt/ci-smoke-honesty', pr: 62, basePr: 61 }).content[0]!.text)
+        .toContain('lock held')
+      vi.advanceTimersByTime(REBASE_LOCK_STALE_MS + 60_000) // 21 quiet minutes, no activity event
+      const fresh = new RebaseLocks(new SqliteRepositories(join(state, 'tickets.db')))
+      expect(fresh.acquire(link63).granted,
+        'the takeover is for a worker that stopped speaking, not one that kept working').toBe(true)
+    } finally { vi.useRealTimers() }
+  })
+
+  it('names the links this holder is the chain holder on, and none it has lost', () => {
+    const c = useClock()
+    const { locks } = memoryLocks(c.clock)
+    locks.acquire(link62)
+    expect(locks.heldBy({ repo: REPO, thread: '#62', holder: link62.holder }).map(l => l.chain),
+      'the holder\'s own link is the one its heartbeat renews').toEqual([locks.chainOf(link62)])
+    expect(locks.heldBy({ repo: REPO, thread: '#62', holder: '#62 (ghost)' }), 'a worker that is not the holder renews nothing').toHaveLength(0)
+    expect(locks.heldBy({ repo: REPO, thread: '#63', holder: link63.holder }), 'a worker with no link on the chain renews nothing').toHaveLength(0)
+    c.advance(REBASE_LOCK_STALE_MS / MIN + 1)
+    expect(locks.acquire(link63).granted).toBe(true)
+    expect(locks.heldBy({ repo: REPO, thread: '#62', holder: link62.holder }),
+      'the displaced holder\'s heartbeat renews nothing: a chain taken over stays with the taker').toHaveLength(0)
+  })
+
+  it('says the takeover is a silence, and no longer sends the new holder to eyeball the old branch', () => {
+    const c = useClock()
+    const { locks } = memoryLocks(c.clock)
+    locks.acquire(link62)
+    c.advance(REBASE_LOCK_STALE_MS / MIN + 1)
+    const tool = chainRebaseLockTool(locks, { thread: '#63', holder: '#63 (bbbb)', repo: REPO }, c.now)
+    const said = tool.execute('c', { action: 'acquire', branch: 'wt/report-bar', pr: 63, basePr: 62 }).content[0]!.text
+    expect(said, 'the chain is granted as a takeover').toContain('yours now')
+    expect(said, 'and it names the worker that went quiet').toContain('#62 (aaaa)')
+    expect(said, 'a living worker\'s activity renews its lock, so a 20-minute silence proves the holder died — '
+      + 'the new holder is not sent to check their branch for a race the code cannot see').not.toContain('check their branch')
   })
 })
 

@@ -294,10 +294,11 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   // state directory named means no keeper, and the tool is simply not offered: a ticket with no stack never sees it.
   const stateDir = env.PI_SUPERAGENT_STATE?.trim()
   const stackLocks = stateDir ? openRebaseLocks(join(stateDir, 'tickets.db')) : undefined
+  const lockThread = issue ? `#${issue}` : basename(dir)
+  const lockHolder = `${lockThread} (${basename(dir)})`
   if (stackLocks) {
-    const thread = issue ? `#${issue}` : basename(dir)
     pi.registerTool(chainRebaseLockTool(stackLocks, {
-      thread, holder: `${thread} (${basename(dir)})`,
+      thread: lockThread, holder: lockHolder,
       ...(env.PI_SUPERAGENT_HOME_REPO ? { repo: env.PI_SUPERAGENT_HOME_REPO } : {}),
     }))
   }
@@ -480,11 +481,26 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     if (resume) void Promise.resolve(pi.sendUserMessage(PROVIDER_ABORT_RESUME, { deliverAs: 'followUp' })).catch(() => {})
   })
   let lastActivity = 0
+  // agent-inbox#2128: a worker mid-rebase (fetch + rebase + test + push, over the 20-minute bound) is at work,
+  // not dead, and its chain lock stays alive because this heartbeat says so — not because the model remembered
+  // to call action=renew. heldBy is the read: a chain a takeover moved on is never renewed back.
+  const renewHeldChain = (): void => {
+    const repo = env.PI_SUPERAGENT_HOME_REPO?.trim()
+    if (!stackLocks || !repo) return
+    try {
+      for (const link of stackLocks.heldBy({ repo, thread: lockThread, holder: lockHolder })) {
+        stackLocks.renew({ repo, thread: link.thread, holder: lockHolder, branch: link.branch,
+          ...(link.pr ? { pr: link.pr } : {}), ...(link.basePr ? { basePr: link.basePr } : {}),
+          ...(link.baseBranch ? { baseBranch: link.baseBranch } : {}) })
+      }
+    } catch { /* the keeper is the router's store: a heartbeat that cannot write is not the worker's failure */ }
+  }
   const activity = (): void => {
     const now = Date.now()
     if (now - lastActivity < ACTIVITY_EVERY_MS) return
     lastActivity = now
     append('events.jsonl', { type: 'activity' })
+    renewHeldChain()
   }
   pi.on('tool_execution_start', activity)
   // A command streaming output is a worker at work: without this a long build read as 15 minutes of silence.

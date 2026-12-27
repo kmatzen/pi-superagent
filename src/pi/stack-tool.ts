@@ -25,11 +25,12 @@ const held = (lock: RebaseLock): string => `held by ${lock.holder}, which took i
 export function acquireMessage(result: AcquireResult, branch: string, nowMs: number): string {
   if (result.granted && result.lock) {
     const tookOver = result.tookOver
-      ? ` It was held by ${result.tookOver}, who said nothing for ${minutes(20 * 60_000)}, so it is yours now — check their branch for a rebase already in flight before you push.`
+      ? ` It was held by ${result.tookOver}, which emitted no activity for ${minutes(20 * 60_000)} — a worker at work renews its lock on every activity tick, so a silence that long is a dead worker, not a slow one — and the chain is yours now.`
       : ''
     return `lock held: chain ${result.chain}, branch ${branch}, fence ${result.fence}. Nobody else can take this chain while you hold it. `
-      + `Rebase and push now. A lock goes stale ${minutes(20 * 60_000)} after its last word: call this tool with action=renew `
-      + 'if your rebase runs long, action=check with your fence immediately before you push (a lock lost in the meantime means your rebase is over someone else\'s), '
+      + `Rebase and push now. Your tool activity renews this lock every few seconds while you work, so it goes stale `
+      + `${minutes(20 * 60_000)} after your last activity; call this tool with action=renew if your session emits none, `
+      + 'action=check with your fence immediately before you push (a lock lost in the meantime means your rebase is over someone else\'s), '
       + 'and action=release when your push is up, so the next link is not left waiting.' + tookOver
   }
   if (!result.lock) {
@@ -75,10 +76,11 @@ export function chainRebaseLockTool(locks: RebaseLocks, who: ChainIdentity, now:
     description: 'Take the exclusive rebase lock on a stacked pull-request chain before rebasing it. Two workers cannot hold one '
       + 'chain: the second is refused and must not touch the branch. Use it whenever a stacked pull request (its description says '
       + '"Stacked on #N") needs a rebase onto its base. basePr is the pull request number it is stacked on — from that prose — and '
-      + 'baseBranch the branch it rebases onto when the stack names a branch, not a number. Call action=acquire first, action=renew '
-      + 'if the rebase runs long, action=check with the fence it granted immediately before you push, action=release when your push '
-      + 'is up. A lock nobody renews for 20 minutes is takeable by the next worker, so a crash cannot strand the chain — and if it '
-      + 'runs out under you, action=check is what tells you before the push, not after.',
+      + 'baseBranch the branch it rebases onto when the stack names a branch, not a number. Call action=acquire first; your tool '
+      + 'activity renews the lock while you work (action=renew if your session emits none), then action=check with the fence it '
+      + 'granted immediately before you push, action=release when your push is up. A lock nobody renews for 20 minutes is takeable '
+      + 'by the next worker, so a crash cannot strand the chain — and if it runs out under you, action=check is what tells you '
+      + 'before the push, not after.',
     parameters: {
       type: 'object',
       properties: {

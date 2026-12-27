@@ -164,6 +164,18 @@ export class RebaseLocks {
   }
 
   /**
+   * The links this worker recorded on a chain it is still the recorded holder of — the read an activity
+   * heartbeat makes before renewing, so a lock a takeover moved on is never renewed back by the worker that
+   * lost it. A worker can carry more than one link of one thread, and each sits on its own chain.
+   */
+  heldBy(req: { repo: string; thread: string; holder: string }): ChainLink[] {
+    const norm = lower(req.repo)
+    return Object.values(this.links).filter(link =>
+      lower(link.repo) === norm && link.thread === req.thread && link.holder === req.holder &&
+      this.locks[link.chain]?.holder === req.holder)
+  }
+
+  /**
    * Take the chain's lock. The floor is the core's `Locks`, taken inside the store's write lock: held by the
    * caller (granted), refused with the holder's name and the minute the lease runs out, or granted as a takeover
    * of a lease nobody renewed for `REBASE_LOCK_STALE_MS`. The record of the link is written in the same
