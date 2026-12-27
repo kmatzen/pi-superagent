@@ -12,7 +12,8 @@
 #      old config, which is the fault, not the remedy)
 # `remedy` is that mapping as a command, for the job that runs on a schedule, and it exits with the code the
 # router reports AFTER the remedy: 0 recovered, 1 the remedy did not bring the router back. Each code keeps one
-# meaning, so a scheduled check can act on it without reading prose.
+# meaning, so a scheduled check can act on it without reading prose. `doctor` reads the health job that runs
+# `remedy` -- the one installed on the box, not the shipped template -- and asserts it is still the shipped job.
 #
 # Two more codes, both from the fault where a worker's probe killed the live router (2026-11-30, 5 minutes down):
 #   77 a worker session asked to drive the live state directory -> the mandate's rule 3, enforced in the script
@@ -27,7 +28,7 @@
 #            a worker froze with `kill -STOP` read `engine: up` to every health pass for as long as it stood.
 set -uo pipefail
 
-usage() { echo "usage: superagent [--session NAME] [--state DIR] [--respect-stop] [--allow-dirty] {init OWNER/REPO|start|stop|stop-ticket ID [REASON]|abandon-pull ID THREAD [REASON]|restart|status|remedy|backup}"; }
+usage() { echo "usage: superagent [--session NAME] [--state DIR] [--respect-stop] [--allow-dirty] {init OWNER/REPO|start|stop|stop-ticket ID [REASON]|abandon-pull ID THREAD [REASON]|restart|status|remedy|doctor|backup}"; }
 
 # Flags come first because every path below derives from the state directory: parsed after them, --state
 # moved the router's tab but left its stop marker, its place file and its settings in the default one.
@@ -41,7 +42,7 @@ while [ $# -gt 0 ]; do
     init)
       [ "$#" -eq 2 ] && [[ "$2" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]] && [[ "${2#*/}" != "." && "${2#*/}" != ".." ]] || { usage >&2; exit 2; }
       CMD=init; INIT_REPO="$2"; shift 2 ;;
-    start|stop|restart|status|remedy|backup) CMD="$1"; shift ;;
+    start|stop|restart|status|remedy|doctor|backup) CMD="$1"; shift ;;
     stop-ticket)
       # Parsed with the verbs, not in the dispatch: the loop below shifts every known verb, so a verb it does
       # not know arrives here with its arguments already eaten.
@@ -938,6 +939,12 @@ remedy_report() {
 # deliberate stop is always respected here, flag or no flag: this is the automated caller, and a manual stop
 # stays manual until a person starts the router again.
 remedy() {
+  # The first pass reads the job that RUNS this one: a remedy wired to a dead job reports a watched router
+  # while nothing is watched, so the finding lands in the job's own log. It does not change the exit code --
+  # remedy's code is the router's contract, and a broken job is not a router remedy.
+  local d_out d_rc
+  d_out="$(doctor --quiet 2>&1)"; d_rc=$?
+  [ "$d_rc" -eq 0 ] || printf 'health: the scheduled job needs its fix (superagent doctor, exit %s):\n%s\n' "$d_rc" "$d_out"
   if [ -f "$STOP_MARKER" ]; then echo "health: manual stop marker present, leaving the router stopped"; return 0; fi
   local out rc
   out="$(status 2>&1)"; rc=$?
@@ -954,6 +961,87 @@ remedy() {
   esac
 }
 
+
+# The read the runbook used to ask a person to remember. The suite reads the shipped template; the job in
+# ~/Library/LaunchAgents is what launchd runs, and nothing read it -- an nvm-moved npm takes `superagent` off
+# the PATH the job declares, and the 2026-11-09 job (cd a checkout, ./scripts/superagent) heals whatever
+# repository that path names today. Both exit 0 on a stall, so this read is the only thing that says so.
+doctor() {
+  local quiet=''
+  [ "${1:-}" = --quiet ] && quiet=1
+  local label=com.example.superagent-health
+  local plist="$HOME/Library/LaunchAgents/$label.plist"
+  local src='' args='' path=''
+  # The live job first, where the scheduler can answer it; the rendered file is the fallback everywhere else.
+  if command -v launchctl >/dev/null 2>&1; then
+    local print
+    print="$(launchctl print "gui/$(id -u)/$label" 2>/dev/null)" || print=''
+    if [ -n "$print" ]; then
+      src="launchctl print gui/$(id -u)/$label"
+      args="$(printf '%s\n' "$print" | awk '/program arguments = \(/{a=1;next} a&&/^[[:space:]]*\)/{exit} a{sub(/^[[:space:]]+/,"");sub(/^"/,"");sub(/"$/,"");gsub(/\\"/,"\"");print}')"
+      path="$(printf '%s\n' "$print" | sed -n 's/^[[:space:]]*PATH => //p' | head -n1 | sed 's/^"//; s/"$//')"
+    fi
+  fi
+  if [ -z "$src" ] && [ -f "$plist" ]; then
+    src="$plist"
+    args="$(awk '/<key>ProgramArguments<\/key>/{a=1;next} a&&/<\/array>/{exit} a&&/<string>/{line=$0;sub(/^.*<string>/,"",line);sub(/<\/string>.*$/,"",line);print line}' "$plist" \
+      | sed 's/&gt;/>/g; s/&lt;/</g; s/&quot;/"/g; s/&amp;/\&/g')"
+    path="$(sed -n 's|.*<key>PATH</key><string>\([^<]*\)</string>.*|\1|p' "$plist" | head -n1)"
+  fi
+  if [ -z "$src" ]; then
+    # No job anywhere. Where launchctl lives that is a router with no watchdog; where it does not (Linux),
+    # systemd/superagent-router-watch@.timer is the pair and this read has no subject.
+    if [ "$(uname -s)" != Darwin ]; then
+      [ -n "$quiet" ] || echo "superagent doctor: no launchd here and no $plist: no health job to read (Linux runs systemd/superagent-router-watch@.timer)"
+      return 0
+    fi
+    printf 'superagent doctor: no health job installed: launchctl finds nothing and %s does not exist -- this router has no watchdog.\n' "$plist"
+    doctor_fix
+    return 1
+  fi
+  local cmd='' a
+  while IFS= read -r a; do cmd="$cmd $a"; done <<< "$args"
+  local findings=''
+  case "$cmd" in
+    *'--respect-stop remedy'*) ;;
+    *) findings="${findings}  command: does not run \`superagent --respect-stop remedy\` -- the pre-2026-11-09 job shells status/start, which heals nothing on a stall.\n" ;;
+  esac
+  case "$cmd" in
+    *' cd '*) findings="${findings}  command: contains \`cd \` -- the job then checks and heals whatever repository that directory names today; one full path, no cd.\n" ;;
+  esac
+  case "$cmd" in
+    *scripts/superagent*) findings="${findings}  command: contains a checkout path ending \`scripts/superagent\` -- run the installed superagent command, not one checkout's script.\n" ;;
+  esac
+  # Every bare executable the job invokes must resolve on the PATH the job itself declares: launchd hands a
+  # job no PATH of its own, and the job's PATH is the only one it will ever have.
+  local exe d found
+  for exe in superagent pi herdr; do
+    case "$cmd" in *" $exe "*) ;; *) continue ;; esac
+    found=''
+    local IFS=':'
+    for d in $path; do
+      [ -n "$d" ] && [ -x "$d/$exe" ] && { found="$d"; break; }
+    done
+    [ -n "$found" ] || findings="${findings}  PATH: \`$exe\` is invoked by the job and resolves in no directory of the PATH the job declares ($path) -- an npm that moved (nvm) leaves the job running a command it cannot find.\n"
+  done
+  if [ -n "$findings" ]; then
+    printf 'superagent doctor: the installed health job (%s) is not the job this package ships:\n%b' "$src" "$findings"
+    doctor_fix
+    return 1
+  fi
+  [ -n "$quiet" ] || printf 'superagent doctor: the health job (%s) runs the shipped remedy, names no checkout, and resolves what it invokes on its own PATH\n' "$src"
+  return 0
+}
+
+# The fix a refusal must print with the field: the runbook's install, with bootout for the job being replaced.
+doctor_fix() {
+  local label=com.example.superagent-health
+  printf 'fix it: re-render the shipped template and bootstrap the job it writes\n'
+  printf '  sed "s|__HOME__|%s|g" "%s/launchd/%s.plist" > "%s/Library/LaunchAgents/%s.plist"\n' "$HOME" "$REPO_ROOT" "$label" "$HOME" "$label"
+  printf '  launchctl bootout "gui/%s/%s" 2>/dev/null\n' "$(id -u)" "$label"
+  printf '  launchctl bootstrap "gui/%s" "%s/Library/LaunchAgents/%s.plist"\n' "$(id -u)" "$HOME" "$label"
+  printf '  superagent doctor\n'
+}
 
 # Stop ONE ticket from the command line. The panel already had this lever and the engine always did; the
 # operator's shell did not, so a duplicate worker on a live job could not be retired without opening a browser.
@@ -1035,6 +1123,7 @@ case "${CMD:-status}" in
     restart_router ;;
   status) status ;;
   remedy) remedy ;;
+  doctor) doctor ;;
   backup) backup ;;
   *) usage >&2; exit 2 ;;
 esac
