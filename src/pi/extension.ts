@@ -23,6 +23,7 @@ import { IssueCloser } from './issue-closer.ts'
 import { PiExecutor } from './executor.ts'
 import { renderCandidateFor, SessionAssessor, type SessionPilot } from './assessor.ts'
 import { openJudge, type Judge } from './judge.ts'
+import { purgeWorkerHomes } from './git-credentials.ts'
 import { openLog } from './log.ts'
 import { armRouterSignals } from './signal-guard.ts'
 import { openWorkerView } from './worker-view.ts'
@@ -2667,8 +2668,9 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     // Ninety days: the ticket row is the engine's working set, and the issue on GitHub is the record.
     const pruned = repos.pruneClosedTickets(new Date(Date.now() - 90 * 86_400_000).toISOString())
     if (pruned) log.line('info', 'tickets.pruned', { removed: pruned, olderThanDays: 90 })
-    // The per-worker HOMEs are gone from the code; their directory, with a copy of the bot token in each, goes too.
-    rmSync(join(cfg.dataDir, 'worker-homes'), { recursive: true, force: true })
+    // The per-worker HOMEs are gone from the code; their directory, token copy included, goes too — but the homes
+    // are the inventory of who held the token, so the delete now follows a revocation naming it (agent-inbox#2116).
+    purgeWorkerHomes(cfg.dataDir, { log: (level, event, fields) => log.line(level, event, fields) })
     if (!herdrWorkers) return
     const adopted = new Set(executor.workers().map(w => w.sessionId))
     // Every tick waits on this: a herdr hiccup during the sweep must not wedge the router for its whole life.

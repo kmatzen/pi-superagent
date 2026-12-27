@@ -9,8 +9,10 @@
  * Nothing here deletes the credential: it finds it, says where it is with the secret masked, and hands over
  * the fix. A finding is only ever carried as a masked string, so the guard cannot become the leak it detects.
  */
-import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { isAbsolute, join, resolve } from 'node:path'
+import type { LogLevel } from './log.ts'
 
 /** One credential found in one git config file. */
 export interface CredentialFinding {
@@ -228,4 +230,77 @@ export function credentialProblem(dir: string, place: string): { code: string; p
   return findings.length
     ? { code: 'git-credential-in-url', place, detail: describeCredentials(dir, findings) }
     : undefined
+}
+
+/**
+ * Options for `purgeWorkerHomes` — the startup sweep of `<state>/worker-homes`, which deletes a home holding
+ * a credential only after a revocation names that credential's fingerprint (agent-inbox#2116).
+ */
+export interface PurgeWorkerHomesOptions {
+  /** Fingerprints already recorded as revoked: the caller's list, beside the on-disk records — the per-home `.git-credentials.revoked` and `<state>/revoked-credentials` (see `readRevokedFingerprints`). */
+  revoked?: Iterable<string>
+  /** Where the pass reports; the router hands in `log.line`, a test hands in a collector. */
+  log?: (level: LogLevel, event: string, fields: Record<string, unknown>) => void
+}
+
+export interface WorkerHomesPurgeReport {
+  /** Masked path + fingerprint of each credential-bearing home the pass refused to delete. */
+  pending: Array<{ file: string; fingerprint: string }>
+  /** Masked path of each credential-bearing home deleted under a revocation. */
+  purged: string[]
+  /** Homes with no credential, deleted as the unconditional sweep deleted them. */
+  swept: number
+}
+
+/** The stable, non-secret handle on one credential file: first 12 hex of its sha256. The log names it; a revocation must repeat it. */
+export const credentialFingerprint = (content: string): string =>
+  createHash('sha256').update(content).digest('hex').slice(0, 12)
+
+/** Fingerprints recorded in `<dataDir>/revoked-credentials` — one per line, `#` starts a comment; absent file means none. */
+export function readRevokedFingerprints(dataDir: string): Set<string> {
+  const file = join(dataDir, 'revoked-credentials')
+  try {
+    if (!existsSync(file)) return new Set()
+    return new Set(readFileSync(file, 'utf8').split('\n')
+      .map(line => line.split('#')[0]!.trim().toLowerCase()).filter(Boolean))
+  } catch { return new Set() }
+}
+
+/** Sweep `<state>/worker-homes`: log every credential (masked, fingerprinted — `credential.worker_homes_pending`), delete a credential-bearing home only after a revocation names its fingerprint — the unconditional startup `rmSync` this replaces destroyed the token's inventory before any human could revoke (agent-inbox#2116); homes without credentials are swept as before. */
+export function purgeWorkerHomes(dataDir: string, options: PurgeWorkerHomesOptions = {}): WorkerHomesPurgeReport {
+  const log = options.log ?? (() => {})
+  const report: WorkerHomesPurgeReport = { pending: [], purged: [], swept: 0 }
+  const revoked = readRevokedFingerprints(dataDir)
+  for (const fp of options.revoked ?? []) revoked.add(String(fp).trim().toLowerCase())
+  for (const home of childDirs(join(dataDir, 'worker-homes'))) {
+    const file = join(home, '.git-credentials')
+    let content: string | null = null
+    try {
+      const text = existsSync(file) && statSync(file).isFile() ? readFileSync(file, 'utf8') : null
+      // A credential file with nothing credential-shaped in it holds no live token: no inventory, no gate.
+      if (text !== null && text.split('\n').some(holdsCredential)) content = text
+    } catch { content = null }
+    if (content === null) {
+      rmSync(home, { recursive: true, force: true })
+      report.swept += 1
+      continue
+    }
+    const fingerprint = credentialFingerprint(content)
+    // The marker must name the fingerprint itself, so a marker for one token cannot speak for another home.
+    let named = false
+    try {
+      const marker = join(home, '.git-credentials.revoked')
+      named = existsSync(marker) && readFileSync(marker, 'utf8').toLowerCase().includes(fingerprint)
+    } catch { named = false }
+    const masked = maskSecret(file)
+    if (named || revoked.has(fingerprint)) {
+      rmSync(home, { recursive: true, force: true })
+      report.purged.push(masked)
+    } else {
+      report.pending.push({ file: masked, fingerprint })
+    }
+  }
+  if (report.pending.length) log('warn', 'credential.worker_homes_pending', { count: report.pending.length, files: report.pending.map(p => `${p.file}#${p.fingerprint}`) })
+  if (report.purged.length) log('info', 'credential.worker_homes_purged', { count: report.purged.length, files: report.purged })
+  return report
 }
