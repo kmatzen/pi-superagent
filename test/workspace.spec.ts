@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { afterAll, describe, expect, it, vi } from 'vitest'
-import { checkoutRepository, DELEGATION_TOOLS, decideToolCall, prepareWorkspace, routeOwnerCredential, setupProblems, WorkspaceError, longWait } from '../src/pi/workspace.ts'
+import { checkoutRepository, DELEGATION_TOOLS, decideToolCall, prepareWorkspace, routeOwnerCredential, setupProblems, ticketWriteProblems, WorkspaceError, longWait } from '../src/pi/workspace.ts'
 
 const dirs: string[] = []
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'pi-ws-')); dirs.push(d); return d }
@@ -161,6 +161,42 @@ describe('a worker cannot archive work out of the box (agent-inbox#1504)', () =>
     expect(decideToolCall({ toolName: 'bash', args: { command: 'git push origin main' } }, policy)).toBeUndefined()
     expect(decideToolCall({ toolName: 'bash', args: { command: 'git bundle list-heads /tmp/x.bundle' } }, policy)).toBeUndefined()
     expect(decideToolCall({ toolName: 'bash', args: { command: 'gh repo fork o/r --remote-name fork' } }, policy)).toBeUndefined()
+  })
+})
+
+describe('a worker cannot speak on the ticket thread from bash (agent-inbox#2124)', () => {
+  // PI_SUPERAGENT_BLOCKED ships commented out, so the default deployment blocks no names: only this guard refuses.
+  const policy = { blocked: [], workspace: '/w', allowDelegation: false }
+  const deny = (command: string) => decideToolCall({ toolName: 'bash', args: { command } }, policy)?.deny
+
+  it('refuses ticket edits and reply comments, and names ticket_report as the only channel', () => {
+    for (const command of [
+      'gh issue comment 7 --repo o/r --body x',
+      'gh issue edit 7 --title y',
+      'gh pr comment 8 --body z',
+      'gh issue close 7',
+    ]) {
+      expect(deny(command), command).toMatch(/ticket_report/)
+    }
+    for (const verb of ['reopen', 'label', 'assign', 'delete', 'develop', 'unlock']) {
+      expect(deny(`gh issue ${verb} 7`), verb).toMatch(/ticket_report/)
+    }
+    expect(deny('cd /w/repo && gh issue comment 7 --body "done"')).toMatch(/ticket_report/)
+    expect(ticketWriteProblems('gh issue comment 7')).toMatch(/ticket_report/)
+    expect(ticketWriteProblems('gh pr create')).toBeUndefined()
+  })
+
+  it('leaves every route the mandate needs open', () => {
+    for (const command of [
+      'gh pr create --title t --body b',
+      'gh pr view 8',
+      'gh pr merge 8 --auto',
+      'gh pr checks 8',
+      'gh issue view 7',
+      'gh repo fork o/r --remote-name fork',
+    ]) {
+      expect(decideToolCall({ toolName: 'bash', args: { command } }, policy), command).toBeUndefined()
+    }
   })
 })
 

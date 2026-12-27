@@ -211,6 +211,17 @@ export function bundleWrite(command: string): string | undefined {
     + 'grant you lack. The router publishes a branch you commit here, so a bundle buys nothing (agent-inbox#1504).'
 }
 
+/** A worker's direct `gh issue comment` / `gh issue edit` / `gh pr comment` posts an unjudged message the router
+ *  reads as inbound speech, and its self-talk feeds the report-count loop guard (agent-inbox#2124). */
+const TICKET_WRITE = /\bgh\s+(issue\s+(comment|edit|close|reopen|label|assign|delete|develop|unlock)\b|pr\s+comment\b)/
+
+export function ticketWriteProblems(command: string): string | undefined {
+  if (!TICKET_WRITE.test(command)) return undefined
+  return 'the ticket thread is the router\'s channel and ticket_report is the only channel to it: a direct post '
+    + 'skips the report judge, reads as inbound speech, and feeds the report-count loop guard. Put the result in '
+    + 'your ticket_report summary; the router writes the receipt (agent-inbox#2124).'
+}
+
 export function decideToolCall(call: ToolCall, policy: ToolCallPolicy): { deny: string } | undefined {
   if (!policy.allowDelegation && DELEGATION_TOOLS.includes(call.toolName)) {
     return { deny: `${call.toolName} is closed to a ticket worker: work outside this session has no mandate, no workspace bound, and no report` }
@@ -256,7 +267,9 @@ export function decideToolCall(call: ToolCall, policy: ToolCallPolicy): { deny: 
     const wait = longWait(command)
     if (wait) return { deny: wait }
     const bundle = bundleWrite(command)
-    return bundle ? { deny: bundle } : undefined
+    if (bundle) return { deny: bundle }
+    const ticketWrite = ticketWriteProblems(command)
+    return ticketWrite ? { deny: ticketWrite } : undefined
   }
   if (call.toolName === 'edit' || call.toolName === 'write') {
     const path = String(call.args.path ?? '')
