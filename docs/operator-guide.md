@@ -234,15 +234,20 @@ SIGTERM unheard and the only signal it would answer is the one that loses work.
 Install it once, on macOS:
 
 ```sh
-plist="$(npm root -g)/pi-superagent/launchd/com.example.superagent-health.plist"   # launchd/ in a checkout
-sed "s|__HOME__|$HOME|g" "$plist" > ~/Library/LaunchAgents/com.example.superagent-health.plist
-launchctl load ~/Library/LaunchAgents/com.example.superagent-health.plist
+superagent launchd install
 ```
+
+It renders the shipped `launchd/com.example.superagent-health.plist` with `$HOME`, boots out any job
+already loaded, writes `~/Library/LaunchAgents/com.example.superagent-health.plist`, bootstraps it, and
+ends with the check below, so the command that installed the job also proves it. It is the only path that
+writes; nothing in the runbook is hand-rendered any more.
 
 The job finds `superagent`, `pi` and `herdr` on its own PATH: Homebrew's directories, `/usr/local/bin` and
 `~/.npm-global/bin`. If `command -v superagent` or `command -v pi` prints a directory outside those, as nvm's
-do, add it to the job's PATH. From a checkout, put the script's full path in front of `remedy`, one path and no
-`cd`, and reload the job after every upgrade of the script.
+do, add it to the job's PATH in `launchd/com.example.superagent-health.plist` and run `launchd install`
+again. From a checkout, run `launchd install` from that checkout and again after every upgrade of the
+script: the job runs the `superagent` on its PATH, so a checkout install wants that checkout's script on
+the PATH it gets.
 
 On Linux the pair is a per-state-directory template, because `remedy` acts on one state directory and its exit
 codes are that router's contract. Enable one timer per router, with the state directory escaped by
@@ -260,17 +265,23 @@ list-timers 'superagent-router-watch*'` printing nothing is what a five-minute f
 outside: on 2026-11-30 a worker's probe killed the live router with `pgrep -x pi`, and nothing started it again
 for five minutes.
 
-A job installed from an older file heals nothing. The one to look for runs `cd $HOME/git/` plus a checkout path
-and then `./scripts/superagent`, which checks and heals whatever repository that path names today, and whose
-only remedy is `start`: it answers "already running" every five minutes over a stalled router. Read what is
-installed, then re-render and reload it from the file above:
+A job installed from an older file heals nothing. The one to look for runs `cd $HOME/git/` plus a checkout
+path and then `./scripts/superagent status`, which checks and heals whatever repository that path names
+today, and whose only remedy is `start`: it answers "already running" every five minutes over a stalled
+router. You no longer read `launchctl print` and compare by eye — `launchd check` is that comparison, and
+the repo test runs it, so the runbook and the code cannot drift apart. It renders the shipped plist with
+`$HOME`, compares its command against the installed file and the arguments `launchctl print` reports for
+`gui/$(id -u)/com.example.superagent-health`, and refuses a command that is the `cd`-into-a-checkout form
+or lacks `--respect-stop remedy`. Any difference exits non-zero naming the installed command, the shipped
+one, and the fix:
 
 ```sh
-launchctl print "gui/$(id -u)/com.example.superagent-health" | grep -A4 arguments    # what runs now
-launchctl bootout "gui/$(id -u)/com.example.superagent-health"
-sed "s|__HOME__|$HOME|g" "$plist" > ~/Library/LaunchAgents/com.example.superagent-health.plist
-launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.example.superagent-health.plist
+superagent launchd check    # read-only: the installed job (file and loaded) against the shipped plist
+superagent launchd install  # the only path that writes: render, bootout, write, bootstrap, prove
 ```
+
+Run the check after every upgrade of the package; a check that exits 0 is the record that the watchdog on
+the box is the watchdog in the package.
 
 `/tmp/superagent-health.log` carries every pass, each line dated, so a remedy that repeats reads as one:
 `2026-11-09T15:20:03Z health: running and not beating: health.json is 16 min old ...; restarting the router`.

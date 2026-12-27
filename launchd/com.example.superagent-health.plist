@@ -13,17 +13,19 @@
      SIGKILL, the one signal no process can refuse: five minutes cannot meet it. `backup` costs nothing on the
      passes after the first of the day, so the daily copy rides the minute job. systemd/, on Linux, is the pair
      of units that runs the same pass there.
-     Install it by replacing every __HOME__ with your home directory (launchd does not expand ~):
-       sed "s|__HOME__|$HOME|g" com.example.superagent-health.plist \
-         > ~/Library/LaunchAgents/com.example.superagent-health.plist
-       launchctl load ~/Library/LaunchAgents/com.example.superagent-health.plist
-     It runs the INSTALLED `superagent`, the one the package puts on your PATH. Never rewrite the command as
+     Install it with `superagent launchd install`: it replaces every __HOME__ with your home directory
+     (launchd expands neither ~ nor $HOME), boots out any job already loaded, writes
+     ~/Library/LaunchAgents/com.example.superagent-health.plist and bootstraps it. It runs the INSTALLED
+     `superagent`, the one the package puts on your PATH. Never rewrite the command as
      `cd $HOME/git/CHECKOUT` followed by `./scripts/superagent ...`, because the job then checks, and heals,
-     whatever repository that path names today; the repo test rejects that form. From a checkout, put the
-     script's FULL PATH in front of `respect-stop` (one path, no `cd`), and reload the job every upgrade. A job
-     installed before this one runs `status ... || ... start`, which heals nothing on a stall: `launchctl print
-     gui/$(id -u)/com.example.superagent-health` shows the command it runs. Re-render the file above and reload
-     the job to move it. -->
+     whatever repository that path names today; the repo test rejects that form. After every upgrade of the
+     script, run `superagent launchd check`: it compares the installed file and the arguments
+     `launchctl print` reports for gui/$(id -u)/com.example.superagent-health against this file rendered
+     with your home, refuses a command that does not run `remedy` with the respect-stop flag, or is in the
+     cd form above, and exits
+     non-zero naming the installed command and the shipped one. A job installed before this one runs
+     `status ... || ... start`, which heals nothing on a stall: that is the difference check names, and
+     install heals. -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.example.superagent-health</string>
