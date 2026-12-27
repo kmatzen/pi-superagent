@@ -96,8 +96,12 @@ describe('serialisation gate', () => {
   })
 
   it('an older PR carrying merge-group:<path>:<n> passes the newer one: the label is the declared order', () => {
+    // A declared order lifts serialisation; the format-scope duty on the shared path stays on, so the fixture carries a clean diff and CI's GIT_BASE_REF.
+    const { dir, base } = gitRepo({ [HOT]: ORIGINAL })
+    commit(dir, { [HOT]: ORIGINAL.replace('const value7 = 7;', 'const value7 = 7 + 1;') })
     const board = [prRow(101, '2026-12-20T10:00:00Z', [HOT], [`merge-group:${HOT}:1`]), prRow(102, '2026-12-22T09:00:00Z', [HOT])]
-    expect(check(board, 102).status, say(check(board, 102))).toBe(0)
+    const r = check(board, 102, { GIT_BASE_REF: base }, dir)
+    expect(r.status, say(r)).toBe(0)
   })
 
   it('a merge-group label for a different path does not license this path', () => {
