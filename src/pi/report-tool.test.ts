@@ -1,6 +1,10 @@
 /** agent-inbox#2079: the "under US$100: decide, buy, report" ruling lived only in prose (the operator's "why did i
  *  have to ask for it?" at 0 of $100 spent is its cost). The ask path itself now refuses: classification reads the
  *  report's structured fields, never the sentence's tone. */
+/** agent-inbox#2087: "set wakeInMinutes to when awaited work is actually due (not a round 30)" lived only in
+ *  AGENTS.md prose, and the gate range-checked alone, so a guessed 30 was accepted exactly like a computed 100 —
+ *  a 90-minute build woken twice early, a 6-hour job a dozen times, paid no-op sessions with nothing in the
+ *  ledger recording why the cadence was chosen. The ETA is now a field the gate checks. */
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -103,5 +107,90 @@ describe('ticket_report refuses a delegated spend ask (agent-inbox#2079)', () =>
     const authorised: PaidEvent = { at, ticket: 'github:#1', tool: 'subagent', model: 'paid/model', authorizedUsd: 3, capUsd: 5, spendCapUsd: 25 }
     appendLedger(authorised, dir)
     expect(readSpendEnvelope(dir, 25, at)).toEqual({ enabled: true, remainingUSD: 22 })
+  })
+})
+
+const wakeHarness = () => {
+  const filed: Array<{ state: string; wake?: number }> = []
+  const reporter: Reporter = (state, _summary, _question, _origin, _pulls, wake) => { filed.push({ state, wake }); return 'recorded' }
+  return { filed, tool: reportTool(reporter) }
+}
+
+const waitingOn = (wakeInMinutes: number, extra: Record<string, unknown> = {}) => ({
+  state: 'waiting', summary: 'run 31 trains; the suite finishes on its own.', wakeInMinutes, ...extra,
+})
+
+describe('ticket_report makes a waiting ETA a number (agent-inbox#2087)', () => {
+  it('refuses wakeInMinutes 30 for a 95-minute ETA, printing the computed 100', () => {
+    const { filed, tool } = wakeHarness()
+    const res = tool.execute('w1', waitingOn(30, { expectedDurationMinutes: 95 }))
+    expect(res.isError, 'a guessed round 30 for a 95-minute job is refused').toBe(true)
+    expect(res.content[0]!.text, 'the refusal names the wake the ETA computes').toContain('100')
+    expect(filed, 'a refused wake files nothing, so the worker can fix it and re-report').toEqual([])
+  })
+
+  it('accepts the same call at wakeInMinutes 100: the wake covers the ETA plus the buffer', () => {
+    const { filed, tool } = wakeHarness()
+    const res = tool.execute('w2', waitingOn(100, { expectedDurationMinutes: 95 }))
+    expect(res.isError).toBeUndefined()
+    expect(filed).toEqual([{ state: 'waiting', wake: 100 }])
+  })
+
+  it('accepts wakeInMinutes 30 when the ETA is 30: the round number is justified', () => {
+    const { filed, tool } = wakeHarness()
+    expect(tool.execute('w3', waitingOn(30, { expectedDurationMinutes: 30 })).isError,
+      'a round wake the stated duration explains is exactly the wake the prose asked for').toBeUndefined()
+    expect(filed).toEqual([{ state: 'waiting', wake: 30 }])
+  })
+
+  it('refuses a waiting report with no ETA: a bare wakeInMinutes records no basis for the cadence', () => {
+    const { filed, tool } = wakeHarness()
+    const res = tool.execute('w4', waitingOn(60))
+    expect(res.isError, 'the field the prose demanded is now the field the gate reads').toBe(true)
+    expect(res.content[0]!.text).toContain('expectedDurationMinutes')
+    expect(filed).toEqual([])
+  })
+
+  it('refuses a round wake the stated duration does not explain at a non-boundary ETA: 90 for a 61-minute job', () => {
+    const { filed, tool } = wakeHarness()
+    const res = tool.execute('w5', waitingOn(90, { expectedDurationMinutes: 61 }))
+    expect(res.isError, '90 covers 61+5, so this refusal is the roundness predicate, not the range').toBe(true)
+    expect(res.content[0]!.text).toContain('66')
+    expect(filed).toEqual([])
+  })
+
+  it('accepts dueAt as the ETA: a 90-minute due date gates the same way', () => {
+    const dueAt = new Date(Date.now() + 90 * 60_000).toISOString()
+    const early = wakeHarness()
+    const res = early.tool.execute('w6', waitingOn(30, { dueAt }))
+    expect(res.isError).toBe(true)
+    expect(res.content[0]!.text).toContain('95')
+    const onTime = wakeHarness()
+    expect(onTime.tool.execute('w7', waitingOn(100, { dueAt })).isError).toBeUndefined()
+    expect(onTime.filed).toEqual([{ state: 'waiting', wake: 100 }])
+  })
+
+  it('derives the wake from dueAt when wakeInMinutes is absent: due - now + buffer reaches the reporter', () => {
+    const { filed, tool } = wakeHarness()
+    const res = tool.execute('w8', { state: 'waiting', summary: 'run 31 trains.', dueAt: new Date(Date.now() + 90 * 60_000).toISOString() })
+    expect(res.isError).toBeUndefined()
+    expect(filed, 'the wake is computed, not typed').toEqual([{ state: 'waiting', wake: 95 }])
+  })
+
+  it('refuses a dueAt that is not a timestamp: the gate measures, so a malformed ETA cannot pass', () => {
+    const { tool } = wakeHarness()
+    expect(tool.execute('w9', waitingOn(100, { dueAt: 'tomorrow afternoon' })).isError).toBe(true)
+  })
+
+  it('keeps the gate on waiting: a blocked report can still watch on a bare wakeInMinutes', () => {
+    const { filed, tool } = wakeHarness()
+    expect(tool.execute('w10', { state: 'blocked', summary: 'The pod is idle.', question: 'Stop it?', wakeInMinutes: 30 }).isError).toBeUndefined()
+    expect(filed.map(f => f.state)).toEqual(['blocked'])
+  })
+
+  it('carries expectedDurationMinutes (number) and dueAt (string) in the tool schema', () => {
+    const props = reportTool(() => 'recorded').parameters.properties as Record<string, { type?: string }>
+    expect(props.expectedDurationMinutes?.type).toBe('number')
+    expect(props.dueAt?.type).toBe('string')
   })
 })
