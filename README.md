@@ -86,8 +86,13 @@ outcome through a tool call, which lets the router distinguish a finished run fr
 a crash. The router stores the ticket on disk, so after a restart it can find the worker and pick
 up the conversation. [Architecture](docs/architecture.md) · [Design decisions](docs/design-decisions.md)
 
-The ticket engine comes from DeepSeek’s dsh-superagent-prototype. Three TLA+ models check how
-tickets, incoming messages and worker tabs behave when events arrive in different orders. The models check
+The ticket engine comes from DeepSeek’s dsh-superagent-prototype. Nine TLA+ models check how tickets,
+incoming messages, worker tabs, launch grants, the ready sweep, the launch budget, triage, compaction and
+goal state behave when events arrive in different orders:
+[`Ticket.tla`](formal/Ticket.tla) · [`Intake.tla`](formal/Intake.tla) · [`IntakeGrant.tla`](formal/IntakeGrant.tla) ·
+[`Sweep.tla`](formal/Sweep.tla) · [`Workers.tla`](formal/Workers.tla) · [`TicketBudget.tla`](formal/TicketBudget.tla) ·
+[`Triage.tla`](formal/Triage.tla) · [`Compaction.tla`](formal/Compaction.tla) · [`GoalLifecycle.tla`](formal/GoalLifecycle.tla).
+The models check
 the design: `scripts/check-formal` reads `formal/`, never `src/`, so a code change that leaves the design is
 caught by `npx vitest run` and not by TLC.
 [Upstream project](https://github.com/deepseek-ai/dsh-superagent-prototype) ·
@@ -100,7 +105,7 @@ npm install
 npm run check            # Type-check and run the test suite
 npm run check:packed     # Install the tarball and exercise both the CLI and the pi extension (from a checkout;
                          # the installed package does not ship the script)
-scripts/check-formal     # Check all three models (about 17 minutes with a JDK, measured 2026-11-11)
+scripts/check-formal     # Model-check every configuration in formal/ (needs a JDK; runs nightly in CI)
 .github/workflows/ci.yml # GitHub Actions: typecheck and tests on every pull request and push, the formal
                          # check nightly
 ```
