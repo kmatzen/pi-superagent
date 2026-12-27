@@ -173,10 +173,19 @@ describe('a ready report gated on the processes this run left alive (agent-inbox
     return { child, pid: child.pid }
   }
 
+  // Field 22 of stat (start time, the probe's age source) is documented (blocked-turn.spec) not to answer for spawned children on the CI box; the gate reads it directly so a procfs gap is a skip and a probe regression a failure.
+  const starttime = (pid: number): number => {
+    try {
+      const stat = readFileSync(`/proc/${String(pid)}/stat`, 'utf8')
+      return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19])
+    } catch { return -1 }
+  }
+  const procfsAnswers = async (pid: number): Promise<boolean> =>
+    untilOk(() => starttime(pid) > 0 && starttime(process.pid) > 0)
+
   it.skipIf(!linux)('refuses a ready report while a child this run started is alive, and files no report', async (ctx) => {
     const { child, pid } = spawnChild()
-    const visible = await untilOk(() => existsSync(`/proc/${String(pid)}/stat`) && existsSync(`/proc/${String(process.pid)}/stat`))
-    if (!visible) ctx.skip(`this runner's procfs shows no spawned child (pid ${String(pid)})`)
+    if (!await procfsAnswers(pid)) ctx.skip(`this runner's procfs gives no start time for a spawned child (pid ${String(pid)}: stat reads ${String(starttime(pid))}, self ${String(starttime(process.pid))})`)
     const filed: string[] = []
     const tool = reportTool(state => { filed.push(state); return 'recorded' }, { liveChild: () => liveChildrenOf([pid], process.pid, 0) })
 
@@ -202,8 +211,7 @@ describe('a ready report gated on the processes this run left alive (agent-inbox
 
   it.skipIf(!linux)('forgives a live child younger than the grace window, so a finishing turn is not refused', async (ctx) => {
     const { child, pid } = spawnChild()
-    const visible = await untilOk(() => existsSync(`/proc/${String(pid)}/stat`))
-    if (!visible) ctx.skip(`this runner's procfs shows no spawned child (pid ${String(pid)})`)
+    if (!await procfsAnswers(pid)) ctx.skip(`this runner's procfs gives no start time for a spawned child (pid ${String(pid)})`)
     // The fixture child is seconds old; 3600 is the grace, and the probe's window is what a test pins.
     expect(liveChildrenOf([pid], process.pid, 3600), 'a child being closed by the turn is not a leak').toBeUndefined()
     child.kill('SIGKILL')
