@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/kmatzen/pi-superagent/src/core/dependency-rows.schema.json",
+  "title": "DependencyRow",
+  "description": "One dependency a goal loop tracks, written as a falsifiable probe: an exact command, the answer that resolves it, when it was last measured, and how long that measurement is trusted. A row without these fields cannot be re-probed, so it cannot be written: a blocker recorded once would otherwise be re-displayed on every wake as fact (inbox#2024).",
+  "type": "object",
+  "required": ["command", "expected", "measured_on", "reprobe_hours"],
+  "properties": {
+    "command": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The exact command that measures this dependency, runnable as written."
+    },
+    "expected": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The answer that resolves the dependency, stated so the probe is falsifiable."
+    },
+    "measured_on": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO 8601 timestamp of the run that produced this row's answer. Non-null: a row with no measurement time has no due time and can never be re-probed."
+    },
+    "reprobe_hours": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "Hours a measurement is trusted. A wake acts on the row only while now - measured_on <= reprobe_hours; past that the row is overdue and forces a re-probe."
+    },
+    "note": {
+      "type": "string",
+      "description": "Optional context for a human reader. It carries no force: the gates read the four probe fields."
+    }
+  },
+  "additionalProperties": false
+}

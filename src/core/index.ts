@@ -18,3 +18,6 @@ export { declineMessage, declineNoticeId, declineText, isDecline, ownerOnThread 
 export { Graph } from './graph.ts'
 export { Locks, lockKey, fenceKey, type LockLease, type LockStore } from './lock.ts'
 export { key } from './ids.ts'
+export { checkDependencyRowsForWrite, dependencyRowSchema, dependencyRowWriteErrors, dependencyRowDueMs,
+  dependencyRowsMain, evaluateDependencyRows, validateAgainstSchema, DEPENDENCY_ROWS_RC,
+  type DependencyRow, type DependencyRowsIo, type DependencyRowsVerdict, type WakeRowsInput } from './dependency-rows.ts'
