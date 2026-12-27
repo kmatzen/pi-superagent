@@ -1,6 +1,6 @@
 /** The worker's side of the chain lock (agent-inbox#1315): a tool, so the refusal is words the worker reads mid-run. */
-import type { AcquireResult, CheckResult, RebaseLock, RebaseLocks } from './stack.ts'
-import type { ReportTool } from './report-tool.ts'
+import { verifyBase, type AcquireResult, type CheckResult, type PullRefs, type RebaseLock, type RebaseLocks, type VerifiedBase } from './stack.ts'
+import type { AsyncReportTool } from './report-tool.ts'
 
 export interface ChainIdentity {
   /** The worker's own ticket thread (`#62`), from the router's env — a worker knows its issue number, not the router's ticket id. */
@@ -69,13 +69,25 @@ export function checkMessage(result: CheckResult, branch: string): string {
     + ' re-read your base, rebase if it moved, then push.'
 }
 
-export function chainRebaseLockTool(locks: RebaseLocks, who: ChainIdentity, now: () => number = () => Date.now()): ReportTool {
+/** The refusal when GitHub's read of the base disagrees with the args: it names the base GitHub reports and the exact argument to restate, because "wrong base" retried with the same number is the collision again. */
+export function baseMismatchMessage(pr: number, v: Extract<VerifiedBase, { ok: false }>): string {
+  const real = v.basePr ? `#${v.basePr}` : `the branch ${v.baseRef}`
+  const stated = v.statedPr ? `#${v.statedPr}` : String(v.statedBranch)
+  return `refused: GitHub was read, and #${pr} does not sit on ${stated}. Its base branch is ${v.baseRef} — its base is ${real}, not ${stated}. `
+    + 'A lock keyed on the number you typed sits on a chain nobody is rebasing, and the workers on your real chain never see you. '
+    + `Acquire again with ${v.basePr ? `basePr: ${v.basePr}` : `baseBranch: ${v.baseRef}`} — the base GitHub reports — and rebase onto that.`
+}
+
+export function chainRebaseLockTool(locks: RebaseLocks, who: ChainIdentity, now: () => number = () => Date.now(),
+                                    baseOf?: (repo: string, pr: number) => Promise<PullRefs>): AsyncReportTool {
   return {
     name: 'chain_rebase_lock', label: 'Take the chain rebase lock',
     description: 'Take the exclusive rebase lock on a stacked pull-request chain before rebasing it. Two workers cannot hold one '
       + 'chain: the second is refused and must not touch the branch. Use it whenever a stacked pull request (its description says '
-      + '"Stacked on #N") needs a rebase onto its base. basePr is the pull request number it is stacked on — from that prose — and '
-      + 'baseBranch the branch it rebases onto when the stack names a branch, not a number. Call action=acquire first, action=renew '
+      + '"Stacked on #N") needs a rebase onto its base. basePr is the pull request yours is stacked on and baseBranch the branch '
+      + 'it rebases onto when the stack names a branch; when your pr is given the tool reads the base GitHub reports for it, '
+      + 'refuses with that base when your number disagrees, and keys the chain from the read — the number from the prose is a '
+      + 'claim the tool verifies, not the chain identity. Call action=acquire first, action=renew '
       + 'if the rebase runs long, action=check with the fence it granted immediately before you push, action=release when your push '
       + 'is up. A lock nobody renews for 20 minutes is takeable by the next worker, so a crash cannot strand the chain — and if it '
       + 'runs out under you, action=check is what tells you before the push, not after.',
@@ -86,21 +98,35 @@ export function chainRebaseLockTool(locks: RebaseLocks, who: ChainIdentity, now:
         branch: { type: 'string', description: 'The branch you are about to rebase.' },
         repo: { type: 'string', description: 'owner/name; defaults to this ticket\'s repository.' },
         pr: { type: 'number', description: 'Your own pull request number, once it has one.' },
-        basePr: { type: 'number', description: 'The pull request yours is stacked on, from its description.' },
+        basePr: { type: 'number', description: 'The pull request yours is stacked on; with pr given the tool verifies it against the base GitHub reports.' },
         baseBranch: { type: 'string', description: 'The branch it rebases onto, when the stack names a branch.' },
         fence: { type: 'number', description: 'The fence from your acquire/renew grant, for action=check.' },
       },
       required: ['action', 'branch'],
     },
-    execute: (_id, args) => {
+    execute: async (_id, args) => {
       const a = args as unknown as { action: string; branch: string; repo?: string; pr?: number; basePr?: number; baseBranch?: string; fence?: number }
       const repo = (a.repo ?? who.repo ?? '').trim()
       if (!repo) {
         return { isError: true, content: [{ type: 'text' as const, text: 'a chain lock needs the repository: pass repo as owner/name.' }] }
       }
+      const pr = a.pr ? Number(a.pr) : undefined
+      let base: { basePr?: number; baseBranch?: string } = { ...(a.basePr ? { basePr: Number(a.basePr) } : {}),
+        ...(a.baseBranch ? { baseBranch: a.baseBranch } : {}) }
+      // The prose number is a claim, not the chain (agent-inbox#2127): acquire and renew key by the base GitHub
+      // reports; check and release read the recorded link, so their prose args stay unverified fallbacks.
+      let chain: string | undefined
+      if (pr && baseOf && (a.action === 'acquire' || a.action === 'renew')) {
+        const read = await baseOf(repo, pr).catch(() => undefined)
+        const statedHead = base.basePr && base.basePr !== pr
+          ? (await baseOf(repo, base.basePr).catch(() => undefined))?.headRef : undefined
+        const v = verifyBase(locks.links, repo, read, base, statedHead)
+        if (v && !v.ok) return { content: [{ type: 'text' as const, text: baseMismatchMessage(pr, v) }] }
+        if (v) { base = v.base; chain = v.chain }
+      }
       const req = { repo, thread: who.thread, holder: who.holder, branch: String(a.branch ?? '').trim(),
-        ...(a.pr ? { pr: Number(a.pr) } : {}), ...(a.basePr ? { basePr: Number(a.basePr) } : {}),
-        ...(a.baseBranch ? { baseBranch: a.baseBranch } : {}),
+        ...(pr ? { pr } : {}), ...base,
+        ...(chain ? { chain } : {}),
         ...(a.fence !== undefined && Number.isFinite(Number(a.fence)) ? { fence: Number(a.fence) } : {}) }
       const text = a.action === 'release' ? releaseMessage(locks.release(req), req.branch)
         : a.action === 'check' ? checkMessage(locks.check(req), req.branch)

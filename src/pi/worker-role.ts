@@ -12,7 +12,7 @@ import {
   MERGE_SURFACE_REFUSED, MERGE_SURFACE_UNREADABLE, pullEvidenceReader, trunkChecksState, CI_STATE,
   type EvidenceProblem, type GhPull, type LatestHumanReview,
 } from './merge-evidence.ts'
-import { openRebaseLocks } from './stack.ts'
+import { openRebaseLocks, type PullRefs } from './stack.ts'
 import { guardExtension, type ToolCallPolicy } from './workspace.ts'
 import { parsePaidModelLabels, readSpendEnvelope, spendCapOf } from './delegation.ts'
 import { declaredChildShape, declaredCostUsd, paidGuard } from './paid-lane.ts'
@@ -331,10 +331,18 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   const stackLocks = stateDir ? openRebaseLocks(join(stateDir, 'tickets.db')) : undefined
   if (stackLocks) {
     const thread = issue ? `#${issue}` : basename(dir)
+    // The base the worker types is prose (agent-inbox#2127): the tool checks it against the refs GitHub reports, read with pullEvidence's gh call.
+    const chainPullRefs = async (repo: string, pr: number): Promise<PullRefs> => {
+      const p = await ghJson(['api', `repos/${repo}/pulls/${pr}`]).catch(() => undefined) as
+        | { base?: { ref?: string }; head?: { ref?: string } }
+        | undefined
+      return { ...(typeof p?.base?.ref === 'string' ? { baseRef: p.base.ref } : {}),
+        ...(typeof p?.head?.ref === 'string' ? { headRef: p.head.ref } : {}) }
+    }
     pi.registerTool(chainRebaseLockTool(stackLocks, {
       thread, holder: `${thread} (${basename(dir)})`,
       ...(env.PI_SUPERAGENT_HOME_REPO ? { repo: env.PI_SUPERAGENT_HOME_REPO } : {}),
-    }))
+    }, () => Date.now(), chainPullRefs))
   }
   let held: { draft: { state: string; summary: string; question?: string | null }; gaps?: string[] } | undefined
   const judgeReport = (draft: { state: string; summary: string; question?: string | null }): { block?: string } => {

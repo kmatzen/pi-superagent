@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { SqliteRepositories } from '../src/pi/store.ts'
-import { LINKS_KEY, LOCKS_KEY, RebaseLocks, REBASE_LOCK_STALE_MS, linksAbove, rebaseLockName, wakeStackAbove, type ChainLink, type RebaseLock, type StackWake } from '../src/pi/stack.ts'
+import { LINKS_KEY, LOCKS_KEY, RebaseLocks, REBASE_LOCK_STALE_MS, linksAbove, rebaseLockName, wakeStackAbove, type ChainLink, type PullRefs, type RebaseLock, type StackWake } from '../src/pi/stack.ts'
 import { lockKey } from '../src/core/index.ts'
 import { chainRebaseLockTool } from '../src/pi/stack-tool.ts'
 
@@ -42,7 +42,7 @@ const link62 = { repo: REPO, thread: '#62', holder: '#62 (aaaa)', branch: 'wt/ci
 const link63 = { repo: REPO, thread: '#63', holder: '#63 (bbbb)', branch: 'wt/report-bar', pr: 63, basePr: 62 }
 
 describe('the chain rebase lock', () => {
-  it('refuses the second worker on a chain and names the chain, the holder, and the branch it must not touch', () => {
+  it('refuses the second worker on a chain and names the chain, the holder, and the branch it must not touch', async () => {
     const c = useClock()
     const { locks } = memoryLocks(c.clock)
     const first = locks.acquire(link62)
@@ -54,7 +54,7 @@ describe('the chain rebase lock', () => {
     expect(second.lock?.holder).toBe('#62 (aaaa)')
 
     const tool = chainRebaseLockTool(locks, { thread: '#63', holder: '#63 (bbbb)', repo: REPO }, c.now)
-    const said = tool.execute('c1', { action: 'acquire', branch: 'wt/report-bar', pr: 63, basePr: 62 }).content[0]!.text
+    const said = (await tool.execute('c1', { action: 'acquire', branch: 'wt/report-bar', pr: 63, basePr: 62 })).content[0]!.text
     expect(said).toContain('refused')
     expect(said, 'the chain it cannot rebase').toContain(first.chain)
     expect(said, 'and by whom').toContain('#62 (aaaa)')
@@ -136,25 +136,57 @@ describe('the chain rebase lock', () => {
     expect(workerB.acquire(link63).granted, 'the release lands in the store, not in one process').toBe(true)
   })
 
-  it('speaks through the worker\'s tool, and the tool is the refusal the worker reads', () => {
+  it('speaks through the worker\'s tool, and the tool is the refusal the worker reads', async () => {
     const c = useClock()
     const { locks } = memoryLocks(c.clock)
     const tool = chainRebaseLockTool(locks, { thread: '#62', holder: '#62 (aaaa)', repo: REPO }, c.now)
-    expect(tool.execute('c', { action: 'acquire', branch: 'wt/ci-smoke-honesty', pr: 62, basePr: 61 }).content[0]!.text)
+    expect((await tool.execute('c', { action: 'acquire', branch: 'wt/ci-smoke-honesty', pr: 62, basePr: 61 })).content[0]!.text)
       .toContain('lock held: chain kmatzen/cubist#61')
-    expect(tool.execute('c', { action: 'renew', branch: 'wt/ci-smoke-honesty', pr: 62, basePr: 61 }).content[0]!.text,
+    expect((await tool.execute('c', { action: 'renew', branch: 'wt/ci-smoke-honesty', pr: 62, basePr: 61 })).content[0]!.text,
       'a renew of a chain the worker holds moves its own clock').toContain('lock held')
 
     const other = chainRebaseLockTool(locks, { thread: '#63', holder: '#63 (bbbb)', repo: REPO }, c.now)
     const noRepo = chainRebaseLockTool(locks, { thread: '#63', holder: '#63 (bbbb)' }, c.now)
-    expect(other.execute('c', { action: 'renew', branch: 'wt/report-bar', pr: 63, basePr: 62 }).content[0]!.text)
+    expect((await other.execute('c', { action: 'renew', branch: 'wt/report-bar', pr: 63, basePr: 62 })).content[0]!.text)
       .toContain('is being rebased by someone else')
-    expect(other.execute('c', { action: 'release', branch: 'wt/report-bar', pr: 63, basePr: 62 }).content[0]!.text)
+    expect((await other.execute('c', { action: 'release', branch: 'wt/report-bar', pr: 63, basePr: 62 })).content[0]!.text)
       .toContain('not released')
-    expect(tool.execute('c', { action: 'release', branch: 'wt/ci-smoke-honesty', pr: 62, basePr: 61 }).content[0]!.text)
+    expect((await tool.execute('c', { action: 'release', branch: 'wt/ci-smoke-honesty', pr: 62, basePr: 61 })).content[0]!.text)
       .toContain('released: chain kmatzen/cubist#61 is free')
-    expect(noRepo.execute('c', { action: 'acquire', branch: 'wt/report-bar', pr: 63, basePr: 62 }).isError,
+    expect((await noRepo.execute('c', { action: 'acquire', branch: 'wt/report-bar', pr: 63, basePr: 62 })).isError,
       'a chain lock with no repository named is a question, not a lock').toBe(true)
+  })
+
+  it('refuses a basePr GitHub disagrees with, names the base it reports, and keys the granted lock from the read', async () => {
+    const c = useClock()
+    const { locks } = memoryLocks(c.clock)
+    // GitHub's own facts, the refs the merge gate's reader answers for a pull request: #62 sits on #61's head branch.
+    const pullRefs = async (_repo: string, pr: number): Promise<PullRefs> =>
+      ({ 61: { baseRef: 'main', headRef: 'wt/prep' },
+        62: { baseRef: 'wt/prep', headRef: 'wt/ci-smoke-honesty' },
+        99: { baseRef: 'main', headRef: 'wt/something-else' } } as Record<number, PullRefs>)[pr] ?? {}
+    // #61's worker takes its chain first, and gives it back when its rebase lands.
+    const root = locks.acquire({ repo: REPO, thread: '#61', holder: '#61 (9999)', branch: 'wt/prep', pr: 61 })
+    expect(locks.release({ repo: REPO, holder: '#61 (9999)', branch: 'wt/prep', chain: root.chain! }).released).toBe(true)
+
+    const tool = chainRebaseLockTool(locks, { thread: '#62', holder: '#62 (aaaa)', repo: REPO }, c.now, pullRefs)
+    // The worker copies the wrong number out of the prose: it says #99.
+    const typed = (await tool.execute('c1', { action: 'acquire', branch: 'wt/ci-smoke-honesty', pr: 62, basePr: 99 })).content[0]!.text
+    expect(typed, 'the prose number is refused, not granted').toContain('refused')
+    expect(typed, 'the refusal corrects with the base GitHub reports').toContain('its base is #61')
+    expect(locks.locks[`${REPO.toLowerCase()}#99`], 'the typed number keys no chain').toBeUndefined()
+
+    // The same worker states the base as a branch, and the read disagrees with that claim too.
+    const branch = (await tool.execute('c2', { action: 'acquire', branch: 'wt/ci-smoke-honesty', pr: 62, baseBranch: 'main' })).content[0]!.text
+    expect(branch).toContain('refused')
+    expect(branch, 'the branch claim is corrected to the pull request stacked under it').toContain('its base is #61')
+
+    // Restated with the base GitHub reports, the lock lands on the chain key #61's worker locked.
+    const fixed = (await tool.execute('c3', { action: 'acquire', branch: 'wt/ci-smoke-honesty', pr: 62, basePr: 61 })).content[0]!.text
+    expect(fixed, 'the corrected statement takes the chain').toContain('lock held')
+    expect(locks.links['pr:kmatzen/cubist#62']!.chain, 'the granted lock lands on the chain key #61\'s worker locked, not one keyed #99')
+      .toBe(root.chain)
+    expect(locks.locks[root.chain!]!.holder).toBe('#62 (aaaa)')
   })
 })
 
@@ -227,7 +259,7 @@ describe('the generation a lock grant carries', () => {
     expect(takeover.fence, 'and the chain starts a new generation').toBeGreaterThan(first.fence!)
   })
 
-  it('refuses the generation a takeover displaced, at the minute the worker names as its push', () => {
+  it('refuses the generation a takeover displaced, at the minute the worker names as its push', async () => {
     const c = useClock()
     const { locks, warned } = memoryLocks(c.clock)
     const mine = locks.acquire(link62)
@@ -238,8 +270,8 @@ describe('the generation a lock grant carries', () => {
     expect(checked.current, 'the displaced generation does not stand on the chain').toBe(false)
     expect(checked.holder, 'and the answer names who does').toBe(link63.holder)
 
-    const said = toolFor(locks, { thread: '#62', holder: link62.holder }, c.now)
-      .execute('c1', { action: 'check', branch: link62.branch, pr: 62, basePr: 61, fence: mine.fence! }).content[0]!.text
+    const said = (await toolFor(locks, { thread: '#62', holder: link62.holder }, c.now)
+      .execute('c1', { action: 'check', branch: link62.branch, pr: 62, basePr: 61, fence: mine.fence! })).content[0]!.text
     expect(said).toContain('STOP')
     expect(said, 'the push is the step to stop').toContain(`do not push ${link62.branch}`)
     expect(said, 'the new holder, by the words a refusal says back').toContain(link63.holder)
@@ -247,7 +279,7 @@ describe('the generation a lock grant carries', () => {
     expect(warned.filter(w => w.event === 'stack.check_stale'), 'every stale read is on the log, the tool call included').toHaveLength(2)
   })
 
-  it('refuses it too when the lease ran out and nobody took the chain: an open chain is not a safe push', () => {
+  it('refuses it too when the lease ran out and nobody took the chain: an open chain is not a safe push', async () => {
     const c = useClock()
     const { locks } = memoryLocks(c.clock)
     const mine = locks.acquire(link62)
@@ -255,19 +287,19 @@ describe('the generation a lock grant carries', () => {
     const checked = locks.check({ ...link62, fence: mine.fence! })
     expect(checked.current).toBe(false)
     expect(checked.open, 'nobody stands on it, so nothing collides yet').toBe(true)
-    const said = toolFor(locks, { thread: '#62', holder: link62.holder }, c.now)
-      .execute('c1', { action: 'check', branch: link62.branch, pr: 62, basePr: 61, fence: mine.fence! }).content[0]!.text
+    const said = (await toolFor(locks, { thread: '#62', holder: link62.holder }, c.now)
+      .execute('c1', { action: 'check', branch: link62.branch, pr: 62, basePr: 61, fence: mine.fence! })).content[0]!.text
     expect(said).toContain('STOP')
     expect(said, 'the rebase is the stale part, not only the lock').toContain('rebase')
   })
 
-  it('says the chain is the caller\'s when its own generation still stands, and reads without renewing', () => {
+  it('says the chain is the caller\'s when its own generation still stands, and reads without renewing', async () => {
     const c = useClock()
     const { locks } = memoryLocks(c.clock)
     const mine = locks.acquire(link62)
     c.advance(19)
-    const said = toolFor(locks, { thread: '#62', holder: link62.holder }, c.now)
-      .execute('c1', { action: 'check', branch: link62.branch, pr: 62, basePr: 61, fence: mine.fence! }).content[0]!.text
+    const said = (await toolFor(locks, { thread: '#62', holder: link62.holder }, c.now)
+      .execute('c1', { action: 'check', branch: link62.branch, pr: 62, basePr: 61, fence: mine.fence! })).content[0]!.text
     expect(said).toContain('lock is yours')
     expect(said, 'and it is the push the check clears').toContain(`Push ${link62.branch}`)
     c.advance(2)
