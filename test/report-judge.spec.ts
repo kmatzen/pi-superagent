@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { JUDGE_SYSTEM, issueFromText, issuePage, judgeGate, judgePrompt, makeJudge, parseVerdict } from '../src/pi/report-judge.ts'
+import { JUDGE_SYSTEM, issueFromText, issuePage, judgeGate, judgePrompt, makeJudge, parseVerdict, quotableVerdict } from '../src/pi/report-judge.ts'
 
 const PAGE = {
   title: '#1256 speed up the widget build',
@@ -31,6 +31,56 @@ describe('the report judge', () => {
     expect(parseVerdict('{"enough": true, "missing": ["ignored when readable"]}'))
       .toEqual({ enough: true, missing: [] })
     expect(parseVerdict('I could not decide.')).toBeNull()
+  })
+
+  it('tells the judge that an item quoting no phrase from the report is dropped by code', () => {
+    const prompt = judgePrompt(PAGE, { state: 'ready', summary: 'Builds now take 41 minutes.' })
+    expect(prompt).toContain('quotes no phrase from the report')
+  })
+
+  it('drops a verdict item that quotes no phrase from the report, and counts it as unquoted', () => {
+    const v = quotableVerdict({ enough: false, missing: ['it is unclear'] },
+      { state: 'ready', summary: 'Builds now take 41 minutes.' })
+    expect(v.verdict).toEqual({ enough: true, missing: [] })
+    expect(v.unquoted).toEqual(['it is unclear'])
+  })
+
+  it('keeps an item quoting a phrase the report contains, case- and whitespace-normalised', () => {
+    const item = 'the phrase "as discussed" names nothing'
+    const v = quotableVerdict({ enough: false, missing: [item] },
+      { state: 'ready', summary: 'We shipped it  As\n  Discussed  everywhere.' })
+    expect(v.verdict).toEqual({ enough: false, missing: [item] })
+    expect(v.unquoted).toEqual([])
+  })
+
+  it('drops an item quoting a phrase the report does not contain, and keeps the quotable items', () => {
+    const quotable = 'the report never says what `Builds now take 41 minutes.` is measured against'
+    const v = quotableVerdict({ enough: false, missing: ['it is unclear', quotable, '"vague" is not in the report'] },
+      { state: 'ready', summary: 'Builds now take 41 minutes.' })
+    expect(v.verdict).toEqual({ enough: false, missing: [quotable] })
+    expect(v.unquoted).toEqual(['it is unclear', '"vague" is not in the report'])
+  })
+
+  it('lets a verdict whose items are all unquotable through makeJudge as enough, and logs the unquoted items', async () => {
+    const logged: Array<{ verdict: string; items: string[] }> = []
+    const judge = makeJudge(async () => PAGE, async () => '{"enough":false,"missing":["it is unclear"]}',
+      record => logged.push(record))
+    const gate = judgeGate(judge)
+    const result = await gate({ state: 'ready', summary: 'Builds are faster now.' })
+    expect(result.allow).toBe(true)
+    expect(logged).toEqual([{ verdict: 'unquoted', items: ['it is unclear'] }])
+  })
+
+  it('refuses through makeJudge when the item quotes a phrase the report contains', async () => {
+    const logged: Array<{ verdict: string; items: string[] }> = []
+    const judge = makeJudge(async () => PAGE,
+      async () => '{"enough":false,"missing":["the phrase \\"as discussed\\" names nothing"]}',
+      record => logged.push(record))
+    const gate = judgeGate(judge)
+    const result = await gate({ state: 'ready', summary: 'We shipped it, as discussed.' })
+    expect(result.allow).toBe(false)
+    expect(result.note).toContain('as discussed')
+    expect(logged).toEqual([])
   })
 
   it('asks for the page it is owed and refuses a judge that answers in prose', async () => {
