@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { afterAll, describe, expect, it, vi } from 'vitest'
-import { checkoutRepository, DELEGATION_TOOLS, decideToolCall, prepareWorkspace, routeOwnerCredential, setupProblems, ticketWriteProblems, WorkspaceError, longWait } from '../src/pi/workspace.ts'
+import { checkoutRepository, DELEGATION_TOOLS, decideToolCall, prepareWorkspace, routeOwnerCredential, setupProblems, signalProblems, ticketWriteProblems, WorkspaceError, longWait } from '../src/pi/workspace.ts'
+import { workerToolPolicy } from '../src/pi/worker-role.ts'
 
 const dirs: string[] = []
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'pi-ws-')); dirs.push(d); return d }
@@ -197,6 +198,68 @@ describe('a worker cannot speak on the ticket thread from bash (agent-inbox#2124
     ]) {
       expect(decideToolCall({ toolName: 'bash', args: { command } }, policy), command).toBeUndefined()
     }
+  })
+})
+
+describe('a signal the run did not earn (agent-inbox#2123)', () => {
+  // Signals need proof of ownership: on 2026-11-30 a worker's `pgrep -x pi` matched the live router and the fleet was down for five minutes.
+  const worker = () => {
+    const dir = join(tmp(), 'worker')
+    const pidDir = join(dir, 'pids')
+    mkdirSync(pidDir, { recursive: true })
+    return { dir, pidDir }
+  }
+  const denyFor = (pidDir: string) => (command: string) =>
+    decideToolCall({ toolName: 'bash', args: { command } }, { blocked: [], workspace: '/ws/TK-1', pidDir })?.deny
+
+  it('refuses the name sweeps: pkill, pgrep and killall signal every process that matches the name', () => {
+    const { pidDir } = worker()
+    const deny = denyFor(pidDir)
+    expect(deny('pkill -f train.py')).toMatch(/pkill, pgrep and killall are refused/)
+    expect(deny('pgrep -x pi'), 'the outage line rides with the refusal, so the worker reads why').toMatch(/five minutes/)
+    expect(deny('killall python')).toMatch(/pkill, pgrep and killall are refused/)
+    expect(deny('sudo pkill -9 -f pi'), 'sudo does not ride past the guard').toMatch(/pkill, pgrep and killall are refused/)
+    expect(deny('ps aux | pkill -9 -f train.py'), 'a pipe does not ride past the guard').toMatch(/pkill, pgrep and killall are refused/)
+    expect(deny('kill 1 || pkill -f node'), 'a chain does not ride past the guard').toMatch(/pkill, pgrep and killall are refused/)
+  })
+
+  it('refuses kill of a pid no pid file under the worker dir names, and says how to earn one', () => {
+    const { pidDir } = worker()
+    const deny = denyFor(pidDir)
+    expect(deny('kill 4242'), 'no pid file exists, so no pid is this run\'s').toMatch(/4242/)
+    expect(deny('kill 4242'), 'the refusal carries the pid-file ritual').toMatch(/echo \$! > .*pids\/run\.pid/)
+    expect(deny('kill -9 4242'), 'a signal option does not hide the pid').toMatch(/4242/)
+    expect(deny('kill -s KILL 4242'), 'nor does a spelled-out one').toMatch(/4242/)
+    expect(deny('kill 4242 5153'), 'every pid on the line is checked').toMatch(/5153/)
+    writeFileSync(join(pidDir, 'run.pid'), '5153\n')
+    expect(denyFor(pidDir)('kill 5153'), 'a pid the run wrote into a pid file is the run\'s own').toBeUndefined()
+    expect(denyFor(pidDir)('kill 4242'), 'the file names 5153, and 4242 is still a stranger').toMatch(/4242/)
+  })
+
+  it('allows the pid-file ritual the brief teaches, and ordinary commands with it', () => {
+    const { dir, pidDir } = worker()
+    writeFileSync(join(pidDir, 'run.pid'), '4242\n')
+    const deny = denyFor(pidDir)
+    expect(deny(`kill $(cat ${join(dir, 'pids/run.pid')})`)).toBeUndefined()
+    expect(deny('kill $!'), 'the run\'s own last background job is its own').toBeUndefined()
+    expect(deny('kill -l'), 'listing signals signals nothing').toBeUndefined()
+    expect(deny('echo "pkill is dangerous"'), 'a word in a string is not a sweep').toBeUndefined()
+    expect(deny('git status && echo done')).toBeUndefined()
+    expect(deny(`kill $(cat ${join(dir, 'pids/../escape.pid')})`), 'a read out of the pid dir is not this run\'s pid file').toMatch(/cat/)
+    expect(deny('kill $(cat /run/other.pid)'), 'a pid file in no dir this run writes is not this run\'s').toMatch(/other\.pid/)
+  })
+
+  it('the predicate speaks on its own, for callers outside decideToolCall', () => {
+    const { pidDir } = worker()
+    expect(signalProblems('pgrep -x pi', pidDir)).toMatch(/five minutes/)
+    expect(signalProblems('kill 4242', pidDir)).toMatch(/4242/)
+    expect(signalProblems('git push', pidDir)).toBeUndefined()
+  })
+
+  it('the worker role points the guard at the run\'s own pid dir', () => {
+    const { dir, pidDir } = worker()
+    expect(workerToolPolicy({ PI_SUPERAGENT_WORKER_DIR: dir }).pidDir).toBe(pidDir)
+    expect(workerToolPolicy({}).pidDir, 'no worker dir named means the guard falls back to the workspace pid dir').toBeUndefined()
   })
 })
 
