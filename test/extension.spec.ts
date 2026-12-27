@@ -3509,6 +3509,30 @@ describe('the ready sweep: a free slot asks about a quiet issue', () => {
     expect(f.receipts('21'), 'an ask posts nothing on the issue').toBe('')
   })
 
+  it('refuses an inferred accept naming a rule the registry does not admit, and admits one naming a registered rule', async () => {
+    // agent-inbox#2137: with the gate at `rules.length > 0`, any non-empty string the judge typed — rules:
+    // ["anything"] — admitted the accept and started a worker. Only a member of the rule registry admits now.
+    let now = Date.parse('2026-11-05T12:00:00Z')
+    const f = fixture(true, undefined, undefined, undefined, { clock: () => now, issues: [idle(21, 300), idle(30, 90)] })
+    await f.running.tick()
+    await f.running.tick()
+    await settle()
+    expect(asked(f, 21), 'the sweep asked the judge about the oldest idle issue').toBe(true)
+    const evalId = /Assess eval (\S+)/.exec(f.judge.prompts.at(-1) ?? '')?.[1]!
+    expect(() => invoke0(f.pi, 'ticket_decide', { evalId, kind: 'accept', reason: 'work an agent can take now',
+      title: 'Rotate the keys', scope: 'the staging keys', acknowledgement: 'on it', rules: ['anything'] })).toThrow()
+    await f.running.tick()
+    await settle()
+    expect(f.workers, 'a word the judge invented admits nothing: no ticket, no worker').toHaveLength(0)
+    await f.running.tick()
+    await settle()
+    expect(asked(f, 30), 'the sweep moves on to the next idle issue').toBe(true)
+    acceptAsk(f)
+    await f.running.tick()
+    await until(() => f.workers.length === 1)
+    expect(f.workers, 'the same accept naming a registered rule is admitted').toHaveLength(1)
+  })
+
   it('asks about an issue once a day, and asks again the next day', async () => {
     let now = Date.parse('2026-11-05T12:00:00Z')
     const f = fixture(true, undefined, undefined, undefined, { clock: () => now, issues: [idle(21, 300)] })

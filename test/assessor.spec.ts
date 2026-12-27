@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { Engine, MemoryRepositories, UserError, type Candidate, type OutboundMessage, type Policy } from '../src/core/index.ts'
 import { SessionAssessor, renderCandidate, renderCandidateFor, type SessionPilot } from '../src/pi/assessor.ts'
+import { INFERRED_RULES } from '../src/pi/router.ts'
 import type { Trigger } from '../src/core/index.ts'
 
 function fixture(evalTimeoutMs = 60_000, memo?: { get(key: string): string | undefined; set(key: string, reason: string): void }) {
@@ -228,6 +229,25 @@ describe('SessionAssessor', () => {
     // Both clauses above name a bare login-gated alert link, so the prompt has to say which one wins.
     expect(text, 'reachability, not the link host, decides which of the two rules applies')
       .toMatch(/Which rule applies is reachability[\s\S]*the artifact rule stands[\s\S]*cannot open its page/)
+  })
+
+  it('the prompt\u2019s rule vocabulary is exactly the registry the gate reads (agent-inbox#2137)', () => {
+    const candidate = {
+      evalId: 'e1', key: 'github:#7', id: '#7', strength: 'inferred', policyVersion: 'v2',
+      thread: { key: 'github:#7' } as never,
+      triggers: [{
+        id: 't1', actor: { source: 'github', id: 'router' }, human: false, at: '2026-11-05T12:00:00Z',
+        text: 'the ready sweep asks for a free slot', meta: { sweep: true },
+      } as never],
+      tickets: [],
+    } as unknown as Candidate
+    const ids = INFERRED_RULES.filter(r => r.enabled).map(r => r.id)
+    for (const prompt of [renderCandidate(candidate), renderCandidateFor('o/r')(candidate)]) {
+      const listed = /Admissible rule ids: (\S.*)\./.exec(prompt)
+      expect(listed, 'the prompt enumerates the ids a rules list may name').not.toBeNull()
+      expect(listed![1]!.split(', '), 'prompt and gate read one list: the rendered ids are INFERRED_RULES\u2019 ids')
+        .toEqual(ids)
+    }
   })
 })
 
