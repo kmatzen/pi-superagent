@@ -26,6 +26,12 @@ export interface NetworkChild {
 
 export type NetworkChildProbe = (sessionId: string, minAgeSeconds: number) => NetworkChild | undefined
 
+/** Reads the tree of the process that reports, at report time, for the `ready` gate: undefined when nothing of the run is left running. */
+export type LiveChildProbe = () => NetworkChild | undefined
+
+/** A `ready` report arrives while the worker is closing its children, and a refusal is re-reportable: that race is the grace window. */
+export const READY_GRACE_SECONDS = 120
+
 /** The oldest hit is the hang; a younger one is a poll that has not come back yet, and naming it misleads. */
 export function stalledNetworkChild (
   processes: readonly WorkerProcess[],
@@ -64,14 +70,18 @@ export interface StallProbePaths {
 
 /** A worker's `pi` runs in `scopeUnit(sessionId)` and its children inherit it, so that scope is the session's tree (Linux only, like the scopes). */
 export function networkChildOfWorker (sessionId: string, minAgeSeconds: number, paths: StallProbePaths = {}): NetworkChild | undefined {
+  return networkChildrenOf(workerScopeProcs(sessionId, paths) ?? [], minAgeSeconds, paths)
+}
+
+/** The pids of the session's scope — the tree a worker's children inherit. */
+function workerScopeProcs (sessionId: string, paths: StallProbePaths): number[] | undefined {
   if (process.platform !== 'linux') return undefined
-  const proc = paths.proc ?? '/proc'
   const uid = paths.uid ?? (typeof process.getuid === 'function' ? process.getuid() : -1)
   if (uid < 0) return undefined
   const group = scopeControlGroup(scopeUnit(sessionId))
   if (!group) return undefined
   const file = join(paths.cgroupRoot ?? '/sys/fs/cgroup', group.replace(/^\//, ''), 'cgroup.procs')
-  return networkChildrenOf(cgroupProcs(file), minAgeSeconds, paths)
+  return cgroupProcs(file)
 }
 
 /** The `/proc` read over an explicit pid list, which is the seam a test uses with a child of its own. */
@@ -80,6 +90,27 @@ export function networkChildrenOf (pids: readonly number[], minAgeSeconds: numbe
     .map(pid => processInfo(pid, paths.proc ?? '/proc', paths.clockTicks))
     .filter((p): p is WorkerProcess => p !== undefined)
   return stalledNetworkChild(procs, minAgeSeconds)
+}
+
+/** The processes of `pids` that outlived the work that opened them: older than `minAgeSeconds` and younger than `rootPid` — scope members predating the report are the lane's, not the run's. */
+export function liveChildrenOf (pids: readonly number[], rootPid: number, minAgeSeconds: number, paths: StallProbePaths = {}): NetworkChild | undefined {
+  const proc = paths.proc ?? '/proc'
+  const root = procInfo(rootPid, proc, paths.clockTicks)
+  if (!root) return undefined
+  // Whole-second ages: a child born in `rootPid`'s own tick reads its age and goes with the boundary — the grace window forgives that.
+  const hits = pids
+    .filter(pid => pid !== rootPid)
+    .map(pid => procInfo(pid, proc, paths.clockTicks))
+    .filter((p): p is WorkerProcess => p !== undefined)
+    .filter(p => p.ageSeconds >= minAgeSeconds && p.ageSeconds < root.ageSeconds)
+  if (hits.length === 0) return undefined
+  const oldest = hits.reduce((a, b) => (b.ageSeconds > a.ageSeconds ? b : a))
+  return { pid: oldest.pid, comm: oldest.comm, command: named(oldest), ageSeconds: oldest.ageSeconds }
+}
+
+/** The scope of agent-inbox#2037's `ready` gate: `networkChildOfWorker` over every command, attributed to the reporting process by start time. */
+export function liveChildOfWorker (sessionId: string, rootPid: number, minAgeSeconds: number, paths: StallProbePaths = {}): NetworkChild | undefined {
+  return liveChildrenOf(workerScopeProcs(sessionId, paths) ?? [], rootPid, minAgeSeconds, paths)
 }
 
 export function scopeControlGroup (unit: string, run: typeof execFileSync = execFileSync): string | undefined {
@@ -104,9 +135,13 @@ function cgroupProcs (file: string): number[] {
 }
 
 function processInfo (pid: number, proc: string, clockTicks?: number): WorkerProcess | undefined {
+  const p = procInfo(pid, proc, clockTicks)
+  return p !== undefined && NETWORK_COMMANDS.has(p.comm) ? p : undefined
+}
+
+function procInfo (pid: number, proc: string, clockTicks?: number): WorkerProcess | undefined {
   try {
     const comm = readFileSync(join(proc, String(pid), 'comm'), 'utf8').trim()
-    if (!NETWORK_COMMANDS.has(comm)) return undefined
     const command = readFileSync(join(proc, String(pid), 'cmdline'), 'utf8').replace(/\0/g, ' ').replace(/\s+/g, ' ').trim()
     // Field 22 is clock ticks since boot, and the last `)` ends `comm`, which may hold spaces and brackets.
     const stat = readFileSync(join(proc, String(pid), 'stat'), 'utf8')

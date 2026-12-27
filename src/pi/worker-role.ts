@@ -5,6 +5,7 @@ import { contractGates as intakeContractGates } from './intake-contract.ts'
 import {appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync} from 'node:fs'
 import { basename, join } from 'node:path'
 import { reportTool, type AsyncReportTool } from './report-tool.ts'
+import { liveChildOfWorker, READY_GRACE_SECONDS } from './worker-stall.ts'
 import { chainRebaseLockTool } from './stack-tool.ts'
 import {
   checksState, mergeEvidenceTool, mergeSurfaceProblems, MERGE_SURFACE_READING, MERGE_SURFACE_REFUSED,
@@ -151,6 +152,9 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     if (HANDS_OVER.includes(state)) handedOver = true
     append('reports.jsonl', { state, summary, question: question ?? null, ...(pullRequests?.length ? { pullRequests } : {}),
       ...(wakeInMinutes !== undefined ? { wakeInMinutes } : {}), ...(notes ? { notes } : {}), ...(branch ? { branch } : {}) })
+  }, {
+    // agent-inbox#2037: herdr-workers names the scope by this dir's basename, and this pi is the tree's root: the gate reads what this run started, not what the box holds.
+    liveChild: () => liveChildOfWorker(basename(dir), process.pid, READY_GRACE_SECONDS),
   }))
   pi.on('tool_call', (event?: unknown) => {
     if (!handedOver || (event as { toolName?: string }).toolName === 'ticket_report') return
