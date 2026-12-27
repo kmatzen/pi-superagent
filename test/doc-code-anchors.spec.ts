@@ -128,9 +128,9 @@ describe('doc → code anchors', () => {
   })
 
   it('a regenerated doc goes green, and drift after it turns red again', () => {
-    const files = { ...FIXTURE }
-    delete files['docs/broken.md']
-    const dir = fixture(files)
+    const { 'docs/broken.md': broken, ...freshOnly } = FIXTURE
+    expect(broken).toContain('Moved away')
+    const dir = fixture(freshOnly)
     expect(run(dir).status, say(run(dir))).toBe(0)
     writeFileSync(join(dir, 'src', 'thing.ts'), '// ten lines of drift\n'.repeat(10) + THING)
     const after = run(dir)
