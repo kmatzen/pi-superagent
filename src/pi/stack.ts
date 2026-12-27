@@ -111,6 +111,8 @@ export const linkKey = (ref: { repo: string; pr?: number | undefined; thread?: s
  * topmost link the router knows, so `#63` (stacked on `#62`, which is stacked on `#61`) and `#62` both land on
  * `repo#61`. A link whose base has no record stops the walk there — the base is the top of what is known — and
  * a link with no base PR at all is keyed by its base branch, which is what a trunk-based chain names in prose.
+ * `base` is the verified base — what `verifyBase` read off GitHub, not the worker's prose: a chain keyed on a
+ * typed number is a chain nobody else resolves to, the collision this file exists to stop (agent-inbox#2127).
  */
 export function resolveChain(links: Record<string, ChainLink>, repo: string,
                              base: { basePr?: number | undefined; baseBranch?: string | undefined; branch: string }): string {
@@ -130,6 +132,41 @@ export function resolveChain(links: Record<string, ChainLink>, repo: string,
 
 /** The floor's name in the router's lock table: one per chain, so the chain is what two workers collide on. */
 export const rebaseLockName = (chain: string): string => `rebase:${chain}`
+
+/** The refs the chain tool reads for a pull request: where its branch sits (`base.ref`) and what it carries (`head.ref`). */
+export interface PullRefs {
+  baseRef?: string
+  headRef?: string
+}
+
+/**
+ * The base as the tool states it after checking the worker's number against GitHub: `base` is what `resolveChain`
+ * gets, and `chain` pins the key the base link's own worker locks on, so the stack and its root collide on one
+ * key. `ok: false` carries the base GitHub reports — the PR whose head branch it is, when known — to correct in one read.
+ */
+export type VerifiedBase =
+  | { ok: true; base: { basePr?: number; baseBranch?: string }; baseRef: string; chain?: string }
+  | { ok: false; statedPr?: number; statedBranch?: string; baseRef: string; basePr?: number }
+
+/**
+ * Check the stated base against the base GitHub reports for the worker's pull request (agent-inbox#2127): a
+ * mistyped prose number is *granted* today, keying the lock on a chain nobody is rebasing — two workers, one
+ * branch, both told "nobody else can take this chain", so the chain keys from the read. `undefined` is a gh
+ * outage: the stated words stand, because an unreadable GitHub must not strand a chain with locks to hand out.
+ */
+export function verifyBase(links: Record<string, ChainLink>, repo: string, read: PullRefs | undefined,
+                           arg: { basePr?: number; baseBranch?: string }, statedHeadRef?: string): VerifiedBase | undefined {
+  if (!read?.baseRef) return undefined
+  const baseRef = read.baseRef
+  const base = lower(baseRef)
+  const onBase = Object.values(links).find(l => lower(l.repo) === lower(repo) && l.pr && l.branch && lower(l.branch) === base)
+  const mismatch = (stated: { statedPr?: number; statedBranch?: string }): VerifiedBase =>
+    ({ ok: false, ...stated, baseRef, ...(onBase?.pr ? { basePr: onBase.pr } : {}) })
+  if (arg.baseBranch && lower(arg.baseBranch) !== base) return mismatch({ statedBranch: arg.baseBranch })
+  if (arg.basePr && statedHeadRef && lower(statedHeadRef) !== base) return mismatch({ statedPr: arg.basePr })
+  return { ok: true, base: onBase?.pr ? { basePr: onBase.pr } : { baseBranch: baseRef },
+    baseRef, ...(onBase?.chain ? { chain: onBase.chain } : {}) }
+}
 
 /**
  * The lock keeper. The lease is `Locks` (core/lock.ts) — the same floor the merge floor stands on — taken inside
@@ -169,11 +206,12 @@ export class RebaseLocks {
    * of a lease nobody renewed for `REBASE_LOCK_STALE_MS`. The record of the link is written in the same
    * transaction, so the chain the merge wake reads is the chain the lock was taken on.
    */
-  acquire(req: { repo: string; thread: string; holder: string; branch: string; pr?: number; basePr?: number; baseBranch?: string }): AcquireResult {
+  acquire(req: { repo: string; thread: string; holder: string; branch: string; pr?: number; basePr?: number; baseBranch?: string;
+                 /** The chain the tool resolved from the GitHub read; it wins over the prose the args carry. */ chain?: string }): AcquireResult {
     const run = (): AcquireResult => {
       const now = this.clock()
       const links = this.links
-      const chain = resolveChain(links, req.repo, req)
+      const chain = req.chain ?? resolveChain(links, req.repo, req)
       const name = rebaseLockName(chain)
       const locks = this.locks
       const held = this.leases.held(name)
@@ -210,10 +248,10 @@ export class RebaseLocks {
   }
 
   /** The holder's own heartbeat: extends its lease and says the chain is still its work. */
-  renew(req: { repo: string; thread: string; holder: string; branch: string; pr?: number; basePr?: number; baseBranch?: string }): AcquireResult {
+  renew(req: { repo: string; thread: string; holder: string; branch: string; pr?: number; basePr?: number; baseBranch?: string; chain?: string }): AcquireResult {
     const run = (): AcquireResult => {
       const now = this.clock()
-      const chain = resolveChain(this.links, req.repo, req)
+      const chain = req.chain ?? resolveChain(this.links, req.repo, req)
       const name = rebaseLockName(chain)
       const locks = this.locks
       const held = this.leases.held(name)
