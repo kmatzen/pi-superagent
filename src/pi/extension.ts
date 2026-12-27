@@ -392,7 +392,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   const paidSeat = readPaidSeat(process.env.PI_SUPERAGENT_PAID_SEAT_FILE ?? '')
   // AC11: a lane that cannot name the seat it spends is delivered to workers as `off`, never as `on`.
   const paidEnabled = process.env.PI_SUPERAGENT_PAID === 'on' && paidSeat.problems.length === 0
-  const paidDeliver = (): Record<string, string> => paidEnabled
+  // Grant-gated (agent-inbox#2113): a no-grant tab is handed the off switch, never the seat file's path or the paid agent dir.
+  const paidDeliver = (grantMinted: boolean): Record<string, string> => paidEnabled && grantMinted
     ? { ...paidLaneEnv(process.env), PI_SUPERAGENT_PAID_LEDGER: paidLedger }
     : (process.env.PI_SUPERAGENT_PAID === 'on' ? { PI_SUPERAGENT_PAID: 'off' } : {})
   // The refusal rides into the tab as `off`, so the worker's trail says the lane was refused, not that it never existed.
@@ -1946,8 +1947,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
               ...(cfg.paidModelLimitUsd ? { PI_SUPERAGENT_PAID_MODEL_LIMIT_USD: String(cfg.paidModelLimitUsd) } : {}),
             } : {}),
             // The lane's keys ride on the router's answer, not the worker's; the seat token stays in a file no
-            // worker reads (G9). The grant id and its session key ride only with a minted grant.
-            ...paidDeliver(),
+            // worker reads (G9). The grant id, its session key, and every lane key ride only with a minted grant.
+            ...paidDeliver(paidGrant?.ok === true),
             ...(paidGrant?.ok ? { PI_SUPERAGENT_PAID_GRANT: paidGrant.grant.id, PI_SUPERAGENT_WORKER_SESSION: assignment.id } : {}),
             // The board's repository, whose issues only the router closes: the worker role refuses a closing keyword for one.
             ...(cfg.githubRepo ? { PI_SUPERAGENT_HOME_REPO: cfg.githubRepo } : {}),

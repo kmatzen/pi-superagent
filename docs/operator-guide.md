@@ -766,10 +766,16 @@ names that you raise the ceiling. The caps, all in `config.env`:
 | `PI_SUPERAGENT_PAID_MODELS` | empty | which paid `provider/id` values are in scope |
 | `PI_SUPERAGENT_PAID_CONCURRENCY` | `1` | paid delegations at once, fleet-wide |
 | `PI_SUPERAGENT_PAID_GRANTS_PER_TICKET_DAY` | `1` | delegations one ticket may buy in a day — the number that makes a label one ask |
+| `PI_SUPERAGENT_FREE_MODELS` | empty | models priced at zero — a delegation naming one is not a paid delegation at all |
+| `PI_SUPERAGENT_PAID_SEAT_FILE` | none | the seat file the broker signs from — `{login, access}`; a refresh token in it is refused. The router reads it; no worker opens it |
+| `PI_SUPERAGENT_PAID_AGENT_DIR` | none | the paid session's own agent dir, whose `auth.json` carries the broker command, never a token |
 
 Every one of those keys, and only those keys, is copied from the router's environment into the worker's tab, and
-only when a grant was minted for that assignment: the seat token stays in the seat file, which the broker reads and
-a worker never opens.
+only when a grant was minted for that assignment: a launch with no minted grant is handed `PI_SUPERAGENT_PAID=off`
+and no other row of this table, so the seat file's path, the paid agent dir, and the ledger location ride to no
+worker that spends nothing. The seat token stays in the seat file, which the broker reads and a worker never
+opens. `test/paid-env-inventory.spec.ts` fails when this table and `PAID_ENV_KEYS` (`src/pi/paid-mint.ts`) drift
+apart, so the runbook and the code stay one list, not two.
 
 One at a time, deliberately: the seat's rate limits are shared with the operator's own editor, so a paid burst is
 felt by a person, not only by a bill.
