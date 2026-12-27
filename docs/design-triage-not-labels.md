@@ -95,7 +95,7 @@ A design that keeps the label keeps that contradiction.
 
 | The gate's job | The instrument that does it here | Notes |
 | --- | --- | --- |
-| Keep strangers off the machine | `scopeOf` (`src/pi/router.ts:383`) — author must be `OWNER`/`MEMBER`/`COLLABORATOR`, or on `PI_SUPERAGENT_ALLOWED` | Unchanged. This is the safety control; it sits in front of the judge, and `Intake.sweep` asks it per candidate (`src/core/intake.ts:231`) |
+| Keep strangers off the machine | `scopeOf` (`src/pi/router.ts:397`) — author must be `OWNER`/`MEMBER`/`COLLABORATOR`, or on `PI_SUPERAGENT_ALLOWED` | Unchanged. This is the safety control; it sits in front of the judge, and `Intake.sweep` asks it per candidate (`src/core/intake.ts:231`) |
 | Keep a machine feed from looping workers | the per-login **source budget** (§4), the payload cascade (`src/core/coverage.ts`), `SWEEP_REARM_BOUND`, `REGRANT_CAP`, `REPORT_CAP`, the eval bound, the sweep cadence | All existing except the budget, which is one counter |
 | Send ops alerts off the work board | `PI_SUPERAGENT_ALERT_REPO` (shipped in #269, keep it) | This is the half of #269 that works; keep it |
 | Say what is urgent | the judge's own answer plus the age tiebreak in `sweepRank` | The `priority:high` lane goes. A person who wants the next slot comments; a person's comment is an `explicit` trigger and outranks every inferred ask, which a label never could |
@@ -103,7 +103,7 @@ A design that keeps the label keeps that contradiction.
 
 ## 1. Labels leave the router
 
-`isAuthorizedIssue` (`src/pi/source-github.ts:181`) is deleted, with its two call sites (the intake loop at
+`isAuthorizedIssue` (the label gate, since deleted from `src/pi/source-github.ts`) is gone, with its two call sites (the intake loop at
 `:281`, `sweepBoard` at `:189`) and its two knobs (`extension.ts:3973-3975`, `:4013-4014`, `:459-460`). The
 source reads no label and writes none: `PRIORITY_LABEL`, `HUMAN_LABEL`, `priorityOf`, `paidLabelsOf`,
 `SweepCandidate.priority`, `SweepCandidate.waitingOnHuman` and `paidByThread` go with it.
@@ -139,7 +139,7 @@ revision(issue) = sha1(title ‖ body)          // no new request: the poll's li
 - The source stores the revision per thread. When it changes, the thread is **triage-eligible now**: the
   day's cooldown does not apply, because the cooldown exists to stop the router re-asking one question, and
   a new revision is a new question. This is the assessor's own rule, stated for a different surface:
-  *"a new trigger id on the thread is a new question and goes to the judge"* (`src/pi/assessor.ts:19`).
+  `a new trigger id on the thread is a new question and goes to the judge` (`src/pi/assessor.ts:19`).
 - The trigger is built like the sweep's, with `human: false` and `meta.via: 'revision'`. **Never a
   person's speech**: a listing carries no actor for an edit, so a revision event cannot claim one. The
   person's door stays the comment, where GitHub names the author, and `Intake.tla` C5 (a bot's comment is
@@ -166,7 +166,7 @@ Two changes make those answers the record the board is missing:
 
 1. **The Thread stores the revision its last Decision answered.** `thread.decided` already holds
    `{ at, decisionId, kind, signatures }` and intake already reads it for repeat suppression
-   (`src/core/intake.ts:126`). Add `revision`. A thread is eligible when its revision is newer than the
+   (`src/core/intake.ts:25`). Add `revision`. A thread is eligible when its revision is newer than the
    stored one, and is not eligible when it is not — the cooldown then does what it does today.
 2. **A skip names the Decision, and the pass line counts it.** Today `sweep.passed` prints
    `reasons={"liveTicket":1,"wakePending":1}`, and an issue the gate dropped prints nothing. Every skip
@@ -209,7 +209,7 @@ in a day, which today no code expresses:
 ## 5. Money leaves labels too
 
 `paidLabelsOf` reads `paid-model=<model>:<usd>` off the board and grants paid delegation from it
-(`src/pi/source-github.ts:49`, `paidBrief` in `src/pi/router.ts:234`). Under §1 that read goes, and the
+(today `PAID_MODEL_LABEL` in `src/pi/delegation.ts:6`, `paidBrief` in `src/pi/router.ts:239`). Under §1 that read goes, and the
 grant moves to deployment config: a declared model list per deployment, with `PI_SUPERAGENT_PAID_MODEL_LIMIT_USD`
 (the daily ceiling, default $5) and the fail-closed spend guard in `paid-mint.ts` unchanged. Net effect is
 tighter, not looser: today a label on any issue on the board buys money, and the box's board accepts

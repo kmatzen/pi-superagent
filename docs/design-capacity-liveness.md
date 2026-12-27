@@ -56,7 +56,7 @@ starved 45 hours.
 work that is already shipped** — and the report the worker made, the only record of what it finished, is what
 gets overwritten.
 
-The code already knew the shape of the hole. `src/pi/extension.ts:303` excludes `ready` from the
+The code already knew the shape of the hole. `src/pi/extension.ts:318` excludes `ready` from the
 release-when-a-human-is-the-only-blocker rule with the comment: *"that report ends the ticket, and ending it
 needs the worker's own turn-end bookkeeping (measured: releasing on ready left the ticket unended)"*. So the
 cooperative path is load-bearing by design, and the cases above are the workers that never reach it.
@@ -65,7 +65,7 @@ cooperative path is load-bearing by design, and the cases above are the workers 
 
 The first version of this document claimed the four idle sessions held four of eight worker **slots**, and that
 this starved the queue. That was wrong, and the code says so: the launch gate is `gateClosed = running >=
-capacity` (src/pi/executor.ts:343) and `get running()` counts workers **on a turn** (src/pi/executor.ts:118),
+capacity` (`src/pi/executor.ts:585`) and `get running()` counts workers **on a turn** (`src/pi/executor.ts:102`),
 while `parked` counts the alive-and-settled rest. The tick at 04:10Z read `running=8 parked=4 cap=8`: the four
 idle sessions were the parked four, they were visible all along, and they took no slots.
 
@@ -73,16 +73,16 @@ What the four cost is real but smaller: a live session, a herdr tab, and a panel
 speak again, with no signal that distinguishes "waiting for a person" from "dead". What starved the queue is a
 different problem, and the doc now names it: **cap 8 against turns that run for hours, with no aging and no
 fairness among labelled asks**. Four busy workers on long builds is enough; at 04:25Z the freed slots went to
-relaunches (D2), and the queue sat, which is what the guard fixes. `executor.quiet()` (src/pi/executor.ts:302) is the only silence detector, and it *reports once per silent
-stretch* — it never frees the slot it reports.
+relaunches (D2), and the queue sat, which is what the guard fixes. `executor.quiet()` (`src/pi/executor.ts:434`) is
+the only silence detector, and it *reports once per silent stretch* — it never frees the slot it reports.
 
 Three defects follow from the same root, and each one was measured on 2026-11-10:
 
 - **D1 — parked workers are never reaped.** A settled worker keeps its session, tab, and live entry forever
   (measured: 4 parked, 5.2 to 10.7 h). It costs no slot, so it does not starve the queue; it costs tabs, memory,
-  and an honest panel. `executor.quiet()` (src/pi/executor.ts:302) is the only silence detector, and it
+  and an honest panel. `executor.quiet()` (src/pi/executor.ts:434) is the only silence detector, and it
   *reports once per silent stretch*.
-- **D2 — relaunch has no memory of the report.** `src/pi/extension.ts:310` relaunches on any `origin ===
+- **D2 — relaunch has no memory of the report.** `src/pi/extension.ts:1202` relaunches on any `origin ===
   'crash'` with no look at the last report's state. After the operator freed the four slots by closing the
   panes (04:25:32Z), the engine relaunched all four tickets, including the two whose workers had reported the
   work shipped with a pull request open for review. Freed capacity went to work that was already done.
@@ -268,8 +268,9 @@ per day). The queue sweep in `extension.ts` then starts it.
 Four sites release a worker, each with its own predicate: a closed pull request, the stalled-launch sweep,
 the duplicate-worker sweep, and the 15-minute quiet rule. Fold them into one pass over live workers with a
 named rule list, and delete the duplicated `awaitsAHuman` predicate (a closure copy and a module copy).
-That file is 1496 lines and every liveness fix of this week landed in it; the fold is the seam for splitting
-the tick loop from the rules. Behaviour must not change, so the tests pin each rule as it moves.
+That file is 4216 lines as of the 2026-12-26 anchor regeneration (1496 when this section was approved), and
+every liveness fix of that week landed in it; the fold is the seam for splitting the tick loop from the
+rules. Behaviour must not change, so the tests pin each rule as it moves.
 
 ### What the fold shipped, and what it did not (2026-11-10)
 
@@ -323,9 +324,9 @@ that: "if someone is working on an issue, then fine. But if no one is, then the 
 - **An ended thread is eligible again**, through the same gate as a never-ticketed issue: past the cursor, in scope,
   not `waiting-on-human`, no live ticket, no mandate withdrawn, and no wake still ahead of it (`wakePending` keeps
   that skip, and `schedulesWake` is what keeps the appointment alive across the end).
-- **Bounded at two re-arms per issue per day** (`SWEEP_REARM_BOUND`, `src/core/intake.ts:80-80`, counter key
-  `router:sweep:rearm`, `src/pi/extension.ts:129-129`), so a hard issue cannot loop a worker into a slot every pass. Past
-  the bound the pass reports the `rearmExhausted` reason (`src/core/intake.ts:231-231`), which shows up in the
+- **Bounded at two re-arms per issue per day** (`SWEEP_REARM_BOUND`, `src/core/intake.ts:93`, counter key
+  `router:sweep:rearm`, `src/pi/extension.ts:121`), so a hard issue cannot loop a worker into a slot every pass. Past
+  the bound the pass reports the `rearmExhausted` reason (`src/core/intake.ts:312`), which shows up in the
   `sweep.passed` histogram beside the other reasons. The bound is per day, so the issue moves again tomorrow.
 - **It spends its own counter, not the day's one ask** (`router:sweep`), so re-arming an ended thread does not eat
   another issue's one ask of the day. Its trigger id carries the attempt (`sweep:<thread>:<day>:rearm:<n>`) because
@@ -340,12 +341,13 @@ does not close; every sweep step leaves the poll variables alone, so C1-C6 carry
 
 The panel says so: `swept` joins the load line (issues the sweep asked the judge about today), and a ticket opened
 by a swept ask shows `swept` in its `wonSlot` column, which is the answer to "why is this running?". The engine log
-says the other half: a pass that emits nothing (`skipped` at `src/core/intake.ts:63-63`, `SweepResult` at `src/core/intake.ts:58-72`) writes
+says the other half: a pass that emits nothing (`skipped` at `src/core/intake.ts:76`, `SweepResult` at
+`src/core/intake.ts:58-72`) writes
 `sweep.passed` with its reason and the issues it went by counted per reason in first-met order (agent-inbox#1084),
 next to the day's re-arm tallies, `rearmed=` (re-arms spent today) and `rearmExhausted=` (issues past the
-`SWEEP_REARM_BOUND`, `src/core/intake.ts:80-80`, so the lane stopped putting them back in the lane). Both are read from
-the day's counter row by `sweepPassFields` (`src/pi/extension.ts:155-158`), because a pass that re-arms returns
-`swept` (`src/core/intake.ts:256-256`) and writes `sweep.emitted` instead — so a pass line that names no re-arm says the
+`SWEEP_REARM_BOUND`, `src/core/intake.ts:93`, so the lane stopped putting them back in the lane). Both are read from
+the day's counter row by `sweepPassFields` (`src/pi/extension.ts:179-182`), because a pass that re-arms returns
+`swept` (`src/core/intake.ts:237`) and writes `sweep.emitted` instead — so a pass line that names no re-arm says the
 lane re-armed nothing today either, which is what separates a re-armed issue from one that never had a ticket
 (agent-inbox#1459).
 

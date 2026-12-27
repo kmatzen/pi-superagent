@@ -7,6 +7,8 @@ import { join } from 'node:path'
 
 const WINDOW = 5
 const MAX_QUOTE_GAP = 120
+// Prose quotes the name, then cites it; a citation almost never introduces the name that follows it.
+const CITE_AFTER_QUOTE = 8
 const ADJACENT_GAP = 24
 const DOC_EXCLUDES = ['docs/adr', 'docs/release-notes']
 const PRUNE = ['node_modules', 'dist', 'build', 'coverage', '.next', 'out', '.venv', 'vendor']
@@ -168,6 +170,17 @@ function spansOf(paragraph) {
   return out
 }
 
+// The bounds of the table row an offset sits in, or null in prose: a markdown table packs one
+// citation per row, and the row is the unit a quoted name can qualify.
+function tableRow(paragraph, offset) {
+  const local = offset - paragraph.start
+  const from = paragraph.text.lastIndexOf('\n', local - 1) + 1
+  const to = paragraph.text.indexOf('\n', local)
+  const end = to === -1 ? paragraph.text.length : to
+  if (!paragraph.text.slice(from, local).trimStart().startsWith('|')) return null
+  return [paragraph.start + from, paragraph.start + end]
+}
+
 export function anchors(files = docFiles()) {
   const out = []
   for (const doc of files) {
@@ -181,11 +194,15 @@ export function anchors(files = docFiles()) {
         const end = at + m[0].length
         const from = Number(m[2])
         const to = m[3] ? Number(m[3]) : from
+        // A table row is one sentence, a wrapped paragraph is one sentence: a name across a row
+        // boundary qualifies a different citation, so a table cannot lend its names to its neighbours.
+        const row = tableRow(block, at)
         const pick = quoted
           .filter((s) => s.end <= at || s.start >= end)
+          .filter((s) => !row || (s.start >= row[0] && s.end <= row[1]))
           .map((s) => ({ word: s.word, gap: s.end <= at ? at - s.end : s.start - end, after: s.start >= end ? 1 : 0 }))
           .filter((c) => c.gap <= MAX_QUOTE_GAP)
-          .sort((a, b) => a.gap - b.gap || a.after - b.after)[0]
+          .sort((a, b) => a.gap + a.after * CITE_AFTER_QUOTE - b.gap - b.after * CITE_AFTER_QUOTE || a.after - b.after)[0]
         out.push({ doc, line: lineOf(starts, at), lineStart: starts[lineOf(starts, at) - 1] ?? 0, target: m[1], from, to, word: pick ? pick.word : null, quoted: pick ? pick.word : '', gap: pick ? pick.gap : null, at, text: m[0] })
       }
     }
