@@ -1,5 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdtempSync, writeFileSync, rmSync, readFileSync, existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import {
@@ -8,9 +7,10 @@ import {
 } from '../src/pi/pr-open-gate.ts'
 import { workerRole, type WorkerPi } from '../src/pi/worker-role.ts'
 
-const dirs: string[] = []
-const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'propgate-')); dirs.push(d); return d }
-afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }) })
+// Scratch lives under the repo: the guard the harness feeds commands to refuses /tmp paths (#299), and on fleet hosts os.tmpdir() *is* /tmp.
+const scratch = mkdtempSync(join(process.cwd(), 'node_modules', '.propgate-'))
+const tmp = () => mkdtempSync(join(scratch, 'propgate-'))
+afterAll(() => { rmSync(scratch, { recursive: true, force: true }) })
 
 describe('the gate rules', () => {
   it('reads the declared green command: the env declaration first, then the repo declaration, else nothing', () => {
