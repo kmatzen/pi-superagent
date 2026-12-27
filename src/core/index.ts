@@ -17,6 +17,8 @@ export { routingCoverage, formatCoverage, cascadeRecord, ruleMatched, triageCoun
 export { declineMessage, declineNoticeId, declineText, isDecline, ownerOnThread } from './declines.ts'
 export { Graph } from './graph.ts'
 export { Locks, lockKey, fenceKey, type LockLease, type LockStore } from './lock.ts'
+export { axisGate, evaluateWakeGate, wakeGateMain, WAKE_GATE_RC,
+  type AxisSpec, type FireCheck, type VerificationClaim, type WakeGateInput, type WakeGateIo, type WakeGateOptions, type WakeGateVerdict } from './wake-gate.ts'
 export { key } from './ids.ts'
 export { checkDependencyRowsForWrite, dependencyRowSchema, dependencyRowWriteErrors, dependencyRowDueMs,
   dependencyRowsMain, evaluateDependencyRows, validateAgainstSchema, DEPENDENCY_ROWS_RC,
