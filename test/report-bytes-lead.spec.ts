@@ -70,7 +70,7 @@ describe('a report whose subject is a measurement (agent-inbox#1721)', () => {
   it('preserves technical drafts for contextual review instead of judging them by a word blacklist', () => {
     const prompt = judgePrompt(PAGE, { state: 'ready', summary: OPAQUE })
     expect(prompt).toContain(OPAQUE)
-    expect(prompt).toContain('quote those words')
+    expect(prompt).toContain('quote the report')
     expect(prompt).toContain('what the worker did or found')
   })
 
@@ -87,7 +87,7 @@ describe('a report whose subject is a measurement (agent-inbox#1721)', () => {
     expect(contract).toMatch(/the figure IS the news/)
     expect(contract).toMatch(/Do not judge[\s\S]*units of measurement, counts of tests, the ticket's own vocabulary/)
     const prompt = judgePrompt(PAGE, { state: 'ready', summary: body(LEADS[2]!) }).replace(/\s+/g, ' ')
-    expect(prompt).toMatch(/quote those words/)
+    expect(prompt).toMatch(/quotes no phrase from the report/)
     expect(prompt).toMatch(/24\.1 GB free/)
   })
 

@@ -287,7 +287,8 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     append('judge.jsonl', { verdict: 'off', reason: judgeGh ? 'no issue number reached the worker' : 'no worker token file' })
   }
   const review = reportReviewer(deps.judge ?? (judgeOn ? makeJudge(
-    () => issuePage(env.PI_SUPERAGENT_HOME_REPO ?? '', issue, judgeGh!), piJudge(env.PI_SUPERAGENT_MODEL)) : undefined))
+    () => issuePage(env.PI_SUPERAGENT_HOME_REPO ?? '', issue, judgeGh!), piJudge(env.PI_SUPERAGENT_MODEL),
+    record => append('judge.jsonl', record)) : undefined))
   // The chain rebase lock (agent-inbox#1315): a stacked chain has one, and the router's store is its keeper. The
   // worker opens that store directly — its `BEGIN IMMEDIATE` is what makes "the second worker is refused" true
   // across two processes, where a file in the worker's own directory could say nothing about the other one. No

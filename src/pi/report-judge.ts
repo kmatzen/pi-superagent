@@ -53,8 +53,9 @@ ${(draft.summary ?? '').trim()}
 ${draft.question ? `\nQUESTION IT ASKS: ${String(draft.question).trim()}` : ''}
 
 Answer with JSON only: {"enough": true|false, "missing": ["one thing you cannot act on, in plain words", ...]}
-One sentence per item: name what is missing, not how you would rewrite it, and when you call words in the report
-unreadable, quote those words — a verdict that names no phrase gives the writer nothing to remove. If you can act,
+One sentence per item: name what is missing, not how you would rewrite it, and quote the report's own words the item
+is about — code drops every item that quotes no phrase from the report, and a verdict whose items are all dropped
+counts as enough, so a verdict that names no phrase from the report changes nothing. If you can act,
 return {"enough": true, "missing": []}.`
 }
 
@@ -78,11 +79,38 @@ export const JUDGE_REFUSED = (missing: readonly string[]): string =>
   + '\nKeep the useful explanation and facts, add the missing context, then call ticket_report again. '
   + 'Do not shorten the report just to satisfy a style formula or invent a request for approval.'
 
-export function makeJudge(page: () => Promise<IssuePage>, run: JudgeRun) {
+/** The prompt's closing instruction, made code (agent-inbox#2129): an item is actionable only when it quotes a
+ *  phrase from the report (backticks/straight/curly, case- and whitespace-normalised); all-dropped reads as enough. */
+const QUOTED_SPAN = /`[^`]+`|"[^"]+"|“[^”]+”/g
+const normalise = (s: string): string => s.toLowerCase().replace(/\s+/g, ' ').trim()
+
+export function quotableVerdict(verdict: JudgeVerdict, draft: JudgeDraft):
+  { verdict: JudgeVerdict; unquoted: string[] } {
+  if (verdict.enough || verdict.missing.length === 0) return { verdict, unquoted: [] }
+  const summary = normalise(draft.summary ?? '')
+  const unquotable = (item: string): boolean => {
+    const spans = item.match(QUOTED_SPAN) ?? []
+    return !spans.some(span => {
+      const quoted = normalise(span.slice(1, -1))
+      return quoted !== '' && summary.includes(quoted)
+    })
+  }
+  const unquoted = verdict.missing.filter(unquotable)
+  const missing = verdict.missing.filter(item => !unquotable(item))
+  if (missing.length === 0) return { verdict: { enough: true, missing: [] }, unquoted }
+  return { verdict: { enough: false, missing }, unquoted }
+}
+
+/** The worker's judge.jsonl sink, so a verdict dropped for quoting nothing is a countable event, not a silent pass. */
+export type JudgeLog = (record: { verdict: 'unquoted'; items: string[] }) => void
+
+export function makeJudge(page: () => Promise<IssuePage>, run: JudgeRun, log?: JudgeLog) {
   return async (draft: JudgeDraft): Promise<JudgeVerdict> => {
     const verdict = parseVerdict(await run(judgePrompt(await page(), draft)))
     if (!verdict) throw new Error('the judge answered without the JSON it was asked for')
-    return verdict
+    const quotable = quotableVerdict(verdict, draft)
+    if (quotable.unquoted.length) log?.({ verdict: 'unquoted', items: quotable.unquoted })
+    return quotable.verdict
   }
 }
 
