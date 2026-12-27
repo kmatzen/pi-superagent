@@ -27,7 +27,7 @@ describe('ticket_report', () => {
     expect(said({ state: 'waiting', wakeInMinutes: 1000 }).isError, 'too late: nobody looks for 16 hours').toBe(true)
     expect(said({ state: 'ready', wakeInMinutes: 60 }).isError, 'ready is finished work').toBe(true)
     expect(calls, 'none of those reached the router').toEqual([])
-    expect(said({ state: 'waiting', wakeInMinutes: 60 }).isError).toBeUndefined()
+    expect(said({ state: 'waiting', wakeInMinutes: 60, expectedDurationMinutes: 60 }).isError).toBeUndefined()
     expect(said({ state: 'blocked', question: 'Stop the idle pod?', wakeInMinutes: 30 }).isError, 'a question can keep a watch too').toBeUndefined()
     expect(calls).toEqual([60, 30])
   })
@@ -219,7 +219,7 @@ describe('a ready report gated on the processes this run left alive (agent-inbox
     expect(filed, 'the refusal files nothing, so the worker can fix it and re-report').toEqual([])
 
     // `waiting` stays open on purpose: a worker parked behind a live child must not be pushed to kill it.
-    expect(tool.execute('r2', { state: 'waiting', wakeInMinutes: 30, summary: 'The build runs.' }).isError).toBeUndefined()
+    expect(tool.execute('r2', { state: 'waiting', wakeInMinutes: 30, expectedDurationMinutes: 30, summary: 'The build runs.' }).isError).toBeUndefined()
     expect(filed).toEqual(['waiting'])
 
     child.kill('SIGKILL')

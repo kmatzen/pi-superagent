@@ -111,7 +111,7 @@ describe('ticket_report refuses a delegated spend ask (agent-inbox#2079)', () =>
 })
 
 const wakeHarness = () => {
-  const filed: Array<{ state: string; wake?: number }> = []
+  const filed: Array<{ state: string; wake: number | undefined }> = []
   const reporter: Reporter = (state, _summary, _question, _origin, _pulls, wake) => { filed.push({ state, wake }); return 'recorded' }
   return { filed, tool: reportTool(reporter) }
 }
