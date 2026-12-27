@@ -13,8 +13,11 @@ the model closest to the code you’re changing.
 | [Sweep.tla](Sweep.tla) | The ready sweep's own rules in `Intake.sweep` (`src/core/intake.ts`) | 482 |
 | [Workers.tla](Workers.tla) | Worker records and herdr tabs in `src/pi/herdr-workers.ts` | 94 |
 | [TicketBudget.tla](TicketBudget.tla) | The launch budget a ticket may spend: `standingAskEntitled` + `regrant` in `src/pi/extension.ts`, and `REGRANT_CAP`'s per-day window | 24 with the refill, 18 without |
+| [Triage.tla](Triage.tla) | Triage, not labels: thread revisions, the Decision answered against them, source budgets, and sweep eligibility (`src/core/intake.ts`) | reported by `scripts/check-formal` |
+| [Compaction.tla](Compaction.tla) | An extension's compaction request against pi-core's own compaction in `pi-context` | 17 |
+| [GoalLifecycle.tla](GoalLifecycle.tla) | Goal states, pauses, and who an abort blames in `pi-goal-x` | 14 |
 
-`TicketBudget.tla` answers a question the four specs above cannot: `Ticket.tla`'s R7 carries the escape
+`TicketBudget.tla` answers a question the lifecycle specs above cannot: `Ticket.tla`'s R7 carries the escape
 clause `\/ Len(tickets[k].asg) = MaxAsg`, so it is satisfied the moment a ticket runs out of launches and says
 nothing about what follows. Measured 2026-12-07 04:43:31Z, one sweep pass on the box skipped 9 tickets for that
 reason (`sweep.passed reasons={"rearmExhausted":9,...}`). Run it twice, once per configuration:
@@ -32,8 +35,6 @@ it must produce (`\* EXPECT "Temporal properties were violated"`), so `scripts/c
 ticket and fails the run the day it stops reproducing. No JDK on the machine? The jar in
 `~/.cache/tla2tools` runs in a JRE container:
 `docker run --rm -v ~/.cache/tla2tools:/lib/tla2tools:ro -v "$PWD:/spec" -w /spec eclipse-temurin:17-jre java -cp /lib/tla2tools/tla2tools.jar tlc2.TLC -config TicketBudget-refill.cfg TicketBudget.tla`.
-| [Compaction.tla](Compaction.tla) | An extension's compaction request against pi-core's own compaction in `pi-context` | 17 |
-| [GoalLifecycle.tla](GoalLifecycle.tla) | Goal states, pauses, and who an abort blames in `pi-goal-x` | 14 |
 
 `IntakeGrant.tla` answers one question with five configurations and one property set, and the answer is
 in [docs/design-intake-grant.md](../docs/design-intake-grant.md). Its whole argument is a modelling

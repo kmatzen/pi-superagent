@@ -8,20 +8,29 @@ TLC found the precise sequence that lost the comment. It works by trying every o
 allowed by a small model written in TLA+. That sequence became a regression test, and the router
 now waits until the engine has received the comment before saving its place.
 
-The project checks three such models. The ticket model asks who owns each conversation and how
+The project checks nine such models. The ticket model asks who owns each conversation and how
 work can end. The intake model follows messages across polls and crashes. The worker model follows
-terminal tabs as agents start, finish and leave tabs behind.
+terminal tabs as agents start, finish and leave tabs behind. The grant, triage, sweep and budget
+models ask who may start a worker, what the triage lane may drop, when the ready sweep fires it,
+and how many launches a ticket may spend. The compaction and goal models carry pi-context's deferred
+compaction and pi-goal-x's abort attribution, one conversation and one goal apiece.
 
 | Specification | Models | States explored (distinct) | Claims |
 | --- | --- | --- | --- |
 | [`Ticket.tla`](../formal/Ticket.tla) | the engine's ticket lifecycle (`src/core`) | 12,325,891 (1,398,882) | 7 |
 | [`Intake.tla`](../formal/Intake.tla) | the GitHub source (`source-github.ts`) | 565,551 (113,281) | 6 |
 | [`IntakeGrant.tla`](../formal/IntakeGrant.tla) | intake authorization: the gate, the poll's admit, the comment path (`source-github.ts`) | 2,625 (6 designs' runs, 32–2,625) | 6 |
+| [`Sweep.tla`](../formal/Sweep.tla) | the ready sweep's own rules (`Intake.sweep`, `src/core/intake.ts`) | — (482) | 8 |
+| [`TicketBudget.tla`](../formal/TicketBudget.tla) | the launch budget a ticket may spend (`standingAskEntitled` + `regrant`, `REGRANT_CAP` in `src/pi/extension.ts`) | — (24 refill, 18 no-refill) | 3 |
 | [`Workers.tla`](../formal/Workers.tla) | worker records, tabs and agents (`herdr-workers.ts`) | 347 (94) | 5 |
+| [`Triage.tla`](../formal/Triage.tla) | triage, not labels: thread revisions, the Decision answered against them, source budgets, sweep eligibility (`src/core/intake.ts`) | — (see `scripts/check-formal`) | 6 |
 
 The counts include repeat visits to a state. The numbers in parentheses count each distinct
-state once. All listed properties hold within the bounds below. TLC also caught two errors in the
-models themselves, one that dropped a batch of requests and another that revived a stopped ticket.
+state once. Sweep's and TicketBudget's parenthesized counts are the 2026-12-07 distinct-state
+measurements recorded in [formal/README.md](../formal/README.md); `scripts/check-formal` prints
+every configuration's state count, Triage's two configurations included. All listed properties
+hold within the bounds below. TLC also caught two errors in the models themselves, one that
+dropped a batch of requests and another that revived a stopped ticket.
 
 ## Running the checks
 
@@ -124,6 +133,56 @@ the whole claim. `formal/Triage.tla` carries the revision ledger, the budget, an
   when it is retired. An ended record never becomes live again.
 - **W5 ZombieTabsGone.** After any finite number of launches, every dead agent's tab is eventually closed:
   the workspace cannot fill up with abandoned tabs.
+
+### `Sweep.tla`: the ready sweep's own rules
+
+`Sweep.tla` models the sweep pass by itself — the cursor, the gates, the day's cooldown — so its
+claims are about the emitter, not the intake path that receives it (the careless-emitter action is
+in the model on purpose; `Intake.receive` is what refuses its emission).
+
+- **SW1 SweepNeverHuman.** A sweep trigger never enters the engine as a person's request.
+- **SW2 SweepOncePerDay.** A thread is swept at most once per day; only the day boundary renews it.
+- **SW3 SweepWithinCapacity.** The sweep never asks when it has no slot.
+- **SW4 SweepSkipsDecided.** A thread that already had work on it is never swept.
+- **SW5 SweepSkipsLiveActivity.** A thread whose activity is newer than the sweep's read position
+  is left to the comment path.
+- **SW6 StopIsTerminal.** A person's stop is terminal: nothing here makes a stopped thread work again.
+- **SW7 QuietIssueIsSwept.** Liveness: a thread that stays quiet, unowned and slot-backed is
+  eventually asked for.
+- **CursorMonotonic.** The read position never runs backwards, and never past what the sweep read.
+
+### `TicketBudget.tla`: the launch budget a ticket may spend
+
+`TicketBudget.tla` answers the question `Ticket.tla` cannot — does EVERY ticket have liveness,
+forever? — and the answer depends on the per-day `REGRANT_CAP` window, modelled as `Refill`.
+
+- **N1 NoIdlingWhileBudgetRemains.** A live ticket that owes no person and still holds grants
+  gets a worker.
+- **Liveness.** In the end, always, a worker runs — with the refill the code has.
+- **The no-refill counterexample.** With `Refill = FALSE` the ticket strands: live, owing no
+  person anything, launches spent, no worker ever again. `TicketBudget-nofill.cfg` declares that
+  verdict with `\* EXPECT`, so the suite requires the stranded ticket to keep reproducing.
+
+### `Triage.tla`: triage, not labels
+
+`Triage.tla` carries the revision ledger, the source budget, and the sweep's eligibility — the
+design the operator accepted in [design-triage-not-labels.md](design-triage-not-labels.md). Two
+configurations run: `Triage` (the accepted design) and `Triage-gated`, whose required `T5`
+counterexample is the retired gate dropping open threads from intake with no reason word
+(agent-inbox#1826: 8 of 10 open issues, 2.7 days).
+
+- **T1 Liveness.** The repaired SW7: a thread on the code's own eligible path is eventually
+  evaluated.
+- **T2 OneAnswerPerRevision.** One answer per revision, and no cooldown in front of a newer
+  question.
+- **T3 NoInventedSpeech.** The revision, sweep, and grant emissions never write a human voice
+  they have no right to.
+- **T4 BudgetIsABound.** An over-budget thread is never chosen ahead of an in-budget one: the
+  budget is a bound, not a door.
+- **T5 EveryExclusionIsNamed.** No thread that is open, unowned, unstopped, quiet and unspent is
+  dropped from intake unnamed — the gated configuration keeps this as a required counterexample.
+- **T6 StopIsTerminal.** A stop stays terminal, per thread; a revision is not a person changing
+  their mind.
 
 ### Compaction
 
