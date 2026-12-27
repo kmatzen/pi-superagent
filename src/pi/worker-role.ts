@@ -1,7 +1,7 @@
 /** The superagent inside a worker's own pi: report tool, guard, and a file bridge to the router in another process. */
 import { ghCall } from './gh-api.ts'
 import { issuePage, makeJudge, MAX_JUDGE_REFUSALS, piJudge, reportReviewer, type JudgeVerdict } from './report-judge.ts'
-import { contractGates } from './intake-contract.ts'
+import { contractGates as parseContractGates } from './intake-contract.ts'
 import {appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync} from 'node:fs'
 import { basename, join } from 'node:path'
 import { reportTool, type AsyncReportTool } from './report-tool.ts'
@@ -237,7 +237,7 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   const judgeGh = tokenFile || deps.gh ? gh : undefined
   const issue = env.PI_SUPERAGENT_ISSUE ? Number(env.PI_SUPERAGENT_ISSUE) : undefined
   const issueContractGates = async (): Promise<string[]> => issue && judgeGh
-    ? contractGates((await issuePage(env.PI_SUPERAGENT_HOME_REPO ?? '', issue, judgeGh)).body)
+    ? parseContractGates((await issuePage(env.PI_SUPERAGENT_HOME_REPO ?? '', issue, judgeGh)).body)
     : []
   const ghJson = async (args: string[]): Promise<unknown> => JSON.parse(await gh(args) || 'null')
   // The merge surface, read from GitHub (agent-inbox#1430): the test line the fleet's own order puts in the pull
