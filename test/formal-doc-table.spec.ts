@@ -12,7 +12,7 @@ const VERIF_REL = 'docs/formal-verification.md'
 const README = join(FORMAL, 'README.md')
 const README_REL = 'formal/README.md'
 
-type Receipt = { cfg: string; module: string; states: number; distinct: number; verdict: string; ts: string }
+type Receipt = { cfg: string; module: string; states: number | null; distinct: number | null; verdict: string; ts: string }
 
 const modOf = (src: string) => src.match(/^\\\* SPEC ([A-Za-z_][A-Za-z0-9_]*)[ \t]*$/m)?.[1] ?? null
 const expectOf = (src: string) => src.match(/^\\\* EXPECT "(.*)"[ \t]*$/m)?.[1] ?? null
@@ -103,8 +103,11 @@ describe('formal last-run receipt and the docs that quote it', () => {
       const want = c.expect ?? 'pass'
       if (r.verdict !== want)
         problems.push(`${DOC_REL}: ${c.cfg} records verdict "${r.verdict}", expected "${want}"${c.expect ? ' (the declared \\* EXPECT verdict)' : ''}`)
-      if (!Number.isInteger(r.states) || r.states < 0 || !Number.isInteger(r.distinct) || r.distinct < 0)
-        problems.push(`${DOC_REL}: ${c.cfg} records states=${r.states} distinct=${r.distinct}, expected non-negative integers`)
+      const countOk = (v: number | null) => v === null || (Number.isInteger(v) && v >= 0)
+      if (!countOk(r.states) || !countOk(r.distinct))
+        problems.push(`${DOC_REL}: ${c.cfg} records states=${r.states} distinct=${r.distinct}, expected non-negative integers (or null for an initial-state counterexample)`)
+      if (want === 'pass' && (r.states === null || r.distinct === null))
+        problems.push(`${DOC_REL}: ${c.cfg} passed, so TLC printed its final counts; states=${r.states} distinct=${r.distinct} records a run that did not complete`)
       if (!r.ts || Number.isNaN(Date.parse(r.ts)))
         problems.push(`${DOC_REL}: ${c.cfg} has no parsable ts`)
     }
@@ -127,12 +130,18 @@ describe('formal last-run receipt and the docs that quote it', () => {
       if (!cfg) { problems.push(`${VERIF_REL}:${row.line} row ${why}`); continue }
       if (seen.has(cfg.cfg)) { problems.push(`${VERIF_REL}:${row.line} is a second row for ${cfg.cfg}.cfg (first at :${seen.get(cfg.cfg)!.line})`); continue }
       seen.set(cfg.cfg, row)
-      const count = stateCount(cellOf(row, header, headerWord))
-      if (!count) { problems.push(`${VERIF_REL}:${row.line} states cell "${cellOf(row, header, headerWord)}" carries no number`); continue }
       const run = runs.get(cfg.cfg)
       if (!run) { problems.push(`${VERIF_REL}:${row.line} ${cfg.cfg} is not in ${DOC_REL}`); continue }
-      if (count.value !== run.distinct)
+      const cell = cellOf(row, header, headerWord)
+      const count = stateCount(cell)
+      if (run.distinct === null) {
+        // Initial-state counterexample: TLC prints no counts, so the cell must carry the em dash, never a fabricated number.
+        if (count) problems.push(`${VERIF_REL}:${row.line} states cell "${cell}" shows ${count.text}, but the last run of ${cfg.cfg}.cfg recorded no state counts (initial-state counterexample): the cell must carry "—"`)
+      } else if (!count) {
+        problems.push(`${VERIF_REL}:${row.line} states cell "${cell}" carries no number`)
+      } else if (count.value !== run.distinct) {
         problems.push(`${VERIF_REL}:${row.line} states ${count.text} != last run ${run.distinct}`)
+      }
       if (cfg.expect && !row.text.includes(cfg.expect))
         problems.push(`${VERIF_REL}:${row.line} does not record ${cfg.cfg}.cfg's declared verdict "${cfg.expect}"`)
     }
@@ -164,12 +173,17 @@ describe('formal last-run receipt and the docs that quote it', () => {
       if (!cfg) { problems.push(`${README_REL}:${row.line} row ${why}`); continue }
       if (seen.has(cfg.cfg)) { problems.push(`${README_REL}:${row.line} is a second row for ${cfg.cfg}.cfg`); continue }
       seen.set(cfg.cfg, row)
-      const count = stateCount(cellOf(row, header, headerWord))
-      if (!count) { problems.push(`${README_REL}:${row.line} states cell "${cellOf(row, header, headerWord)}" carries no number`); continue }
       const run = runs.get(cfg.cfg)
       if (!run) { problems.push(`${README_REL}:${row.line} ${cfg.cfg} is not in ${DOC_REL}`); continue }
-      if (count.value !== run.distinct)
+      const cell = cellOf(row, header, headerWord)
+      const count = stateCount(cell)
+      if (run.distinct === null) {
+        if (count) problems.push(`${README_REL}:${row.line} states cell "${cell}" shows ${count.text}, but the last run of ${cfg.cfg}.cfg recorded no state counts (initial-state counterexample): the cell must carry "—"`)
+      } else if (!count) {
+        problems.push(`${README_REL}:${row.line} states cell "${cell}" carries no number`)
+      } else if (count.value !== run.distinct) {
         problems.push(`${README_REL}:${row.line} states ${count.text} != last run ${run.distinct}`)
+      }
     }
     for (const c of cfgs)
       if (!seen.has(c.cfg)) problems.push(`${README_REL} has no row for formal/${c.module}.tla (${c.cfg}.cfg)`)

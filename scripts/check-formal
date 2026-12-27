@@ -52,7 +52,8 @@ fi
 # states/distinct are TLC's own final counts (states generated / distinct states found), ts is the
 # UTC completion time of that configuration, and verdict is "pass", or for a configuration that
 # declares `\* EXPECT`, the declared counterexample verdict — recorded as EXPECTED, because that row
-# is green precisely when TLC reproduces it. A run where any configuration fails leaves the file
+# is green precisely when TLC reproduces it. An EXPECTED verdict found in the initial state carries
+# null counts: TLC stops at that state and prints no stats line, so no number exists to record. A run where any configuration fails leaves the file
 # untouched, so the receipt always describes one completed, all-green suite. test/formal-doc-table.spec.ts
 # is the consumer: docs/formal-verification.md and formal/README.md must quote exactly these numbers,
 # so a stale proof table fails `npm test` (agent-inbox#2038).
@@ -96,9 +97,15 @@ for cfg in formal/*.cfg; do
   gen="$(grep -oE '[0-9,]+ states generated' "$out" | tail -1 | cut -d' ' -f1 | tr -d ',' || true)"
   dist="$(grep -oE '[0-9,]+ distinct states found' "$out" | tail -1 | cut -d' ' -f1 | tr -d ',' || true)"
   if [ -z "$gen" ] || [ -z "$dist" ]; then
-    grep -E "Error|violat|Parse" "$out" | head -5 || true
-    printf '%-22s %s\n' "${name}:" "FAILED — no TLC final stats (the run did not complete)"
-    rc=1
+    # A counterexample in the INITIAL state stops TLC before any stats line: "Finished in" is its completion marker and the violation is the declared verdict, so the record carries null counts (an em dash in the docs). A run with neither stats nor "Finished in" — killed JVM, truncated output — stays a failure, which is the stats guard's whole point.
+    if [ -n "$expect" ] && [ "$tlc_rc" != 0 ] && grep -qF -- "$expect" "$out" && grep -q '^Finished in' "$out"; then
+      printf '%-22s %s\n' "${name}:" "expected violation reproduced — ${expect} (initial state; no state counts)"
+      record "$expect"
+    else
+      grep -E "Error|violat|Parse" "$out" | head -5 || true
+      printf '%-22s %s\n' "${name}:" "FAILED — no TLC final stats (the run did not complete)"
+      rc=1
+    fi
   elif [ -n "$expect" ]; then
     if [ "$tlc_rc" = 0 ] || ! grep -qF -- "$expect" "$out"; then
       grep -E "Error|violat|Parse" "$out" | head -5 || true
@@ -129,7 +136,8 @@ if [ "$rc" = 0 ]; then
     const [recsFile, jsonFile] = process.argv.slice(1);
     const rows = fs.readFileSync(recsFile, "utf8").split("\n").filter(Boolean).map((line) => {
       const [cfg, module, states, distinct, verdict, ts] = line.split("\t");
-      return { cfg, module, states: Number(states), distinct: Number(distinct), verdict, ts };
+      const count = (s) => (s === "" ? null : Number(s));
+      return { cfg, module, states: count(states), distinct: count(distinct), verdict, ts };
     });
     rows.sort((a, b) => (a.cfg < b.cfg ? -1 : a.cfg > b.cfg ? 1 : 0));
     fs.writeFileSync(jsonFile, JSON.stringify(rows, null, 2) + "\n");
