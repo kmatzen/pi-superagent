@@ -41,7 +41,7 @@ of the other.
 | 4 | A person's reply resurrects the ask only when its own pull request closed | `src/pi/extension.ts:456-457` | a person's ability to reopen work gated on the delivery | "nobody is answering my comment" (2026-11-10, issue #350) |
 | 5 | Absence from the open set stops the ask | `src/pi/extension.ts:1617-1624`, `openThreads` | open issues and open pull requests in one set, and absence read as closed | #350's ticket stopped at 00:12:11 while its issue sat open; the reply at 00:21:59 reached a stopped ticket, which takes no comment by design |
 | 6 | A closed pull request ends the ask | `src/pi/pulls.ts:265` → `closed()` → the core's end | the delivery ending the ask, outcome `merged`/`closed` | 73 tickets, and `follows.own`/`follows.closed` existing at all |
-| 7 | A pull request cannot be an ask | `src/pi/extension.ts:413` (`trigger.source === 'pull'`) | review speech on a delivery cannot create work | a reviewer must open a second issue to ask for a change |
+| 7 | A pull request cannot be an ask | `src/pi/extension.ts:419` (`trigger.source === 'pull'`) | review speech on a delivery cannot create work | a reviewer must open a second issue to ask for a change |
 
 The identity is shared too: `threadKey` (`src/core/model.ts:12`) is `github:#350` for an issue and
 `github:#351` for a pull request, in one numbering space, and the panel prints `#350` with no type. A human
