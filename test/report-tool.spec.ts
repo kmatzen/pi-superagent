@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { describe, afterAll, expect, it } from 'vitest'
 import { reportTool, type ReportOutcome, type Reporter } from '../src/pi/report-tool.ts'
 import { liveChildrenOf } from '../src/pi/worker-stall.ts'
@@ -180,8 +180,10 @@ describe('a ready report gated on the processes this run left alive (agent-inbox
     const filed: string[] = []
     const tool = reportTool(state => { filed.push(state); return 'recorded' }, { liveChild: () => liveChildrenOf([pid], process.pid, 0) })
 
+    // The refusal that did not fire names its probe inputs: the GitHub runner's procfs is documented (blocked-turn.spec) to read empty cmdlines for spawned children, so a silent miss must be self-explaining.
+    const probe = (f: string) => { try { return readFileSync(`/proc/${f}`, 'utf8').trim().slice(0, 60) } catch { return 'unreadable' } }
     const verdict = tool.execute('r1', { state: 'ready', summary: 'The fix is merged.' })
-    expect(verdict.isError, 'result in, child alive, slot freed').toBe(true)
+    expect(verdict.isError, `result in, child alive, slot freed (child comm=${probe(`${String(pid)}/comm`)} root comm=${probe(`${String(process.pid)}/comm`)} uptime=${probe('uptime')})`).toBe(true)
     expect(verdict.content[0]!.text, 'the worker is told which process to stop').toContain(String(pid))
     expect(verdict.content[0]!.text).toContain('sleep')
     expect(verdict.content[0]!.text, 'the second exit is written into the refusal').toContain('wakeInMinutes')
