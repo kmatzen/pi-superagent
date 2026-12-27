@@ -3,6 +3,7 @@ import { isListed } from './authors.ts'
 import { POST_STRUCTURE } from './firstpost.ts'
 import { REPORT_EXAMPLES, REPORT_WRITING, SHAPE_RULE_TEXT } from './voice.ts'
 import { MAX_SHAPE_REFUSALS } from './report-tool.ts'
+import { MAX_WAIT_S } from './workspace.ts'
 import { mandateBar } from '../core/index.ts'
 import { PAID_MODEL_LIMIT_USD, type PaidGrant } from './delegation.ts'
 import type { PullMode } from './push-access.ts'
@@ -303,8 +304,10 @@ export const briefFor = (ticket: Ticket, worktree: string): string => [
   'refuses a command that spells out a /tmp path, because /tmp is a small RAM disk.',
   'Before a ready report delete what you made that is not code (outputs, downloads, a .venv you no longer need). The',
   'router clears shared caches and idle checkouts when the disk runs low, and starts no new worker while it is nearly full.',
-  'Waiting on CI: poll it one step per command (`gh pr checks`, then `sleep 60` at most, and again), never one long',
-  'wait: a person\'s review reaches you only between commands, and the guard refuses longer waits.',
+  // agent-inbox#2139: this sentence promises the wait cap, so it renders MAX_WAIT_S from the guard's own constant and
+  // states what longWait now enforces: payloads are re-scanned, so wrapping the wait does not hide it.
+  `Waiting on CI: poll it one step per command (\`gh pr checks\`, then \`sleep ${MAX_WAIT_S}\` at most, and again), never one long`,
+  `wait: a person's review reaches you only between commands, and the guard re-scans \`bash -c\`/\`python -c\` payloads, \`$(…)\` substitutions, \`watch\` and \`tail -f\`, and refuses a blocking wait past ${MAX_WAIT_S} s.`,
   'The fleet stops a worker whose turns keep producing no file write, no test run, no commit and no pull',
   'request, and posts what it was reasoning about for a person to redirect. Reasoning that changes nothing',
   'is not progress: when the mandate asks for code, write it; when it asks a question, report it.',

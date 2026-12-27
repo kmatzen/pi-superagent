@@ -194,13 +194,50 @@ export const MAX_WAIT_S = 60
 const WAIT_HELP = `poll in steps instead: one \`gh pr checks\` (or \`gh run view\`) per command, then \`sleep ${MAX_WAIT_S}\` at most, and look again. A person's review reaches you only between commands`
 const UNIT_S: Record<string, number> = { '': 1, s: 1, m: 60, h: 3600, d: 86400 }
 
-export function longWait(command: string): string | undefined {
+/** A -c wrapper runs its quoted payload as the command; re-scan payloads the way the shell runs them (agent-inbox#2139). */
+const WRAPPER_PAYLOAD = /\b(?:bash|sh|zsh|ksh|dash|python3?|perl|node|env)\b[^|&;\n]*?\s-c\s+(['"])((?:[^'"\\]|\\.)*?)\1/g
+const BACKTICK_PAYLOAD = /`([^`]*)`/g
+const TIME_SLEEP = /\btime\.sleep\(\s*(\d+(?:\.\d+)?)/
+
+/** The contents of every $( … ), matched to its closing paren so a nested substitution is re-scanned too. */
+function substitutions(s: string): string[] {
+  const out: string[] = []
+  for (let i = 0; i + 1 < s.length; i++) {
+    if (s[i] !== '$' || s[i + 1] !== '(') continue
+    let depth = 1
+    let j = i + 2
+    for (; j < s.length && depth > 0; j++) {
+      if (s[j] === '(') depth++
+      else if (s[j] === ')') depth--
+    }
+    out.push(s.slice(i + 2, j - 1))
+  }
+  return out
+}
+
+const MAX_RESCAN_DEPTH = 4
+
+export function longWait(command: string, depth = 0): string | undefined {
   for (const m of command.matchAll(/(?:^|[;&|\s(`])sleep\s+(\d+(?:\.\d+)?)([smhd]?)(?=$|[\s;&|)`])/g)) {
     if (Number(m[1]) * UNIT_S[m[2] ?? '']! > MAX_WAIT_S) return `sleep ${m[1]}${m[2]} waits past ${MAX_WAIT_S} s in one command; ${WAIT_HELP}`
   }
+  const py = command.match(TIME_SLEEP)
+  if (py && Number(py[1]) > MAX_WAIT_S) return `time.sleep(${py[1]}) waits past ${MAX_WAIT_S} s in one command; ${WAIT_HELP}`
   if (/\bgh\s+(pr\s+checks\b[^;&|]*--watch|run\s+watch)\b/.test(command)) return `a watch blocks until CI finishes; ${WAIT_HELP}`
+  if (/(?:^|[;&|(`$])watch\s/.test(command)) return `watch reruns its command until you stop it, blocking every review for the whole session; ${WAIT_HELP}`
+  const follow = command.match(/(?:^|[;&|(`])tail\s+(-f\b|-F\b|--follow\b)/)
+  if (follow) return `tail ${follow[1]} follows the file until it is interrupted; ${WAIT_HELP}`
   if (/\b(while|until|for)\b[\s\S]*\bsleep\b/.test(command) && /\bgh\s+(pr|run|api)\b/.test(command)) {
     return `a loop that polls GitHub inside one command waits as long as CI does; ${WAIT_HELP}`
+  }
+  if (depth >= MAX_RESCAN_DEPTH) return undefined
+  const payloads: string[] = []
+  for (const m of command.matchAll(WRAPPER_PAYLOAD)) payloads.push(m[2]!)
+  for (const m of command.matchAll(BACKTICK_PAYLOAD)) payloads.push(m[1]!)
+  payloads.push(...substitutions(command))
+  for (const payload of payloads) {
+    const verdict = longWait(payload, depth + 1)
+    if (verdict) return verdict
   }
   return undefined
 }

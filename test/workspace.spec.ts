@@ -143,6 +143,21 @@ describe('waits that would hold a person\'s review back', () => {
     expect(longWait('echo "sleep 900 seconds is too long"'), 'a word in a string is not a sleep').toBeUndefined()
   })
 
+  it('re-scans the payloads a wrapper runs: bash -c, sh -c, env, python -c, watch, tail -f and $(…)', () => {
+    // agent-inbox#2139: a worker routed the whole sleep one layer down and the guard, reading only the outer command, let it through.
+    expect(longWait("bash -c 'sleep 300' && gh pr checks")).toMatch(/sleep 300 waits past 60 s/)
+    expect(longWait('sh -c "sleep 5m"')).toMatch(/sleep 5m/)
+    expect(longWait("env FOO=1 bash -c 'sleep 120'")).toMatch(/sleep 120/)
+    expect(longWait('python3 -c "import time; time.sleep(900)"')).toMatch(/time\.sleep\(900\)/)
+    expect(longWait('watch -n5 gh pr checks')).toMatch(/watch/)
+    expect(longWait('tail -f build.log')).toMatch(/tail -f/)
+    expect(longWait('echo $(sleep 300)')).toMatch(/sleep 300/)
+    // agent-inbox#2139: a wrapper is not a ban — step polling under the cap stays allowed.
+    expect(longWait('bash -c "sleep 30; gh pr checks 12"')).toBeUndefined()
+    expect(longWait('python -c "print(1)"')).toBeUndefined()
+    expect(longWait('sleep 60')).toBeUndefined()
+  })
+
   it('the guard refuses a long wait with the way to poll instead', () => {
     const verdict = decideToolCall({ toolName: 'bash', args: { command: 'sleep 600' } }, { blocked: [], workspace: '/w', allowDelegation: false })
     expect(verdict?.deny).toMatch(/one `gh pr checks`.*then `sleep 60` at most/)

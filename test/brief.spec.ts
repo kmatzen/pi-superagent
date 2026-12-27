@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { briefFor, pullBrief } from '../src/pi/router.ts'
 import { receiptText } from '../src/pi/receipts.ts'
+import { MAX_WAIT_S } from '../src/pi/workspace.ts'
 import { DETAIL_BULLETS, HEAD_WORDS, LEAD_WORDS, REPORT_WRITING, SHAPE_RULE_TEXT } from '../src/pi/voice.ts'
 import type { Mandate, Ticket } from '../src/core/index.ts'
 
@@ -27,6 +28,13 @@ describe('the worker brief', () => {
     expect(brief, 'the lead cap is the checker\'s number, not a literal').toContain(`at most ${LEAD_WORDS} plain words`)
     expect(brief, 'the cap before Details is the checker\'s number').toContain(`at most ${HEAD_WORDS} words`)
     expect(brief, 'the Details bullet cap is the checker\'s number').toContain(`at most ${DETAIL_BULLETS} short bullets`)
+  })
+
+  // agent-inbox#2139: the #2134 constants-drift guard, applied to the CI-polling sentence.
+  it('renders the wait cap from the guard\'s own constant, so the brief and longWait cannot drift', () => {
+    const brief = briefFor({ id: 'T1', title: 'x', channels: [] } as unknown as Ticket, '/wt/T1')
+    expect(brief, 'the CI-polling sentence quotes MAX_WAIT_S, not a literal').toContain(`then \`sleep ${MAX_WAIT_S}\` at most`)
+    expect(brief, 'the guard sentence states the cap the code enforces, from the same constant').toContain(`refuses a blocking wait past ${MAX_WAIT_S} s`)
   })
 
   it('says so when a mandate written before bars carries none', () => {
