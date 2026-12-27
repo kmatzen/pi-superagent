@@ -1,8 +1,11 @@
-import { readFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it } from 'vitest'
 
-const plist = readFileSync(join(import.meta.dirname, '..', 'launchd', 'com.example.superagent-health.plist'), 'utf8')
+const ROOT = join(import.meta.dirname, '..')
+const plist = readFileSync(join(ROOT, 'launchd', 'com.example.superagent-health.plist'), 'utf8')
 
 describe('launchd/com.example.superagent-health.plist', () => {
   it('asks the script for the remedy, instead of guessing one from a failing status', () => {
@@ -57,5 +60,91 @@ describe('launchd/com.example.superagent-health.plist', () => {
     for (const comment of plist.match(/<!--[\s\S]*?-->/g) ?? []) {
       expect(comment.slice(4, -3), comment.slice(0, 60)).not.toContain('--')
     }
+  })
+})
+
+// doctor reads the job that is INSTALLED; every test above reads the shipped template. The box this was
+// written on ran `cd $HOME/git/pi-superagent && ./scripts/superagent` every five minutes, healing nothing,
+// while every template test stayed green (agent-inbox#2141).
+const LABEL = 'com.example.superagent-health'
+const SCRIPT = join(ROOT, 'scripts', 'superagent')
+const homes: string[] = []
+afterAll(() => { for (const d of homes) rmSync(d, { recursive: true, force: true }) })
+
+function homeWithJob(plistBody: string, bins: string[]): string {
+  const home = mkdtempSync(join(tmpdir(), 'sa-doctor-'))
+  homes.push(home)
+  mkdirSync(join(home, 'Library', 'LaunchAgents'), { recursive: true })
+  writeFileSync(join(home, 'Library', 'LaunchAgents', `${LABEL}.plist`), plistBody)
+  const bin = join(home, '.npm-global', 'bin')
+  mkdirSync(bin, { recursive: true })
+  for (const b of bins) writeFileSync(join(bin, b), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  return home
+}
+
+function runDoctor(home: string) {
+  return spawnSync('bash', [SCRIPT, 'doctor'], {
+    encoding: 'utf8',
+    env: { ...process.env, HOME: home },
+    timeout: 30_000,
+  })
+}
+const say = (r: ReturnType<typeof runDoctor>) => `${r.stdout}${r.stderr}`
+
+const plantedPlist = (command: string, pathValue: string) => `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${LABEL}</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>-c</string><string>${command}</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>${pathValue}</string></dict>
+</dict>
+</plist>
+`
+
+describe('superagent doctor reads the installed job, not the template', () => {
+  it('refuses the 2026-11-09 job: a cd and the checkout script, naming both fields', () => {
+    // the command decoded by plistlib reads: cd "/home/whoever/git/pi-superagent" && ./scripts/superagent remedy
+    const command = 'cd "/home/whoever/git/pi-superagent" &amp;&amp; ./scripts/superagent remedy'
+    const home = homeWithJob(plantedPlist(command, '/usr/bin:/bin'), [])
+    const r = runDoctor(home)
+    expect(r.status, say(r)).not.toBe(0)
+    const out = say(r)
+    expect(out, out).toMatch(/cd/)
+    expect(out, out).toMatch(/scripts\/superagent/)
+    expect(out, out).toContain('launchctl bootstrap') // the refusal carries the command that fixes it
+  })
+
+  it('accepts the rendered shipped template, because the shipped job is what a good install looks like', () => {
+    const home = mkdtempSync(join(tmpdir(), 'sa-doctor-'))
+    homes.push(home)
+    const rendered = plist.replaceAll('__HOME__', home)
+    mkdirSync(join(home, 'Library', 'LaunchAgents'), { recursive: true })
+    writeFileSync(join(home, 'Library', 'LaunchAgents', `${LABEL}.plist`), rendered)
+    const bin = join(home, '.npm-global', 'bin') // a PATH directory the template declares
+    mkdirSync(bin, { recursive: true })
+    for (const b of ['superagent', 'pi', 'herdr']) writeFileSync(join(bin, b), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    const r = runDoctor(home)
+    expect(r.status, say(r)).toBe(0)
+  })
+
+  it('refuses a job whose PATH no longer resolves superagent, the fault an nvm-installed npm leaves', () => {
+    const home = mkdtempSync(join(tmpdir(), 'sa-doctor-'))
+    homes.push(home)
+    // the shipped template's PATH minus ~/.npm-global/bin, where the stub superagent lives
+    const rendered = plist.replaceAll('__HOME__', home).replace(`:${home}/.npm-global/bin`, '')
+    mkdirSync(join(home, 'Library', 'LaunchAgents'), { recursive: true })
+    writeFileSync(join(home, 'Library', 'LaunchAgents', `${LABEL}.plist`), rendered)
+    const bin = join(home, '.npm-global', 'bin')
+    mkdirSync(bin, { recursive: true })
+    for (const b of ['superagent', 'pi', 'herdr']) writeFileSync(join(bin, b), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    const r = runDoctor(home)
+    expect(r.status, say(r)).not.toBe(0)
+    const out = say(r)
+    expect(out, out).toMatch(/PATH/)
+    expect(out, out).toMatch(/superagent/)
+    expect(out, out).toContain('launchctl bootstrap')
   })
 })

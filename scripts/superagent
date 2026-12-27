@@ -27,7 +27,7 @@
 #            a worker froze with `kill -STOP` read `engine: up` to every health pass for as long as it stood.
 set -uo pipefail
 
-usage() { echo "usage: superagent [--session NAME] [--state DIR] [--respect-stop] [--allow-dirty] {init OWNER/REPO|start|stop|stop-ticket ID [REASON]|abandon-pull ID THREAD [REASON]|restart|status|remedy|backup}"; }
+usage() { echo "usage: superagent [--session NAME] [--state DIR] [--respect-stop] [--allow-dirty] {init OWNER/REPO|start|stop|stop-ticket ID [REASON]|abandon-pull ID THREAD [REASON]|restart|status|remedy|doctor|backup}"; }
 
 # Flags come first because every path below derives from the state directory: parsed after them, --state
 # moved the router's tab but left its stop marker, its place file and its settings in the default one.
@@ -41,7 +41,7 @@ while [ $# -gt 0 ]; do
     init)
       [ "$#" -eq 2 ] && [[ "$2" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]] && [[ "${2#*/}" != "." && "${2#*/}" != ".." ]] || { usage >&2; exit 2; }
       CMD=init; INIT_REPO="$2"; shift 2 ;;
-    start|stop|restart|status|remedy|backup) CMD="$1"; shift ;;
+    start|stop|restart|status|remedy|doctor|backup) CMD="$1"; shift ;;
     stop-ticket)
       # Parsed with the verbs, not in the dispatch: the loop below shifts every known verb, so a verb it does
       # not know arrives here with its arguments already eaten.
@@ -920,10 +920,100 @@ remedy_report() {
   return "$rc"
 }
 
+# doctor reads the health job that is INSTALLED, not the template that ships. The template is proven by
+# test/launchd-health-plist.spec.ts; the job on the box is the one that decides whether a stalled router is
+# healed, and nothing read it: the box this was written on ran `cd $HOME/git/pi-superagent && //
+# ./scripts/superagent` every five minutes, healing nothing, from 2026-11-09 (agent-inbox#2141). It reads
+# `launchctl print` where that exists (the live loaded job, including one hand-edited after install) and
+# falls back to the rendered plist file. Exit 0 means the scheduled remedy exists and can run; non-zero
+# names the offending field and prints the re-render and `launchctl bootstrap` commands that fix it.
+doctor() {
+  local label=com.example.superagent-health
+  local plist="$HOME/Library/LaunchAgents/$label.plist"
+  local source="" job_dump=""
+  if command -v launchctl >/dev/null 2>&1 && job_dump="$(launchctl print "gui/$(id -u)/$label" 2>/dev/null)"; then
+    source="launchctl:gui/$(id -u)/$label"
+  elif [ -f "$plist" ]; then
+    source="plist:$plist"
+  elif [ "$(uname)" = Darwin ]; then
+    echo "doctor: no $label job loaded and no $plist: the router has no scheduled remedy" >&2
+    doctor_fix_hint
+    return 1
+  else
+    echo "doctor: no launchd job on $(uname); the Linux pair is systemd/superagent-router-watch@.timer"
+    return 0
+  fi
+  local out rc py
+  # The predicate runs in python3 (plistlib parses the plist; shell regexes would not survive a
+  # hand-edited file). It goes to a temp file, not a heredoc inside $( ): bash 3.2 — macOS's /usr/bin/bash,
+  # which `env bash` finds on any Mac without Homebrew's bash — misparses a here-document whose closing
+  # delimiter sits outside the command substitution, and this function runs on every remedy pass.
+  py="$(mktemp "${TMPDIR:-/tmp}/sa-doctor-XXXXXX")" || { echo "doctor: cannot write a temp file for the check" >&2; return 1; }
+  cat > "$py" <<'PYEOF'
+import os, plistlib, re, sys
+source, dump, plist_path = sys.argv[1], sys.argv[2], sys.argv[3]
+if source.startswith("launchctl:"):
+    m = re.search(r"arguments = \{(.*?)\n\s*\}", dump, re.S)
+    argv = [ln.strip() for ln in m.group(1).strip().splitlines()] if m else []
+    p = re.search(r'^\s*PATH => "(.*?)"', dump, re.M)
+    path = p.group(1) if p else ""
+else:
+    with open(plist_path, "rb") as fh:
+        job = plistlib.load(fh)
+    argv = [str(a) for a in job.get("ProgramArguments", [])]
+    path = str(job.get("EnvironmentVariables", {}).get("PATH", ""))
+command = " ".join(argv)
+words = command.split()
+bad = []
+if "--respect-stop remedy" not in command:
+    bad.append("ProgramArguments: the job does not run `superagent --respect-stop remedy`, so it guesses a "
+               "remedy from status, which cannot restart a stalled router")
+if re.search(r"(?:^|[\s;&|`(])cd(?:\s|$)", command):
+    bad.append("ProgramArguments: the job runs `cd` — it checks and heals whatever directory it lands in, "
+               "not the installed command")
+for word in words:
+    if word == "scripts/superagent" or word.endswith("/scripts/superagent"):
+        bad.append(f"ProgramArguments: the job runs the checkout script {word}, not the installed superagent")
+dirs = [d for d in path.split(":") if d]
+for exe in ("superagent", "pi", "herdr"):
+    if exe in words and not any(os.access(os.path.join(d, exe), os.X_OK) for d in dirs):
+        bad.append(f"EnvironmentVariables.PATH: the job invokes {exe}, which resolves in none of the "
+                   f"directories the job declares ({path}) — an nvm-installed npm moves it off this PATH")
+for b in bad:
+    print(f"doctor: {source}: {b}")
+sys.exit(1 if bad else 0)
+PYEOF
+  out="$(python3 "$py" "$source" "$job_dump" "$plist" 2>&1)"
+  rc=$?
+  rm -f "$py"
+  [ "$rc" -eq 0 ] && { echo "doctor: the installed health job is well (${source#*:})"; return 0; }
+  printf '%s\n' "$out" >&2
+  doctor_fix_hint
+  return "$rc"
+}
+
+# The refusal is only useful if the reader can act on it from the same screen: re-render the shipped
+# template over the installed file and reload the job under the modern launchd verbs.
+doctor_fix_hint() {
+  local label=com.example.superagent-health
+  {
+    echo "doctor: re-render the shipped template and reload the job:"
+    echo "  sed \"s|__HOME__|\$HOME|g\" \"\$(npm root -g)/pi-superagent/launchd/$label.plist\" > \"\$HOME/Library/LaunchAgents/$label.plist\""
+    echo "  launchctl bootout \"gui/\$(id -u)/$label\""
+    echo "  launchctl bootstrap \"gui/\$(id -u)\" \"\$HOME/Library/LaunchAgents/$label.plist\""
+  } >&2
+}
+
 # remedy is what the scheduled health job runs: read the contract, apply the remedy, say what was done. A
 # deliberate stop is always respected here, flag or no flag: this is the automated caller, and a manual stop
 # stays manual until a person starts the router again.
 remedy() {
+  # First pass of every remedy reads the installed job: the job running this line is the thing being
+  # checked, and an agent that rendered it once never came back (agent-inbox#2141). A refusal logs as
+  # health lines in the job's own log and does not touch the exit-code contract, which is the router's.
+  local doctor_out doctor_rc=0
+  doctor_out="$(doctor 2>&1)" || doctor_rc=$?
+  [ "$doctor_rc" -eq 0 ] || printf '%s\n' "$doctor_out" | while IFS= read -r line; do echo "health: doctor: $line"; done
   if [ -f "$STOP_MARKER" ]; then echo "health: manual stop marker present, leaving the router stopped"; return 0; fi
   local out rc
   out="$(status 2>&1)"; rc=$?
@@ -1021,6 +1111,7 @@ case "${CMD:-status}" in
     restart_router ;;
   status) status ;;
   remedy) remedy ;;
+  doctor) doctor ;;
   backup) backup ;;
   *) usage >&2; exit 2 ;;
 esac

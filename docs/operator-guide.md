@@ -241,8 +241,14 @@ launchctl load ~/Library/LaunchAgents/com.example.superagent-health.plist
 
 The job finds `superagent`, `pi` and `herdr` on its own PATH: Homebrew's directories, `/usr/local/bin` and
 `~/.npm-global/bin`. If `command -v superagent` or `command -v pi` prints a directory outside those, as nvm's
-do, add it to the job's PATH. From a checkout, put the script's full path in front of `remedy`, one path and no
-`cd`, and reload the job after every upgrade of the script.
+do, add it to the job's PATH. You do not have to remember the rules for a well job: `superagent doctor` reads
+the one that is installed — `launchctl print gui/$(id -u)/com.example.superagent-health` where it is loaded,
+the rendered `~/Library/LaunchAgents/com.example.superagent-health.plist` otherwise — and refuses any job that
+is not the shipped form: it must run `--respect-stop remedy`, must contain no `cd` and no checkout path ending
+`scripts/superagent`, and every executable it invokes must resolve in a PATH directory the job itself
+declares. A refusal names the offending field and prints the re-render and `launchctl bootstrap` that fix it,
+and `remedy` runs this read on every pass, so a job that stopped healing writes its refusal into the health
+log instead of healing nothing quietly.
 
 On Linux the pair is a per-state-directory template, because `remedy` acts on one state directory and its exit
 codes are that router's contract. Enable one timer per router, with the state directory escaped by
@@ -262,8 +268,8 @@ for five minutes.
 
 A job installed from an older file heals nothing. The one to look for runs `cd $HOME/git/` plus a checkout path
 and then `./scripts/superagent`, which checks and heals whatever repository that path names today, and whose
-only remedy is `start`: it answers "already running" every five minutes over a stalled router. Read what is
-installed, then re-render and reload it from the file above:
+only remedy is `start`: it answers "already running" every five minutes over a stalled router. `superagent
+doctor` is the read that names it; to fix what doctor refuses, re-render and reload from the file above:
 
 ```sh
 launchctl print "gui/$(id -u)/com.example.superagent-health" | grep -A4 arguments    # what runs now

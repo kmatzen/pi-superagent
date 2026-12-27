@@ -58,6 +58,21 @@ out="$(sa stop)"; code=$?
 [ "$code" -eq 0 ] && [[ "$out" == stopped* ]] && [ -f "$STATE/stopped" ] || fail "stop: exit $code with '$out', marker in $STATE: $(ls "$STATE")"
 ok "stop: exit 0, \"$out\", its marker in the state directory it was given"
 
+# The doctor verb, from the packed command: it reads the health job that is INSTALLED (launchctl print,
+# falling back to the rendered plist) instead of the template that ships. On Linux there is no launchd, so
+# the honest answer is the pointer to the systemd pair, exit 0. On macOS the publishing box's own job is
+# what gets read, and a box whose scheduled remedy heals nothing has no business publishing the remedy —
+# doctor's refusal names the field and prints the re-render and `launchctl bootstrap` that fix it (#2141).
+out="$(sa doctor)"; code=$?
+if [ "$(uname)" = Darwin ]; then
+  [ "$code" -eq 0 ] || fail "doctor refuses this Mac's installed health job (exit $code): $out"
+  ok "doctor: this Mac's installed health job is well"
+else
+  [ "$code" -eq 0 ] && [[ "$out" == *systemd* ]] \
+    || fail "doctor on $(uname): exit $code with '$out', wanted 0 and the pointer to the systemd pair"
+  ok "doctor: exit $code, \"$out\""
+fi
+
 # The extension half: pi loads the installed package through its manifest, as `pi install` would, in the
 # router role. Its own state directory, the stand-in herdr, no panel, no repository: it touches nothing live.
 command -v pi >/dev/null || fail "pi is not on PATH: the extension half has nothing to run in"
