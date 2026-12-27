@@ -91,5 +91,7 @@ porting its new cases to the SQLite adapter too, and the suite says the day you 
 ## Taking an upstream change
 
 Copy the files listed in the baseline table to their corresponding local paths and update
-`vendor/dsh-superagent/UPSTREAM_SHA`. If a ticket transition changed, update `formal/Ticket.tla`.
-Run `npm run check` and `scripts/check-formal` against the new baseline.
+`vendor/dsh-superagent/UPSTREAM_SHA`. If a ticket transition changed, update `formal/Ticket.tla`:
+the `formal-fast` CI job runs the ticket and sweep models on the pull request, and
+`test/formal-model-symbols.spec.ts` fails `npm run check` the day a model header names a function
+the port no longer declares. Run `npm run check` and `scripts/check-formal` against the new baseline.

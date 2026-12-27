@@ -9,7 +9,7 @@ the model closest to the code you’re changing.
 | --- | --- | ---: |
 | [Ticket.tla](Ticket.tla) | Ticket lifecycle in `src/core/` | 924,784 |
 | [Intake.tla](Intake.tla) | GitHub polling in `src/pi/source-github.ts`, and the ready sweep's trigger at `engine.receive` | 385,777 |
-| [IntakeGrant.tla](IntakeGrant.tla) | Who may start a worker: `isAuthorizedIssue`, the poll's admit, and the ungated `commentTriggers` in `src/pi/source-github.ts` | 2,625 with the comment grant, 1,235 as shipped |
+| [IntakeGrant.tla](IntakeGrant.tla) | Who may start a worker: `isHuman` (the author gate), the poll's admit, and the ungated `commentTriggers` in `src/pi/source-github.ts` | 2,625 with the comment grant, 1,235 as shipped |
 | [Sweep.tla](Sweep.tla) | The ready sweep's own rules in `Intake.sweep` (`src/core/intake.ts`) | 482 |
 | [Workers.tla](Workers.tla) | Worker records and herdr tabs in `src/pi/herdr-workers.ts` | 94 |
 | [TicketBudget.tla](TicketBudget.tla) | The launch budget a ticket may spend: `standingAskEntitled` + `regrant` in `src/pi/extension.ts`, and `REGRANT_CAP`'s per-day window | 24 with the refill, 18 without |
@@ -51,8 +51,9 @@ Each accompanying `.cfg` file sets the bounds and selects the properties to chec
 
 ## Run the checks
 
-From the repository root, run `scripts/check-formal`. All checks take about five minutes and
-require a JDK. The script downloads the TLC jar on first use. To rerun just the intake model, run
+From the repository root, run `scripts/check-formal`. `scripts/check-formal` runs every configuration in the suite, the whole run taking about
+seventeen minutes; `scripts/check-formal --only <Config>` runs one. All checks require a JDK.
+The script downloads the TLC jar on first use. To rerun just the intake model, run
 this command from the `formal/` directory.
 
 ```sh
@@ -61,6 +62,10 @@ java -XX:+UseParallelGC -Xmx4g -cp ~/.cache/tla2tools/tla2tools.jar tlc2.TLC -co
 
 ## Update a model
 
-Each action names the implementation function it represents. When you change a transition or its
-guards, update the corresponding action and rerun TLC. Keep the scope and exclusions in the model
-header current. Choose bounds small enough to explore exhaustively during development.
+Each action names the implementation function it represents, and
+`test/formal-model-symbols.spec.ts` fails `npm test` when a name no longer resolves to a
+declaration under `src/`, naming the model file:line. When you change a transition or its
+guards, update the corresponding action and rerun TLC for your configuration with
+`scripts/check-formal --only <Config>`; a pull request touching `src/core/` reruns the cheap
+configurations by itself, and the full suite runs nightly. Keep the scope and exclusions in the
+model header current. Choose bounds small enough to explore exhaustively during development.

@@ -2,7 +2,7 @@
 (*
   Who may start a worker, and what a person sees when the answer is no.
 
-  Mirrors src/pi/source-github.ts: isAuthorizedIssue (the gate), issueTriggers (the poll's
+  Mirrors src/pi/source-github.ts: isHuman (the author gate), issueTriggers (the poll's
   admit), commentTriggers (the comment path, which carries no gate), and the launch the
   router reaches once a thread is on the board.
 
