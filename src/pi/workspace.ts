@@ -252,7 +252,9 @@ export function parallelFanout(command: string, cores?: number): string | undefi
   const cap = cores && cores > 0 ? Math.ceil(cores) : undefined
   // An unbounded shape (no number, a shell expansion, a 0 that means every core) is refused on any budget; a numeric one only past the cap.
   const judge = (shape: string, flag: string, token: string | undefined): string | undefined => {
-    const numeric = token !== undefined && /^\d+$/.test(token) ? Number(token) : undefined
+    // A closing quote is shell punctuation, not part of the count: `ssh host "make -j2"` names 2, not an expansion (agent-inbox#2133).
+    const tok = token?.replace(/["'`]+$/, '')
+    const numeric = tok !== undefined && /^\d+$/.test(tok) ? Number(tok) : undefined
     if (numeric === undefined || numeric === 0) {
       return `\`${shape}\` fans out to every core: this machine is shared and an unbounded build starves the router `
         + (cap ? `and its sibling workers; cap it (use \`${flag}${cap}\`)` : `and its sibling workers; cap it to this worker's core count, which its brief names`)

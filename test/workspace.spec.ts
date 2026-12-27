@@ -445,6 +445,7 @@ describe('parallel fan-out past the worker\'s CPU budget (agent-inbox#2133)', ()
     expect(deny('make --jobs=8')).toMatch(/2/)
     expect(deny('xargs -P 8')).toMatch(/2/)
     expect(deny('pytest -n4')).toMatch(/2/)
+    expect(deny('ssh host "make -j8"')).toMatch(/2/)
     expect(parallelFanout('make -j16', 2)).toContain('-j2')
   })
 
@@ -453,6 +454,7 @@ describe('parallel fan-out past the worker\'s CPU budget (agent-inbox#2133)', ()
       'make -j2', 'make -j 2', 'make --jobs=2', 'pytest -n2', 'pytest -n 2', 'pytest',
       'xargs -n 1000', 'grep -n foo src/', 'rsync -Pav src/ dst/', 'cp -n a b',
       'cmake --build . --parallel 2',
+      'ssh host "make -j2"',
     ]
     for (const command of commands) {
       expect(decideToolCall({ toolName: 'bash', args: { command } }, policy), command).toBeUndefined()
