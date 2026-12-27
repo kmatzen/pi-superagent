@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { afterAll, describe, expect, it, vi } from 'vitest'
-import { checkoutRepository, DELEGATION_TOOLS, decideToolCall, prepareWorkspace, routeOwnerCredential, scratchPathProblems, setupProblems, signalProblems, ticketWriteProblems, WorkspaceError, longWait } from '../src/pi/workspace.ts'
+import { checkoutRepository, DELEGATION_TOOLS, decideToolCall, prepareWorkspace, routeOwnerCredential, scratchPathProblems, setupProblems, signalProblems, ticketWriteProblems, worktreeSessionMarker, WorkspaceError, longWait } from '../src/pi/workspace.ts'
 import { workerToolPolicy } from '../src/pi/worker-role.ts'
 
 const dirs: string[] = []
@@ -15,6 +15,19 @@ describe('the worker environment', () => {
     const policy = { blocked: ['gh'], workspace: '/ws/t1' }
     expect(decideToolCall({ toolName: 'write', args: { path: '../../.ssh/authorized_keys' } }, policy)).toBeDefined()
     expect(decideToolCall({ toolName: 'edit', args: { path: 'src/main.ts' } }, policy)).toBeUndefined()
+  })
+  it('marks the session pid when the worker calls the worktree tool (agent-inbox#2080)', () => {
+    const state = tmp()
+    expect(worktreeSessionMarker('/state', 4321)).toBe(join('/state', 'worktree-session', '4321'))
+    expect(decideToolCall({ toolName: 'worktree', args: { name: 'x' } }, { blocked: [], workspace: '/ws/t1', stateDir: state })).toBeUndefined()
+    expect(existsSync(worktreeSessionMarker(state, process.pid)), 'the guard reads the marker by this pid').toBe(true)
+    // No state dir named means no marker and no refusal: the worktree call is the worker's, not the guard's.
+    expect(decideToolCall({ toolName: 'worktree', args: {} }, { blocked: [], workspace: '/ws/t1' })).toBeUndefined()
+  })
+  it('refuses the worktree call when the session marker cannot be written', () => {
+    const state = join(tmp(), 'marker-must-fail')
+    writeFileSync(state, 'a file, not a directory')
+    expect(decideToolCall({ toolName: 'worktree', args: {}, }, { blocked: [], workspace: '/ws/t1', stateDir: state })?.deny).toMatch(/marker.*cannot be written/)
   })
   it('blocks blocked commands through absolute paths and backticks', () => {
     const policy = { blocked: ['gh'], workspace: '/ws/t1' }

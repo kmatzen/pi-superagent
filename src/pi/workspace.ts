@@ -1,6 +1,6 @@
 /** A workspace per ticket, a prepare command that must succeed, and blocked names that refuse on its PATH. */
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { execFile, execFileSync } from 'node:child_process'
 import { checkoutDirs, describeCredentials, findEmbeddedGitCredentials } from './git-credentials.ts'
@@ -171,6 +171,8 @@ export interface ToolCallPolicy {
   paidModelSpend?: number
   /** Where this run's pid files live; a `kill` must show its pid in a file here (agent-inbox#2123). */
   pidDir?: string
+  /** The deployment's state dir: a `worktree` call marks this session under `<stateDir>/worktree-session/` for pi-harness's primary-checkout-guard (agent-inbox#2080). */
+  stateDir?: string
 }
 
 export type ToolCall = { toolName: string; args: Record<string, unknown> }
@@ -187,6 +189,11 @@ export function guardExtension(policy: ToolCallPolicy): (pi: { on(event: 'tool_c
 
 /** Delegated work leaves the mandate, the workspace bound and the report behind. */
 export const DELEGATION_TOOLS = ['subagent', 'workflow', 'workflow_control', 'session_spawn', 'session_bus']
+
+/** The marker contract with pi-harness's primary-checkout-guard: one file per session pid under <stateDir>/worktree-session/. */
+export function worktreeSessionMarker(stateDir: string, pid: number): string {
+  return join(stateDir, 'worktree-session', String(pid))
+}
 
 /** pi hands a worker new messages only between tool calls, so one command that waits minutes holds a person's review
  *  back that long (2026-11-12: workers slept 300-600 s per command polling CI while the operator's reviews queued). */
@@ -284,6 +291,16 @@ export function scratchPathProblems(command: string, workspace: string): string[
 }
 
 export function decideToolCall(call: ToolCall, policy: ToolCallPolicy): { deny: string } | undefined {
+  if (call.toolName === 'worktree' && policy.stateDir) {
+    // The marker is the key pi-harness's primary-checkout-guard passes a marked session with: one that cannot write it now would only learn at its first blocked edit, so the worktree call fails closed here.
+    const marker = worktreeSessionMarker(policy.stateDir, process.pid)
+    try {
+      mkdirSync(dirname(marker), { recursive: true, mode: 0o700 })
+      writeFileSync(marker, new Date().toISOString())
+    } catch (error) {
+      return { deny: `refused: the worktree session marker ${marker} cannot be written, so a primary-checkout edit would be refused later with no way to lift it — ${(error as Error).message}` }
+    }
+  }
   if (!policy.allowDelegation && DELEGATION_TOOLS.includes(call.toolName)) {
     return { deny: `${call.toolName} is closed to a ticket worker: work outside this session has no mandate, no workspace bound, and no report` }
   }

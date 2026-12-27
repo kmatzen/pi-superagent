@@ -25,14 +25,15 @@ import { WIRE_VERSION } from './wire.ts'
 
 /** The worker's guard policy from the launch env; no state dir means no paid policy, which is no grant. */
 export function workerToolPolicy(env: NodeJS.ProcessEnv): ToolCallPolicy {
+  const stateDir = env.PI_SUPERAGENT_STATE?.trim()
   const base: ToolCallPolicy = {
     blocked: (env.PI_SUPERAGENT_BLOCKED ?? '').split(',').map(s => s.trim()).filter(Boolean),
     workspace: env.PI_SUPERAGENT_WORKSPACE ?? process.cwd(),
     allowDelegation: env.PI_SUPERAGENT_ALLOW_DELEGATION === '1',
     // The signal guard proves a `kill` against pid files this run writes here (agent-inbox#2123).
     ...(env.PI_SUPERAGENT_WORKER_DIR ? { pidDir: join(env.PI_SUPERAGENT_WORKER_DIR, 'pids') } : {}),
+    ...(stateDir ? { stateDir } : {}),
   }
-  const stateDir = env.PI_SUPERAGENT_STATE?.trim()
   if (env.PI_SUPERAGENT_PAID_MODEL !== '1' || !stateDir) return base
   const limit = Number(env.PI_SUPERAGENT_PAID_MODEL_LIMIT_USD ?? '')
   return {
