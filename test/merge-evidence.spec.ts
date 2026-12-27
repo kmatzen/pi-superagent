@@ -207,7 +207,7 @@ describe('the ready report a numbered review can refuse', () => {
   const ROLLED = { data: { repository: { object: { statusCheckRollup: { state: 'SUCCESS' } } } } }
   const pullRow = {
     number: 12, draft: false, merged: false, mergeable: true, mergeable_state: 'clean',
-    head: { sha: 'c0ffee1234567890' }, auto_merge: { merge_method: 'squash' }, user: { login: 'matzenbot_adobe', type: 'User' },
+    head: { sha: 'c0ffee1234567890' }, auto_merge: { merge_method: 'squash' }, user: { login: 'octocat', type: 'User' },
     body: 'Fix the router wake.\n\nTest: npm test -> 1485 passed (1485)\n',
   }
   const humanReview = { id: 55, submitted_at: '2026-12-20T10:00:00Z', state: 'CHANGES_REQUESTED', body: 'three points', user: { login: 'kmatzen', type: 'User' } }
