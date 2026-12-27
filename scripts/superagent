@@ -115,9 +115,8 @@ ROUTER_PLACE="$STATE/router.herdr"
 # When the health check last restarted the router, in epoch seconds. A restart is the remedy for a stall, and
 # the cooldown is what keeps it from becoming a five-minute restart loop on a fault a restart cannot fix.
 RESTART_MARKER="$STATE/watchdog-restart"
-# A knob's value checked against the domain its own documentation states, refused by name, and the documented
-# default kept: refusing the START is the watchdog restarting into the same `config.env` every five minutes
-# (docs/design-capacity-liveness.md, agent-inbox#2035). MINIMUM 0 is for a knob whose 0 is a setting.
+# Refused by name, with the documented default kept: refusing the START is the watchdog restarting into the
+# same `config.env` every five minutes (agent-inbox#2035). MINIMUM 0 is for a knob whose 0 is a setting.
 knob_number () {
   local name="$1" value="$2" default="$3" min="${4:-1}"
   case "$value" in
