@@ -12,6 +12,10 @@ cd "$(dirname "$0")/.."
 TLA2TOOLS_VERSION="${TLA2TOOLS_VERSION:-v1.7.4}"
 JAR="${TLA2TOOLS_JAR:-$HOME/.cache/tla2tools/tla2tools-$TLA2TOOLS_VERSION.jar}"
 JAVA="${JAVA:-}"
+# TLC's heap for each configuration. The 4g floor is sized for the ticket model, the largest
+# state set in formal/; a shared, memory-pressured box can run the same suite in a third of it
+# (TLC_XMX=1536m) — the model's distinct-state counts, and the receipt, do not depend on it.
+TLC_XMX="${TLC_XMX:-4g}"
 if [ -z "$JAVA" ]; then
   for c in /opt/homebrew/opt/openjdk/bin/java /usr/local/opt/openjdk/bin/java; do
     [ -x "$c" ] && JAVA="$c" && break
@@ -84,7 +88,7 @@ for cfg in formal/*.cfg; do
   fi
   out="$(mktemp)"
   tlc_rc=0
-  "$JAVA" -XX:+UseParallelGC -Xmx4g -cp "$JAR" tlc2.TLC -config "$cfg" "$spec.tla" >"$out" 2>&1 || tlc_rc=$?
+  "$JAVA" -XX:+UseParallelGC -Xmx"$TLC_XMX" -cp "$JAR" tlc2.TLC -config "$cfg" "$spec.tla" >"$out" 2>&1 || tlc_rc=$?
   states="$(grep -E 'distinct states found' "$out" | tail -1 || true)"
   # TLC's closing stats, the two numbers the receipt carries. A run that ended early — truncated
   # output, a killed JVM — prints no stats line, and a record with empty counts would let the docs
