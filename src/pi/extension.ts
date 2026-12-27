@@ -1200,24 +1200,26 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   // The close it precedes is a tick away and `IssueCloser.flush` drains replies first, so the words still land
   // before the door, and git's work stays off the router's event loop (the 47 s sync-git tick is the scar).
   const announce = (ticket: Ticket, assignmentId: string, origin: ReportOrigin, run: ReportedRun, relaunched: boolean,
-                     patch?: Promise<SavedPatch | undefined>, pullReads?: Promise<readonly PullReport[]>): void => {
+                     patch?: Promise<SavedPatch | undefined>, pullReads?: Promise<readonly PullReport[]>,
+                     scratch?: Promise<{ removed: string[], bytes: number } | undefined>): void => {
     const channel = ticket.channels[0]
     if (!channel) return
     const said = origin === 'launch' ? ''
       : createHash('sha1').update(JSON.stringify([run.state, run.summary, run.question ?? null, run.pullRequests ?? [], run.branch ?? null])).digest('hex').slice(0, 12)
-    const send = (saved?: SavedPatch, reads: readonly PullReport[] = []): void => {
+    const send = (saved?: SavedPatch, reads: readonly PullReport[] = [], cleared?: { removed: string[], bytes: number }): void => {
       outbox.send({ id: `report:${assignmentId}:${origin}:${said}`, channel, kind: 'reply', ticketId: ticket.id,
         // The receipt is egress to a human-facing issue: restore control tokens the boundary escaped, so
         // quoted context reads as its author wrote it (agent-inbox#1085).
         text: unescapeControlTokens(receiptText(channel.thread, origin,
-          { ...run, ...(run.branch ? { workspace: `${cfg.worktreeRoot}/${ticket.id}` } : {}), ...(saved ? { patch: saved } : {}) },
+          { ...run, ...(run.branch ? { workspace: `${cfg.worktreeRoot}/${ticket.id}` } : {}), ...(saved ? { patch: saved } : {}),
+            ...(cleared && cleared.bytes > 0 ? { scratchFreedGb: Math.round(cleared.bytes / 1024 ** 3 * 10) / 10 } : {}) },
           relaunched, tracker.url(ticket.id), checksPending(ticket), reads)) })
     }
     // Synchronous when nothing is in flight: the receipt of a report that closes its issue must be on the thread
     // before the door closes, and a promise — even a resolved one — puts it after (the close is in this tick).
-    if (!patch && !pullReads) send()
-    else void Promise.all([patch ?? Promise.resolve(undefined), pullReads ?? Promise.resolve([])])
-      .then(([saved, reads]) => send(saved, reads), () => send())
+    if (!patch && !pullReads && !scratch) send()
+    else void Promise.all([patch ?? Promise.resolve(undefined), pullReads ?? Promise.resolve([]), scratch ?? Promise.resolve(undefined)])
+      .then(([saved, reads, cleared]) => send(saved, reads, cleared), () => send())
   }
   // One fresh worker per crash, per ticket per process; the engine's retry requeues comments the dead one never read.
   const relaunched = new Set<string>()
@@ -1275,7 +1277,20 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       const merged = rows.filter(r => r.state === 'merged').map(r => r.url)
       if (merged.length) log.line('info', 'report.pull_merged_at_report', { ticket: ticket.id, pulls: merged.join(',') })
     })
-    announce(ticket, assignmentId, origin, run, fresh, patch, reads)
+    // The sweep the prose used to ask the worker for runs at the report itself, and the receipt states the GB it freed (agent-inbox#2132).
+    const scratch = origin === 'worker' && run.state === 'ready'
+      ? clearTicketScratch(`${cfg.worktreeRoot}/${ticket.id}`, scratchCapBytesOf(cfg), deps.sizeOf)
+          .then(cleared => {
+            if (cleared.bytes > 0) log.line('info', 'scratch.capped', {
+              ticket: ticket.id, workspace: `${cfg.worktreeRoot}/${ticket.id}`,
+              freedMb: Math.round(cleared.bytes / 1024 ** 2), names: cleared.removed.slice(0, 8),
+              capGb: scratchCapBytesOf(cfg) / 1024 ** 3,
+            })
+            return cleared
+          })
+          .catch(() => undefined)
+      : undefined
+    announce(ticket, assignmentId, origin, run, fresh, patch, reads, scratch)
     if (run.pullRequests?.length) { tracker.ordered(repos.tickets.get(ticket.id) ?? ticket, run.pullRequests); refreshTracker(ticket.id) }
     // The operator's rule 2026-11-08 and its 2026-11-09 extension: a worker gives up its agent, tab and slot
     // whenever a person is the only thing it can be waiting for — it asked, it needs an answer, or it finished
@@ -3559,6 +3574,52 @@ export async function capScratch(dir: string, capBytes: number,
     removed.push(e.name); bytes -= size; freed += size
   }
   return { removed, bytes: freed }
+}
+
+/**
+ * Sweep a finished worker's ticket dir at its report (agent-inbox#2132): the overage of its non-code bytes
+ * (`.tmp`, `.venv`, untracked files) over the launch's cap goes oldest-first — `.tmp` cut first, `.venv`
+ * (rebuilt from the lock file) next, untracked last. Tracked files, `.git` and commits are never touched.
+ */
+export async function clearTicketScratch(dir: string, capBytes: number,
+                                         sizeOf: (path: string) => Promise<number> = dirBytes):
+  Promise<{ removed: string[], bytes: number }> {
+  const removed: string[] = []
+  if (!(capBytes > 0) || !existsSync(dir)) return { removed, bytes: 0 }
+  const tmpDir = join(dir, WORKER_TMP)
+  const checkouts = checkoutsIn(dir)
+  const venvs = [...new Set([dir, ...checkouts].map(c => join(c, '.venv')))].filter(existsSync)
+  // git's own word for untracked; a git that cannot answer yields no sweep, the safe reading `unsafeCheckout` keeps to.
+  // A repo that does not ignore its `.venv` lists it here too, so entries inside a measured venv are dropped.
+  const untracked = (await Promise.all(checkouts.map(async c => {
+    try {
+      const { stdout } = await runGit('git', ['-C', c, 'status', '--porcelain'], { timeout: 20_000 })
+      return stdout.split('\n').filter(l => l.startsWith('?? '))
+        .map(l => l.slice(3).replace(/\/$/, '').replace(/^"(.*)"$/, '$1'))
+        .map(p => join(c, ...p.split('/')))
+    } catch { return [] }
+  }))
+    .then(all => all.flat())).filter(p => p !== tmpDir && within(p, dir) && !venvs.some(v => p === v || p.startsWith(`${v}/`)))
+  const size = async (p: string): Promise<number> => await sizeOf(p).catch(() => 0)
+  const measured = [...new Set([tmpDir, ...venvs, ...untracked])].filter(existsSync)
+  let total = 0
+  for (const p of measured) total += await size(p)
+  if (total <= capBytes) return { removed, bytes: 0 }
+  let bytes = 0
+  const name = (p: string): string => p.slice(dir.length + 1)
+  const tmpBytes = existsSync(tmpDir) ? await size(tmpDir) : 0
+  if (tmpBytes > 0 && capBytes - (total - tmpBytes) > 0) {
+    const took = await capScratch(tmpDir, capBytes - (total - tmpBytes), sizeOf)
+    removed.push(...took.removed.map(n => `${WORKER_TMP}/${n}`))
+    bytes += took.bytes
+  }
+  for (const p of [...venvs, ...untracked].sort((a, b) => safeMtime(a) - safeMtime(b))) {
+    if (total - bytes <= capBytes) break
+    const sizeOfP = await size(p)
+    try { await rm(p, { recursive: true, force: true }) } catch { continue }
+    removed.push(name(p)); bytes += sizeOfP
+  }
+  return { removed, bytes }
 }
 
 /** A worker pushes to a token URL, which moves no remote-tracking ref, so `--not --remotes` calls its pushed branch
