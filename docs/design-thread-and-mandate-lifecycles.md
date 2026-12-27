@@ -31,7 +31,7 @@ ticket.ended?.outcome === 'stopped' && ticket.ended.kind !== 'conversation'
 That one line is the whole exception: the `conversation` stop ended the *conduit*, so it withdrew nothing, and
 the person who closed the issue is the one who reopens it. Every door — intake's resume, `wake`, `attachable`,
 `recall`, `parkedWaiting`, the owner rule, the sweep — reads that reconstruction. The guarantee is
-`mandateWithdrawn`'s row in `docs/architecture.md:233`, and `I1_StopAbsorbing` (`formal/Ticket.tla:368`) proves it.
+`mandateWithdrawn`'s row in `docs/architecture.md:254`, and `I1_StopAbsorbing` (`formal/Ticket.tla:368`) proves it.
 
 ## Current behaviour, as measured
 
@@ -116,7 +116,7 @@ router, three model guards) and three more enumerate the kinds; seven readers go
 ## The one risk
 
 **The door is a safety property, and the fail-closed direction is "no door".**
-`docs/architecture.md:233`'s `mandateWithdrawn` row promises a person's stop is final, and stops recorded before
+`docs/architecture.md:254`'s `mandateWithdrawn` row promises a person's stop is final, and stops recorded before
 `kind` existed carry no kind and read as withdrawn by `mandateWithdrawn` (`src/core/model.ts:388`) — deliberately,
 with no migration. A `door` field
 derived the wrong way, or defaulted on read, re-opens a stop a person made final: a withdrawn mandate starts

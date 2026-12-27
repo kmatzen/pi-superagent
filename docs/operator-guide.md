@@ -802,7 +802,10 @@ operator's own Copilot.
 **One ledger answers what we spent.** `$PI_SUPERAGENT_PAID_LEDGER` is append-only JSONL — `grant`, `token`,
 `charge`, `refuse`. Because the seat is one human identity, the ledger's account field is a constant, so
 `grant + ticket + session` is the only attribution that exists; every refusal is written there too, which is what
-makes "the guard is refusing more than it should" a query instead of a rumour.
+makes "the guard is refusing more than it should" a query instead of a rumour. Both ledgers are ordinary files in
+the state directory (`paid-ledger.jsonl`, `paid-delegations.jsonl`), so the start-over delete in
+[`architecture.md`](architecture.md#the-state-directory) takes them with it — copy them out before it, and the
+spent record survives a rebuilt box.
 
 **What Lane A is not.** It is not the answer to "the local model is not good enough at our hard engineering":
 that work is code-carrying, and code-carrying delegation needs a paid account that the company itself buys, which
