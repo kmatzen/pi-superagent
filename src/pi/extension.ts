@@ -1958,6 +1958,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
             ...((channel?.address as { issue?: string } | undefined)?.issue && channel?.source === 'github'
               ? { PI_SUPERAGENT_ISSUE: (channel.address as { issue: string }).issue } : {}),
             ...(cfg.claimsFile ? { PI_SUPERAGENT_CLAIMS_FILE: cfg.claimsFile } : {}),
+            // agent-inbox#2164: the fleet's green-command declaration, for a repo whose own `.project-doctor.json` carries none.
+            ...(cfg.greenCommand ? { PI_SUPERAGENT_GREEN_COMMAND: cfg.greenCommand } : {}),
             // The merge surface (agent-inbox#1430): this ticket's work lands by merging a pull request, so a
             // `ready` report has to cite the merge as GitHub reads it — the test line, green checks at the head,
             // and the arming. The mode is the preflight's own answer (push allowed means it lands as a pull
@@ -4036,6 +4038,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const workerTokenFile = env.PI_SUPERAGENT_WORKER_TOKEN_FILE?.trim()
   const workerTokenMap = env.PI_SUPERAGENT_WORKER_TOKEN_FILES?.trim()
   const claimsFile = env.PI_SUPERAGENT_CLAIMS_FILE?.trim()
+  const greenCommand = env.PI_SUPERAGENT_GREEN_COMMAND?.trim()
   const workerStartMs = positiveNumber('PI_SUPERAGENT_WORKER_START_MS', env.PI_SUPERAGENT_WORKER_START_MS)
   const workerQuietMinutes = positiveNumber('PI_SUPERAGENT_WORKER_QUIET_MINUTES', env.PI_SUPERAGENT_WORKER_QUIET_MINUTES)
   const workerLeaseMinutes = zeroableNumber('PI_SUPERAGENT_WORKER_LEASE_MINUTES', env.PI_SUPERAGENT_WORKER_LEASE_MINUTES)
@@ -4094,6 +4097,7 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
     ...(workerTokenFile ? { workerTokenFile } : {}),
     ...(workerTokenMap ? { workerTokenMap } : {}),
     ...(claimsFile ? { claimsFile } : {}),
+    ...(greenCommand ? { greenCommand } : {}),
     ...(workerStartMs ? { workerStartMs } : {}),
     ...(judgeReadyMs === undefined ? {} : { judgeReadyMs }),
     ...(judgeRetries === undefined ? {} : { judgeRetries }),

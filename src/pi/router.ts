@@ -54,6 +54,8 @@ export interface RouterConfig {
   /** A JSON ledger of GPU job claims (`{ entries: [{ ref, session, expiresAt }] }`), handed to workers: a worker that
    *  still holds a claim must schedule a wake-up before it hands over. Unset, nothing is checked. */
   claimsFile?: string
+  /** The green command the PR-open gate runs on a worker's head before its pull request opens; inert when unset and the repo declares none (agent-inbox#2164). */
+  greenCommand?: string
   /** Milliseconds a worker session gets to reach its prompt (PI_SUPERAGENT_WORKER_START_MS); the default is 2 minutes. */
   workerStartMs?: number
   /** How long a close that waits on an open pull request waits before GitHub is asked again; default 10 min. */
@@ -344,6 +346,10 @@ export const pullBrief = (closes?: string, mode: PullMode | boolean = 'pull-requ
   return [
     'If the request changes code or files in a GitHub repository, work in a git checkout inside your workspace on a new branch,',
     'push it, and open a pull request with `gh pr create`, ready for review rather than a draft. Its body says what changed and',
+    'Where the repository declares a green command (its `.project-doctor.json` `green`), the fleet runs it on your head before',
+    'the pull request opens: the body\'s `Test:` line is set from that command\'s verbatim last output line, a `Test:` line that',
+    'disagrees with the run refuses the open, and `waiting-on-human` is applied only when the command exits 0 — a red head opens',
+    'with `needs-decision` and the failing line in a comment (agent-inbox#2164).',
     `why${closes ? `, and ends with \`Closes ${closes}\` when merging it completes the request` : ''}. Report ready with pullRequests`,
     'set to its URL: the ticket then waits for the pull request, comments and reviews on it come to you, and the ticket ends when',
     'it is merged or closed. Do not comment on the pull request yourself. A request that changes no repository, such as a',

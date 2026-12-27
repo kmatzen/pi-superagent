@@ -18,6 +18,7 @@ import { COST_FIELD } from './delegation.ts'
 import { NOT_ENGLISH, nonEnglish, publishedText } from './english.ts'
 import { PUBLISH_REFUSED, runOnProblems } from './firstpost.ts'
 import { closesBoardIssue, closingRefused } from './closing.ts'
+import { makeGreenRunner, prOpenGate } from './pr-open-gate.ts'
 import { escapeToolResultContent } from './chatml.ts'
 import { WIRE_VERSION } from './wire.ts'
 
@@ -336,6 +337,20 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     const closing = call.toolName === 'bash' && text ? closesBoardIssue(text, env.PI_SUPERAGENT_HOME_REPO ?? '') : undefined
     if (closing) return { block: true, reason: closingRefused(closing) }
   })
+  // agent-inbox#2164: `waiting-on-human` is earned, not stamped. The gate runs the declared green command on the
+  // head a `gh pr create` is about to open, and labels by its exit code once the pull request exists — so it needs
+  // the same `gh` the judge reads with; with no credential, nothing can be labelled.
+  if (tokenFile || deps.gh) {
+    const gate = prOpenGate({
+      workspace: env.PI_SUPERAGENT_WORKSPACE ?? process.cwd(),
+      env,
+      run: makeGreenRunner(),
+      gh,
+      record: entry => append('pr_open.jsonl', entry),
+    })
+    pi.on('tool_call', event => gate.onToolCall(event))
+    pi.on('tool_result', event => gate.onToolResult(event))
+  }
   // A person typing here is new work, not the worker running on alone: the handover refused the operator every tool (2026-11-12).
   pi.on('input', (event?: unknown) => {
     if ((event as { source?: string } | undefined)?.source !== 'interactive') return
