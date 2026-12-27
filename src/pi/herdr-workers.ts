@@ -401,8 +401,10 @@ export class HerdrWorkers {
         const r = line.report
         // A report the engine refuses is the worker's mistake and already logged as dropped. Thrown from this timer it
         // killed the router, and the unsaved cursor replayed it into every restart (2026-11-12: a ready with a question).
+        // A ticket that ended meanwhile is the typed `dropped` now (agent-inbox#2029): say it, keep the pump, move the cursor.
         try {
-          report(r.state, r.summary, r.question, r.origin, r.pullRequests, r.wakeInMinutes, r.notes, r.branch)
+          const outcome = report(r.state, r.summary, r.question, r.origin, r.pullRequests, r.wakeInMinutes, r.notes, r.branch)
+          if (outcome === 'dropped') log.line('warn', 'worker.report_refused', { agent: record.agent, reason: 'the router took no ticket write (see worker.report_dropped)' })
         } catch (error) {
           log.line('warn', 'worker.report_refused', { agent: record.agent, error: String(error).slice(0, 200) })
         }

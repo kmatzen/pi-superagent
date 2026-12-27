@@ -121,6 +121,10 @@ export class SqliteRepositories implements Repositories {
          VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM ticket), ?)
          ON CONFLICT(id) DO UPDATE SET value = excluded.value`).run(ticket.id, JSON.stringify(ticket))
     },
+    // One UPDATE with open()'s live predicate: the status check and the write are atomic in SQLite (agent-inbox#2029).
+    saveIfLive: (ticket: Ticket): boolean =>
+      Number(this.db.prepare("UPDATE ticket SET value = ? WHERE id = ? AND COALESCE(json_extract(value, '$.ended'), 0) = 0")
+        .run(JSON.stringify(ticket), ticket.id).changes) > 0,
     // Insertion order. MemoryRepositories (upstream) returns newest-first, and the two disagree on purpose
     // here: this is the order the panel reads and reverses, and changing it flips the panel. Callers that
     // want the newest first say so; nothing may read this order as "oldest ticket wins" (no src/pi caller

@@ -4,7 +4,7 @@ import { isoTime, liveTicket } from './model.ts'
 import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, TicketEdge, TicketStopKind, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
-import { Assignments, type WorkerReport } from './assignments.ts'
+import { Assignments, type ReportResult, type WorkerReport } from './assignments.ts'
 import { Evals, type Outcome } from './evals.ts'
 import { Intake, type ReceiveResult, type SweepPass, type SweepResult } from './intake.ts'
 import { Replies, type Reply, type ReplyRequest } from './replies.ts'
@@ -13,7 +13,7 @@ import { Graph } from './graph.ts'
 import type { ReadyFrontEntry } from './front.ts'
 
 export type { EngineOptions } from './part.ts'
-export type { WorkerReport } from './assignments.ts'
+export type { WorkerReport, ReportResult, ReportRejection } from './assignments.ts'
 export type { Outcome } from './evals.ts'
 export type { ReceiveResult } from './intake.ts'
 export type { SweepCandidate, SweepPass, SweepResult } from './intake.ts'
@@ -255,10 +255,11 @@ export class Engine {
    * from the outbox. A `blocked` or `failed` report holds back automated inputs until a human message arrives. A `dropped`
    * report ends the ticket, and a `ready` report ends it: `completed` without followed Threads, else with the `followsDone`
    * outcome once `followsDone` holds.
-   * @throws UserError for an unknown or ended ticket, an ended assignment, a question that comes with a ready result or an
+   * @returns the ticket as written, or `{admitted: false, reason: 'ticket_ended'}` for a ticket that has ended — typed, never thrown: the status check and the state write are one atomic step, so a ticket ending mid-report is refused the same way (agent-inbox#2029).
+   * @throws UserError for an unknown ticket, an ended assignment, a question that comes with a ready result or an
    * answer, or a question or answer that names a message that is not a person's or did not reach the ticket.
    */
-  report(ticketId: string, report: WorkerReport): Ticket { return this.repo.atomic(() => this.assignments.report(ticketId, report)) }
+  report(ticketId: string, report: WorkerReport): ReportResult { return this.repo.atomic(() => this.assignments.report(ticketId, report)) }
   /**
    * Handles an assignment that was running when the host stopped: restarts it with a recovery note unless its latest report is
    * `waiting`, `ready`, `blocked`, or `failed` and no Input reached its worker after that report, in which case it keeps its

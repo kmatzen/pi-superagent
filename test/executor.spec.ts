@@ -37,8 +37,9 @@ function fixture(extra: { maxConcurrent?: number; slotPollMs?: number; launchBlo
     inputsRead: (t: string, ids: string[]) => calls.push({ fn: 'inputsRead', args: [t, ids] }),
     deliveryFailed: (t: string, a: string, e: string) => calls.push({ fn: 'deliveryFailed', args: [t, a, e] }),
     report: (t: string, r: unknown) => {
-      if (fail.report === t) throw new Error('ticketEnded')
+      if (fail.report === t) return { admitted: false, reason: 'ticket_ended' }
       calls.push({ fn: 'report', args: [t, r] })
+      return { id: t }
     },
   }
   const executor = new PiExecutor(engine as never, {
@@ -637,13 +638,13 @@ describe('PiExecutor', () => {
     expect(f.calls_of('report'), 'a replaced worker files no ticket write').toEqual([])
   })
 
-  it('a report the engine refuses is said out loud, and still throws', async () => {
+  it('a report the engine refuses with the ticket_ended rejection is a dropped report, said out loud, and never throws', async () => {
     const f = fixture({}, { report: 'T1' })
     f.executor.start(ticket(), assignment())
     await f.executor.idle()
-    expect(() => f.sessions[0]!.report('ready', 'done')).toThrow('ticketEnded')
+    expect(f.sessions[0]!.report('ready', 'done'), 'an admissible rejection, not a throw (agent-inbox#2029)').toBe('dropped')
     expect(f.calls_of('reportDropped')[0]!.args[0])
-      .toMatchObject({ ticket: 'T1', assignment: 'A1', origin: 'worker', reason: 'the engine refused it: ticketEnded' })
+      .toMatchObject({ ticket: 'T1', assignment: 'A1', origin: 'worker', reason: 'the engine refused it: ticket_ended' })
     expect(f.calls_of('reported'), 'a refused report announces nothing').toEqual([])
   })
 
