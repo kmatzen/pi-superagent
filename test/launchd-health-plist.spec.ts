@@ -25,7 +25,7 @@ describe('launchd/com.example.superagent-health.plist', () => {
     expect(plist).toContain('--respect-stop')
     expect(plist).not.toMatch(/<key>KeepAlive<\/key>/)
     expect(plist).toMatch(/<key>StartInterval<\/key><integer>\d+<\/integer>/)
-    expect(plist).toMatch(/superagent backup/) // the daily database copy rides the five-minute job
+    expect(plist).toMatch(/superagent backup/) // the daily database copy rides the minute job
   })
 
   it('lets the remedy exit code reach launchd, so the code contract is readable by the scheduler', () => {

@@ -244,18 +244,29 @@ The job finds `superagent`, `pi` and `herdr` on its own PATH: Homebrew's directo
 do, add it to the job's PATH. From a checkout, put the script's full path in front of `remedy`, one path and no
 `cd`, and reload the job after every upgrade of the script.
 
-On Linux the pair is a per-state-directory template, because `remedy` acts on one state directory and its exit
-codes are that router's contract. Enable one timer per router, with the state directory escaped by
-`systemd-escape` (the leading slash becomes a leading dash):
+On Linux the plain pair watches the router in the default state directory — the one `superagent status`
+reads with no flag. Copy `systemd/superagent-router-watch.service` and
+`systemd/superagent-router-watch.timer` into `~/.config/systemd/user`, from `systemd/` in the package, and:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now superagent-router-watch.timer
+systemctl --user list-timers 'superagent-router-watch*'      # the pass is due in under a minute
+journalctl --user -u superagent-router-watch.service --since today
+```
+
+The timer's `OnUnitActiveSec=60` is the interval the whole fleet promises; it is the number
+`scripts/superagent` quotes in its exit-code header, and `test/health-job-paths.spec.ts` fails the tree
+when the prose and the unit disagree — change it in the timer and nowhere else. Because `remedy` acts on
+one state directory and its exit codes are that router's contract, a router in an *additional* state
+directory gets an instance of the template, with the state directory escaped by `systemd-escape` (the
+leading slash becomes a leading dash):
 
 ```sh
 systemctl --user enable --now "superagent-router-watch@$(systemd-escape --path "$HOME/.pi/superagent").timer"
-systemctl --user list-timers 'superagent-router-watch*'      # the pass is due in under a minute
-journalctl --user -u 'superagent-router-watch@*' --since today
 ```
 
-Copy the two units into `~/.config/systemd/user` first, from `systemd/` in the package or the checkout, and run
-`systemctl --user daemon-reload`. A box with no per-state timer has no watchdog, and `systemctl --user
+A box with no timer enabled has no watchdog, and `systemctl --user
 list-timers 'superagent-router-watch*'` printing nothing is what a five-minute fleet outage looks like from the
 outside: on 2026-11-30 a worker's probe killed the live router with `pgrep -x pi`, and nothing started it again
 for five minutes.

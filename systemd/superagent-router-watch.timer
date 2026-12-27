@@ -1,0 +1,22 @@
+# Arms the plain health pass. The interval is the number scripts/superagent's header quotes ("every 60 s"),
+# and test/health-job-paths.spec.ts fails the tree when a unit and that header disagree — edit the number
+# here and in no other place.
+#
+# 60 s, not launchd's old 300: the fault reports these units were written for name 120 s as the bar for a
+# router met by SIGKILL, and a five-minute job cannot meet it. `AccuracySec=1s` because systemd's default is
+# a one-minute window, which turns a 60 s timer into 60-to-120 s of quiet, and the whole point is the bound.
+# No `Persistent=true`: a health pass has no missed occurrence to catch up on.
+[Unit]
+Description=Run the pi-superagent router health pass every minute
+Documentation=https://github.com/kmatzen/pi-superagent
+
+[Timer]
+# OnBootSec, so the first pass runs a minute after the user manager comes up: a box rebooting into a fleet
+# with no herdr tab and no engine is the state where the pass has work to do.
+OnBootSec=60
+OnUnitActiveSec=60
+AccuracySec=1s
+Unit=superagent-router-watch.service
+
+[Install]
+WantedBy=timers.target

@@ -56,6 +56,7 @@
     "docs",
     "formal",
     "launchd",
+    "systemd",
     "config.example.env",
     "README.md",
     "ADAPTATION.md",
