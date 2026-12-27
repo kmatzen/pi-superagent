@@ -147,8 +147,11 @@ function procInfo (pid: number, proc: string, clockTicks?: number): WorkerProces
     const stat = readFileSync(join(proc, String(pid), 'stat'), 'utf8')
     const after = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
     const ticks = Number(after[19])
+    // Field 22 reading 0 is a sandboxed procfs answering "no start time", not a boot-era process: the age is
+    // unreadable, so the process is not attributable as this run's child and no probe should name it.
+    if (!Number.isFinite(ticks) || ticks <= 0) return undefined
     const uptime = Number(readFileSync(join(proc, 'uptime'), 'utf8').split(' ')[0])
-    if (!Number.isFinite(ticks) || !Number.isFinite(uptime)) return undefined
+    if (!Number.isFinite(uptime)) return undefined
     const hz = clockTicks ?? CLOCK_TICKS
     return { pid, comm, command: command || comm, ageSeconds: Math.max(0, Math.round(uptime - ticks / hz)) }
   } catch {
