@@ -724,6 +724,9 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     const checkout = join(root, 'prefix', 'lib', 'node_modules', 'pi-superagent')
     mkdirSync(join(checkout, 'scripts'), { recursive: true })
     mkdirSync(join(checkout, '.git'), { recursive: true })
+    // the script derives the stop marker's name from src/pi/signal-guard.ts and refuses to guess it: a fake checkout must ship it.
+    mkdirSync(join(checkout, 'src', 'pi'), { recursive: true })
+    writeFileSync(join(checkout, 'src', 'pi', 'signal-guard.ts'), "export const STOP_MARKER = 'stopped'\n")
     const secret = `ghp_${'s'.repeat(36)}`
     writeFileSync(join(checkout, '.git', 'config'), `[remote "origin"]\n\turl = https://x-access-token:${secret}@github.com/kmatzen/pi-superagent.git\n`)
     const target = join(checkout, 'scripts', 'superagent')
@@ -841,6 +844,9 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     copyFileSync(SCRIPT, join(repo, 'scripts', 'superagent'))
     chmodSync(join(repo, 'scripts', 'superagent'), 0o755)
     writeFileSync(join(repo, 'src', 'x.ts'), 'export const x = 1\n')
+    // the script reads the marker's name from the guard's source; ship it so the dirty check below is what refuses.
+    mkdirSync(join(repo, 'src', 'pi'), { recursive: true })
+    writeFileSync(join(repo, 'src', 'pi', 'signal-guard.ts'), "export const STOP_MARKER = 'stopped'\n")
     const git = (...args: string[]) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' })
     git('init', '-q'); git('add', '-A'); git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'seed')
     writeFileSync(join(repo, 'src', 'x.ts'), 'export const x = 2\n')
