@@ -150,14 +150,18 @@ See `Ticket.tla` I2.
 
 The summary is posted for the person who asked. The worker brief and report tool share writing
 guidance and examples: name the result, connect it to its consequence, and make any real request
-specific enough to answer. Use complete sentences and enough context, not a fixed word budget,
-technical-word blacklist, or mandatory report template. Approval stays pending until it is given;
-an ordinary answer does not need an invented approval request.
+specific enough to answer. Approval stays pending until it is given; an ordinary answer does not
+need an invented approval request.
 
-The report judge reads the issue page and checks whether the person can understand the result and
-act. It can ask for consequential missing context, but does not judge tone, formatting, identifiers,
-or length. The acknowledgement path still catches unstructured Markdown walls, without enforcing
-the old short-lead formula. The fallback names the task and explains how to follow up.
+Two gates read the summary before it reaches the ticket. The deterministic shape check in
+`voice.ts` enforces the short lead, the word cap before `Details (skippable):` and the bullet
+limits; the brief, the refusal text and the tool description all interpolate the same rule text,
+so no number drifts (agent-inbox#2134). `ticket_report` refuses the first two failing calls with
+the checker's reasons, then posts the third with the hints appended, so the gate teaches without
+holding a ticket open forever on shape. The report judge reads the issue page and checks whether
+the person can understand the result and act. It can ask for consequential missing context, but
+does not judge tone, formatting, identifiers, or length. The acknowledgement path still catches
+unstructured Markdown walls. The fallback names the task and explains how to follow up.
 
 Long logs and working instructions go in `notes`. The router puts each ticket's latest notes in
 the next worker's brief, never on the issue. Decision links and evidence needed to understand the
