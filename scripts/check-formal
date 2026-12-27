@@ -39,6 +39,19 @@ fi
 #                        one, so an undeclared violation is something the gate can only reject.
 #                        Declared, it is required: a counterexample that stops reproducing fails the
 #                        run, which is the only reason to check one in.
+#
+# On a run where every configuration produced its required verdict, the script also writes
+# formal/last-run.json: one record per configuration —
+#
+#   { cfg, module, states, distinct, verdict, ts }
+#
+# states/distinct are TLC's own final counts (states generated / distinct states found), ts is the
+# UTC completion time of that configuration, and verdict is "pass", or for a configuration that
+# declares `\* EXPECT`, the declared counterexample verdict — recorded as EXPECTED, because that row
+# is green precisely when TLC reproduces it. A run where any configuration fails leaves the file
+# untouched, so the receipt always describes one completed, all-green suite. test/formal-doc-table.spec.ts
+# is the consumer: docs/formal-verification.md and formal/README.md must quote exactly these numbers,
+# so a stale proof table fails `npm test` (agent-inbox#2038).
 # The directive lines are exact — prose goes on its own `\*` line — so a typo'd directive fails loudly
 # (the cfg falls back to its basename, and the "no <module>.tla" guard below names it). Both read with
 # `sed -n 1p` rather than `head -1`: the script runs under `set -o pipefail`, and `head` closing the pipe
@@ -47,6 +60,16 @@ fi
 # prints the reason it ended.
 mod_of()    { sed -n 's/^\\\* SPEC \([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*$/\1/p' "$1" | sed -n 1p; }
 expect_of() { sed -n 's/^\\\* EXPECT "\(.*\)"[[:space:]]*$/\1/p' "$1" | sed -n 1p; }
+
+recs="$(mktemp)"
+trap 'rm -f "$recs"' EXIT
+
+# One receipt record per completed configuration: cfg, module, states generated, distinct states,
+# the verdict this run had to produce (the declared EXPECT line, else "pass"), and completion time.
+record() {
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "${mod:-$name}" "$gen" "$dist" "$1" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >>"$recs"
+}
 
 rc=0
 for cfg in formal/*.cfg; do
@@ -63,13 +86,23 @@ for cfg in formal/*.cfg; do
   tlc_rc=0
   "$JAVA" -XX:+UseParallelGC -Xmx4g -cp "$JAR" tlc2.TLC -config "$cfg" "$spec.tla" >"$out" 2>&1 || tlc_rc=$?
   states="$(grep -E 'distinct states found' "$out" | tail -1 || true)"
-  if [ -n "$expect" ]; then
+  # TLC's closing stats, the two numbers the receipt carries. A run that ended early — truncated
+  # output, a killed JVM — prints no stats line, and a record with empty counts would let the docs
+  # vouch for numbers no model reached, so a missing stat is the configuration failing.
+  gen="$(grep -oE '[0-9,]+ states generated' "$out" | tail -1 | cut -d' ' -f1 | tr -d ',' || true)"
+  dist="$(grep -oE '[0-9,]+ distinct states found' "$out" | tail -1 | cut -d' ' -f1 | tr -d ',' || true)"
+  if [ -z "$gen" ] || [ -z "$dist" ]; then
+    grep -E "Error|violat|Parse" "$out" | head -5 || true
+    printf '%-22s %s\n' "${name}:" "FAILED — no TLC final stats (the run did not complete)"
+    rc=1
+  elif [ -n "$expect" ]; then
     if [ "$tlc_rc" = 0 ] || ! grep -qF -- "$expect" "$out"; then
       grep -E "Error|violat|Parse" "$out" | head -5 || true
       printf '%-22s %s\n' "${name}:" "FAILED — expected \"${expect}\""
       rc=1
     else
       printf '%-22s %s\n' "${name}:" "expected violation reproduced — ${expect} (${states})"
+      record "$expect"
     fi
   elif [ "$tlc_rc" != 0 ]; then
     grep -E "Error|violat" "$out" | head -5 || true
@@ -81,8 +114,24 @@ for cfg in formal/*.cfg; do
     rc=1
   else
     printf '%-22s %s\n' "${name}:" "$states"
+    record pass
   fi
   rm -f "$out"
 done
-[ "$rc" = 0 ] && echo "check-formal: proof complete — every reachable state checked"
+
+if [ "$rc" = 0 ]; then
+  node -e '
+    const fs = require("node:fs");
+    const [recsFile, jsonFile] = process.argv.slice(1);
+    const rows = fs.readFileSync(recsFile, "utf8").split("\n").filter(Boolean).map((line) => {
+      const [cfg, module, states, distinct, verdict, ts] = line.split("\t");
+      return { cfg, module, states: Number(states), distinct: Number(distinct), verdict, ts };
+    });
+    rows.sort((a, b) => (a.cfg < b.cfg ? -1 : a.cfg > b.cfg ? 1 : 0));
+    fs.writeFileSync(jsonFile, JSON.stringify(rows, null, 2) + "\n");
+  ' "$recs" formal/last-run.json
+  echo "check-formal: proof complete — every reachable state checked; formal/last-run.json updated"
+else
+  echo "check-formal: formal/last-run.json left unchanged — a configuration did not produce its verdict"
+fi
 exit "$rc"

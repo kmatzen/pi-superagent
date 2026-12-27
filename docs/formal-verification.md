@@ -8,7 +8,7 @@ TLC found the precise sequence that lost the comment. It works by trying every o
 allowed by a small model written in TLA+. That sequence became a regression test, and the router
 now waits until the engine has received the comment before saving its place.
 
-The project checks nine such models. The ticket model asks who owns each conversation and how
+The project checks 17 configurations of nine models. The ticket model asks who owns each conversation and how
 work can end. The intake model follows messages across polls and crashes. The worker model follows
 terminal tabs as agents start, finish and leave tabs behind. The grant, triage, sweep and budget
 models ask who may start a worker, what the triage lane may drop, when the ready sweep fires it,
@@ -25,12 +25,16 @@ compaction and pi-goal-x's abort attribution, one conversation and one goal apie
 | [`Workers.tla`](../formal/Workers.tla) | worker records, tabs and agents (`herdr-workers.ts`) | 347 (94) | 5 |
 | [`Triage.tla`](../formal/Triage.tla) | triage, not labels: thread revisions, the Decision answered against them, source budgets, sweep eligibility (`src/core/intake.ts`) | — (see `scripts/check-formal`) | 6 |
 
-The counts include repeat visits to a state. The numbers in parentheses count each distinct
-state once. Sweep's and TicketBudget's parenthesized counts are the 2026-12-07 distinct-state
-measurements recorded in [formal/README.md](../formal/README.md); `scripts/check-formal` prints
-every configuration's state count, Triage's two configurations included. All listed properties
-hold within the bounds below. TLC also caught two errors in the models themselves, one that
-dropped a batch of requests and another that revived a stopped ticket.
+The States column carries the distinct-state count — each state counted once — that the last
+complete `scripts/check-formal` run recorded in
+[formal/last-run.json](../formal/last-run.json); that receipt also carries each configuration's
+total states generated and its completion time. A `Configuration` cell that names a verdict is a
+row whose result *is* a counterexample: `scripts/check-formal` requires that verdict and fails the
+day it stops reproducing. `test/formal-doc-table.spec.ts` compares this table, the count sentence
+above, and [formal/README.md](../formal/README.md)'s state column against that receipt and against
+the configurations on disk, so this page cannot quote a number no current model reaches. All listed
+properties hold within the bounds below. TLC also caught two errors in the models themselves, one
+that dropped a batch of requests and another that revived a stopped ticket.
 
 ## Running the checks
 

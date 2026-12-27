@@ -499,7 +499,7 @@ The engine and its test suite match the pinned upstream revision. Local adapters
 `src/pi/`, so an upstream fix can be imported and compared directly with its source.
 [Adaptation ledger](../ADAPTATION.md)
 
-The three TLA+ models live beside the implementation. Their actions name the functions they mirror
+The TLA+ models live beside the implementation. Their actions name the functions they mirror
 and their headers record the assumptions. When a transition changes, update its model and run
 `scripts/check-formal`. The intake model’s crash counterexample is one case where checking all
 orderings within a small bound found a failure the tests had missed.
