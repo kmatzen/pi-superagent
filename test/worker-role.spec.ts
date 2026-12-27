@@ -154,6 +154,17 @@ describe('the worker role', () => {
     expect(verdict('bash', { command: `grep -rn "${chinese}" docs/` }), 'searching is not publishing').toBeUndefined()
   })
 
+  it('refuses a Cyrillic pull request body at the tool_call hook, the gate the brief promises', () => {
+    // agent-inbox#2138: the CJK-only class let this body through on main.
+    const f = fakePi()
+    workerRole(f.pi, { PI_SUPERAGENT_ROLE: 'worker', PI_SUPERAGENT_WORKER_DIR: tmp(), PI_SUPERAGENT_WORKSPACE: '/w' })
+    const verdict = (command: string) => f.emit('tool_call', { toolName: 'bash', input: { command } }).find(v => v)
+    expect(verdict('gh pr create --title Split --body "Это тело pull request, пожалуйста смержите его сейчас"'))
+      .toMatchObject({ block: true, reason: NOT_ENGLISH })
+    expect(verdict('gh pr create --title Split --body "Fixes the loader; the log line \\"Ошибка\\" names it."'),
+      'a six-character Cyrillic quote stays allowed').toBeUndefined()
+  })
+
   it('refuses a pull request body that would render as one run-on paragraph, and lets a body in blocks through', () => {
     // agent-inbox#1005: the first post on an issue arrived as one wall of text, because only a report had a rule.
     const f = fakePi()
