@@ -27,7 +27,7 @@
 #            a worker froze with `kill -STOP` read `engine: up` to every health pass for as long as it stood.
 set -uo pipefail
 
-usage() { echo "usage: superagent [--session NAME] [--state DIR] [--respect-stop] [--allow-dirty] {init OWNER/REPO|start|stop|stop-ticket ID [REASON]|abandon-pull ID THREAD [REASON]|restart|status|remedy|backup}"; }
+usage() { echo "usage: superagent [--session NAME] [--state DIR] [--respect-stop] [--allow-dirty] {init OWNER/REPO|start|stop|stop-ticket ID [REASON]|abandon-pull ID THREAD [REASON]|restart|status|remedy|backup|launchd check|launchd install}"; }
 
 # Flags come first because every path below derives from the state directory: parsed after them, --state
 # moved the router's tab but left its stop marker, its place file and its settings in the default one.
@@ -42,6 +42,13 @@ while [ $# -gt 0 ]; do
       [ "$#" -eq 2 ] && [[ "$2" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]] && [[ "${2#*/}" != "." && "${2#*/}" != ".." ]] || { usage >&2; exit 2; }
       CMD=init; INIT_REPO="$2"; shift 2 ;;
     start|stop|restart|status|remedy|backup) CMD="$1"; shift ;;
+    launchd)
+      # The macOS health job: check reads, install writes. The subcommand is parsed with the verb, like
+      # stop-ticket, and there is no default: the box must not guess which of the two a person meant.
+      case "${2:-}" in
+        check|install) CMD="launchd-$2"; shift 2 ;;
+        *) usage >&2; exit 2 ;;
+      esac ;;
     stop-ticket)
       # Parsed with the verbs, not in the dispatch: the loop below shifts every known verb, so a verb it does
       # not know arrives here with its arguments already eaten.
@@ -1023,6 +1030,134 @@ PYEOF
   echo "backup: wrote $dest ($(du -h "$dest" | cut -f1))"
 }
 
+# ---- the macOS health job: the installed job is the artifact, the file in the repo is its source ----------
+# A job installed from an older file heals nothing (docs/operator-guide.md), and the repo test read the
+# shipped file only, so an upgrade silently left a watchdog that never heals. `check` is that comparison;
+# `install` is the only path that writes. The PI_SUPERAGENT_LAUNCHCTL / PI_SUPERAGENT_LAUNCHD_PLIST
+# overrides point at a stand-in launchctl and job path, which is how a Linux suite covers a macOS scheduler.
+LAUNCHD_LABEL='com.example.superagent-health'
+launchd_src_plist() { printf '%s\n' "${PI_SUPERAGENT_LAUNCHD_PLIST_SRC:-$REPO_ROOT/launchd/$LAUNCHD_LABEL.plist}"; }
+launchd_dst_plist() { printf '%s\n' "${PI_SUPERAGENT_LAUNCHD_PLIST:-$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist}"; }
+launchctl_bin() {
+  if [ -n "${PI_SUPERAGENT_LAUNCHCTL:-}" ]; then printf '%s\n' "$PI_SUPERAGENT_LAUNCHCTL"
+  else command -v launchctl 2>/dev/null || true; fi
+}
+# launchd expands neither ~ nor $HOME, so every __HOME__ has to be absolute by the time the file is on disk.
+launchd_render() { sed "s|__HOME__|$HOME|g" "$1"; }
+
+# The ProgramArguments of a plist on stdin as one line, XML entities decoded: the file spells `2>&1` as
+# `2&gt;&amp;1`, and the comparison is of the command launchd runs, not of how the XML spells it.
+plist_program_args() {
+  node -e '
+let d = "";
+process.stdin.on("data", c => d += c).on("end", () => {
+  const m = d.match(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/);
+  if (!m) process.exit(1);
+  const dec = s => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, String.fromCharCode(34)).replace(/&apos;/g, "\u0027").replace(/&amp;/g, "&");
+  process.stdout.write([...m[1].matchAll(/<string>([\s\S]*?)<\/string>/g)].map(v => dec(v[1])).join(" "));
+});'
+}
+
+# The arguments launchd reports for the LOADED job: `launchctl print` quotes each argv word, and that
+# answer, not the file on disk, is what the scheduler runs. A job bootstrapped from an old file keeps
+# running with the old arguments after the file is replaced, which is why the file is not enough.
+launchctl_program_args() {
+  node -e '
+let d = "";
+process.stdin.on("data", c => d += c).on("end", () => {
+  const m = d.match(/arguments\s*=\s*\(([\s\S]*?)\n[ \t]*\)/);
+  if (!m) process.exit(1);
+  process.stdout.write([...m[1].matchAll(/"((?:[^"\\]|\\.)*)"/g)].map(v => JSON.parse("[" + v[0] + "]")[0]).join(" "));
+});'
+}
+
+# Why this command cannot heal the router, empty when it can: the `cd` form checks and heals whatever
+# repository the path names today, and a verb that is not `--respect-stop remedy` cannot restart a router
+# that is up and stalled, which is the "already running every five minutes" of the guide's outage note.
+launchd_command_fault() {
+  case "$1" in
+    *"--respect-stop remedy"*) ;;
+    *) printf 'it does not run superagent --respect-stop remedy, so a stalled router is one it cannot restart'; return ;;
+  esac
+  case "$1" in
+    *"cd "*scripts/superagent*) printf 'it is the cd-into-a-checkout form, which checks, and heals, whatever repository that path names today' ;;
+  esac
+}
+
+launchd_check() {
+  local src dst lctl want file_args loaded_args fault bad=0
+  src="$(launchd_src_plist)"; dst="$(launchd_dst_plist)"
+  [ -f "$src" ] || { echo "launchd check: the package ships no plist at $src" >&2; return 1; }
+  want="$(launchd_render "$src" | plist_program_args)" || { echo "launchd check: $src names no ProgramArguments" >&2; return 1; }
+  printf 'launchd check: gui/%s/%s\n' "$(id -u)" "$LAUNCHD_LABEL"
+  printf '  shipped:   %s\n' "$want"
+  if [ ! -f "$dst" ]; then
+    printf '  installed: no job file at %s\n' "$dst"
+    echo "launchd check: no health job is installed; run: superagent launchd install" >&2
+    return 1
+  fi
+  file_args="$(plist_program_args < "$dst")" || file_args=''
+  if [ -z "$file_args" ]; then
+    printf '  installed: %s names no ProgramArguments a plist parser can read\n' "$dst"
+    bad=1
+  elif [ "$file_args" != "$want" ]; then
+    printf '  installed: %s\n' "$file_args"
+    fault="$(launchd_command_fault "$file_args")"
+    [ -n "$fault" ] && printf '           the installed command cannot heal the router: %s\n' "$fault"
+    bad=1
+  else
+    printf '  installed: %s\n' "$file_args"
+  fi
+  lctl="$(launchctl_bin)"
+  if [ -z "$lctl" ]; then
+    echo "  loaded:    no launchctl on this box, so the job launchd would run is unverified"
+    bad=1
+  elif ! loaded_args="$("$lctl" print "gui/$(id -u)/$LAUNCHD_LABEL" 2>&1 | launchctl_program_args)"; then
+    printf '  loaded:    gui/%s has no readable %s job; run: superagent launchd install\n' "$(id -u)" "$LAUNCHD_LABEL"
+    bad=1
+  elif [ "$loaded_args" != "$want" ]; then
+    printf '  loaded:    %s\n' "$loaded_args"
+    fault="$(launchd_command_fault "$loaded_args")"
+    [ -n "$fault" ] && printf '           the loaded command cannot heal the router: %s\n' "$fault"
+    bad=1
+  else
+    printf '  loaded:    %s\n' "$loaded_args"
+  fi
+  if [ "$bad" -ne 0 ]; then
+    echo "launchd check: the installed job is not the shipped one; run: superagent launchd install" >&2
+    return 1
+  fi
+  printf 'launchd check: the installed job matches the shipped plist\n'
+  printf 'rendered: %s\n' "$dst"
+}
+
+# The only path that writes. The bootout of a job that was never loaded answers "No such process", and that
+# is no reason to stop: there being nothing stale is the ordinary case on a fresh box.
+launchd_install() {
+  local src dst lctl out
+  src="$(launchd_src_plist)"; dst="$(launchd_dst_plist)"
+  [ -f "$src" ] || { echo "launchd install: the package ships no plist at $src" >&2; return 1; }
+  lctl="$(launchctl_bin)"
+  [ -n "$lctl" ] && "$lctl" bootout "gui/$(id -u)/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
+  mkdir -p "$(dirname "$dst")" || { echo "launchd install: cannot create $(dirname "$dst")" >&2; return 1; }
+  launchd_render "$src" > "$dst" || { echo "launchd install: cannot write $dst" >&2; return 1; }
+  if grep -q '__HOME__' "$dst"; then
+    rm -f "$dst"
+    echo "launchd install: HOME holds text the render cannot substitute, so $dst was removed" >&2
+    return 1
+  fi
+  if [ -z "$lctl" ]; then
+    echo "launchd install: wrote $dst, but launchctl is not on this box, so no job was loaded: the health job is macOS's; on Linux enable the pair in systemd/" >&2
+    return 1
+  fi
+  if ! out="$("$lctl" bootstrap "gui/$(id -u)" "$dst" 2>&1)"; then
+    echo "launchd install: bootstrap gui/$(id -u) $dst failed: $out" >&2
+    return 1
+  fi
+  echo "launchd install: rendered $src to $dst and bootstrapped gui/$(id -u)/$LAUNCHD_LABEL"
+  launchd_check
+}
+
 case "${CMD:-status}" in
   start)
     if [ -n "${RESPECT_STOP:-}" ] && [ -f "$STOP_MARKER" ]; then echo "left stopped: manual stop marker present"; exit 0; fi
@@ -1036,5 +1171,7 @@ case "${CMD:-status}" in
   status) status ;;
   remedy) remedy ;;
   backup) backup ;;
+  launchd-check) launchd_check ;;
+  launchd-install) launchd_install ;;
   *) usage >&2; exit 2 ;;
 esac
