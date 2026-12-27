@@ -164,6 +164,15 @@ export class RebaseLocks {
   }
 
   /**
+   * The chain this holder currently holds, if any: the bash guard's question (agent-inbox#2126) — a worker that
+   * never calls the tool is answered by this read, not by its own memory. Reads, never renews, never takes.
+   */
+  heldBy(holder: string): RebaseLock | undefined {
+    if (!holder) return undefined
+    return Object.values(this.locks).find(l => l.holder === holder)
+  }
+
+  /**
    * Take the chain's lock. The floor is the core's `Locks`, taken inside the store's write lock: held by the
    * caller (granted), refused with the holder's name and the minute the lease runs out, or granted as a takeover
    * of a lease nobody renewed for `REBASE_LOCK_STALE_MS`. The record of the link is written in the same

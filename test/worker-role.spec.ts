@@ -621,6 +621,31 @@ describe('the worker role', () => {
     expect(f.sent).toEqual([{ text: 'the brief', deliverAs: 'followUp' }])
     f.emit('session_shutdown')
   })
+
+  // The lock (agent-inbox#1315) bound only the worker that called the tool; a worker that skipped it ran `git rebase`
+  // in bash and overwrote the holder's rebase. The guard is what makes the lock unconditional: no lock, no rebase.
+  it('refuses a bash rebase or force-push while the worker holds no chain lock (agent-inbox#2126)', () => {
+    const dir = tmp()
+    const f = fakePi()
+    workerRole(f.pi, {
+      PI_SUPERAGENT_ROLE: 'worker', PI_SUPERAGENT_WORKER_DIR: dir, PI_SUPERAGENT_STATE: tmp(),
+      PI_SUPERAGENT_ISSUE: '62', PI_SUPERAGENT_HOME_REPO: 'kmatzen/cubist',
+    })
+    const refused = (command: string) => f.emit('tool_call', { toolName: 'bash', input: { command } })
+      .some(v => (v as { block?: boolean } | undefined)?.block === true)
+    expect(refused('git rebase origin/main'), 'no lock held: the rebase is refused').toBe(true)
+    expect(refused('git push --force-with-lease'), 'and so is the force-push that would land it').toBe(true)
+    expect(refused('git push origin wt/report-bar'), 'an ordinary push is not a rebase').toBe(false)
+    expect(refused('git status'), 'and every other bash call is untouched').toBe(false)
+
+    const lock = f.tools.find(t => t.name === 'chain_rebase_lock')!
+    const said = (args: Record<string, unknown>) => (lock.execute('c', args) as { content: { text: string }[] }).content[0]!.text
+    expect(said({ action: 'acquire', branch: 'wt/report-bar', pr: 63, basePr: 62 })).toContain('lock held')
+    expect(refused('git rebase origin/main'), 'the holder rebases: the guard stands down').toBe(false)
+    expect(refused('git push --force-with-lease'), 'and pushes the rebase it took the lock for').toBe(false)
+    expect(said({ action: 'release', branch: 'wt/report-bar', pr: 63, basePr: 62 })).toContain('released')
+    expect(refused('git rebase origin/main'), 'the release gives the chain back, and the guard closes again').toBe(true)
+  })
 })
 
 describe('the report judge in the worker role', () => {

@@ -6,7 +6,7 @@ import {appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync
 import { basename, join } from 'node:path'
 import { reportTool, type AsyncReportTool } from './report-tool.ts'
 import { liveChildOfWorker, READY_GRACE_SECONDS } from './worker-stall.ts'
-import { chainRebaseLockTool } from './stack-tool.ts'
+import { chainRebaseLockTool, unlockedRebaseGuard } from './stack-tool.ts'
 import {
   checksState, mergeEvidenceTool, mergeSurfaceProblems, MERGE_SURFACE_READING, MERGE_SURFACE_REFUSED,
   MERGE_SURFACE_UNREADABLE, pullEvidenceReader, trunkChecksState, CI_STATE, type EvidenceProblem, type GhPull,
@@ -296,10 +296,13 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   const stackLocks = stateDir ? openRebaseLocks(join(stateDir, 'tickets.db')) : undefined
   if (stackLocks) {
     const thread = issue ? `#${issue}` : basename(dir)
-    pi.registerTool(chainRebaseLockTool(stackLocks, {
+    const chainWho = {
       thread, holder: `${thread} (${basename(dir)})`,
       ...(env.PI_SUPERAGENT_HOME_REPO ? { repo: env.PI_SUPERAGENT_HOME_REPO } : {}),
-    }))
+    }
+    pi.registerTool(chainRebaseLockTool(stackLocks, chainWho))
+    // One identity for both: the tool records the lock against `chainWho.holder`, the guard asks for that same id.
+    unlockedRebaseGuard(pi, stackLocks, chainWho)
   }
   let held: { draft: { state: string; summary: string; question?: string | null }; gaps?: string[] } | undefined
   const judgeReport = (draft: { state: string; summary: string; question?: string | null }): { block?: string } => {

@@ -39,6 +39,8 @@ export function acquireMessage(result: AcquireResult, branch: string, nowMs: num
   return `refused: chain ${result.chain} is being rebased by someone else — ${held(result.lock)}. `
     + `Do not rebase, force-push, or touch ${branch}: a second rebase of the same chain overwrites the first, and the `
     + `first worker is pushing into it right now (${minutes(Math.max(0, nowMs - Date.parse(result.lock.touchedAt)))} ${stale ? 'since its last word' : 'since it took the lock'}). `
+    + `The guard enforces this: while they hold the chain, a bash \`git rebase\` or force-push is refused for you too — `
+    + `skipping the tool does not skip the lock. `
     + `Its link lands before yours — the chain rebases in the order its links land. `
     + `Report waiting with wakeInMinutes, and take the lock after ${utc(result.takeableAt ?? result.lock.touchedAt)}, `
     + `when a lock left untouched for ${minutes(20 * 60_000)} becomes takeable.`
@@ -110,4 +112,26 @@ export function chainRebaseLockTool(locks: RebaseLocks, who: ChainIdentity, now:
       return { content: [{ type: 'text', text }] }
     },
   }
+}
+
+/** A worker's bash command that rewrites shared history: a rebase, or the force-push that lands it over theirs. */
+export const REBASE_COMMAND = /\bgit\s+rebase\b/
+export const FORCE_PUSH_COMMAND = /\bgit\s+push\b[^;&|]*(--force(-with-lease)?\b|\s-f\b)/
+
+/** The lock made unconditional (agent-inbox#2126): a worker that skipped the tool rebased over the holder, so the
+ *  guard denies that bash call unless `heldBy` names this session — the same holder id the tool records, which is
+ *  why worker-role hands the tool and the guard one identity. */
+export function unlockedRebaseGuard(pi: { on(event: string, handler: (event?: unknown) => unknown): unknown },
+                                    locks: RebaseLocks, who: ChainIdentity): void {
+  pi.on('tool_call', (event?: unknown) => {
+    const call = event as { toolName?: string; input?: Record<string, unknown> }
+    if (call.toolName !== 'bash') return
+    const command = typeof call.input?.command === 'string' ? call.input.command : ''
+    if (!REBASE_COMMAND.test(command) && !FORCE_PUSH_COMMAND.test(command)) return
+    if (locks.heldBy(who.holder)) return
+    return { block: true, reason: `refused: ${who.holder} holds no chain rebase lock, and this command rebases or force-pushes. `
+      + 'Two workers rebasing one stacked chain overwrite each other, and the second force-push lands a diff no CI built together. '
+      + 'Call chain_rebase_lock with action=acquire first (your branch, and basePr/baseBranch for what it sits on): the guard '
+      + 'stands down the moment the chain is yours, and action=release gives it back when your push is up.' }
+  })
 }
