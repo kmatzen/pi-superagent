@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { afterAll, describe, expect, it, vi } from 'vitest'
-import { checkoutRepository, DELEGATION_TOOLS, decideToolCall, prepareWorkspace, routeOwnerCredential, setupProblems, signalProblems, ticketWriteProblems, WorkspaceError, longWait } from '../src/pi/workspace.ts'
+import { checkoutRepository, DELEGATION_TOOLS, decideToolCall, prepareWorkspace, routeOwnerCredential, scratchPathProblems, setupProblems, signalProblems, ticketWriteProblems, WorkspaceError, longWait } from '../src/pi/workspace.ts'
 import { workerToolPolicy } from '../src/pi/worker-role.ts'
 
 const dirs: string[] = []
@@ -260,6 +260,48 @@ describe('a signal the run did not earn (agent-inbox#2123)', () => {
     const { dir, pidDir } = worker()
     expect(workerToolPolicy({ PI_SUPERAGENT_WORKER_DIR: dir }).pidDir).toBe(pidDir)
     expect(workerToolPolicy({}).pidDir, 'no worker dir named means the guard falls back to the workspace pid dir').toBeUndefined()
+  })
+})
+
+describe('scratch that would fill the RAM disk (agent-inbox#2125)', () => {
+  const policy = { blocked: [], workspace: '/ws/TK-9', allowDelegation: false }
+  const deny = (command: string) => decideToolCall({ toolName: 'bash', args: { command } }, policy)?.deny
+
+  it('refuses a bash command that writes scratch to a literal /tmp path', () => {
+    // /tmp is a RAM disk, and the write/edit branch already applies the workspace rule to `path`; bash trusted prose (agent-inbox#2125).
+    expect(deny('tar xzf a.tgz -C /tmp/x')).toMatch(/\$TMPDIR/)
+    expect(deny('tar xzf a.tgz -C /tmp/x')).toContain('/ws/TK-9')
+    expect(deny('python train.py --out /tmp/out')).toMatch(/\/tmp\/out/)
+    expect(deny('mktemp -d -p /tmp')).toBeDefined()
+    expect(deny('TMPDIR=/tmp make -j4')).toBeDefined()
+    expect(deny('make > /tmp/build.log 2>&1')).toBeDefined()
+    expect(deny('cd repo && tar xzf a.tgz -C "/tmp/x"')).toBeDefined()
+  })
+
+  it('allows the same commands when scratch lands in $TMPDIR or the workspace', () => {
+    const commands = [
+      'tar xzf a.tgz -C "$TMPDIR/x"',
+      'python train.py --out "$TMPDIR/out"',
+      'mktemp -d -p "$TMPDIR"',
+      'tar xzf a.tgz -C build/x',
+      'python train.py --out build/out',
+      'mktemp -d -p ./.tmp',
+      'make > .tmp/build.log 2>&1',
+      'grep -r TMPDIR src/ | head',
+    ]
+    for (const command of commands) {
+      expect(decideToolCall({ toolName: 'bash', args: { command } }, policy), command).toBeUndefined()
+    }
+  })
+
+  it('scratchPathProblems names the literal, $TMPDIR and the workspace', () => {
+    const problems = scratchPathProblems('tar xzf a.tgz -C /tmp/x && python train.py --out /tmp/out', '/ws/TK-9')
+    expect(problems).toHaveLength(1)
+    expect(problems[0]).toContain('/tmp/x')
+    expect(problems[0]).toContain('/tmp/out')
+    expect(problems[0]).toMatch(/\$TMPDIR/)
+    expect(problems[0]).toContain('/ws/TK-9')
+    expect(scratchPathProblems('ls -la src', '/ws/TK-9')).toEqual([])
   })
 })
 
