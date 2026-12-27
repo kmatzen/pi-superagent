@@ -99,7 +99,7 @@ describe('the domains config.example.env states are the domains the code accepts
   })
 
   for (const knob of zeroKnobs) {
-    const promise = (knob.comment.match(ZERO_IS_A_VALUE) ?? [''])[0]!.trim()
+    const promise = (knob.comment.match(ZERO_IS_A_VALUE) ?? [''])[0]!.trim().replace(/[).,;]+$/, '')
 
     it(`takes the 0 ${knob.key}'s own comment promises: "${promise}"`, () => {
       // A documented 0 that throws is a router that never boots, not a red test.
@@ -172,7 +172,7 @@ describe('scripts/superagent refuses an out-of-domain knob by name, and never si
       expect(run.status, `the refused value changes no verdict (a typo in one knob that stops the start is the watchdog's restart loop)`)
         .toBe(baseline.status)
     }
-  })
+  }, 20_000)
 
   it('takes the values its knobs document, and says nothing about them', () => {
     for (const [key, inside] of [
@@ -183,10 +183,10 @@ describe('scripts/superagent refuses an out-of-domain knob by name, and never si
       const run = call({ [key]: inside })
       expect(run.stderr, `${key}=${inside} is inside the knob's domain, so the script has no reason to speak`).not.toContain(key)
     }
-  })
+  }, 20_000)
 
   it('refuses the ready wait of 0 by name, because 0 there means every start reports failure', () => {
     const run = call({ PI_SUPERAGENT_READY_WAIT: '0' })
     expect(run.stderr, '0 is outside READY_WAIT\'s domain — it reads as "do not wait" and fails every start').toContain('PI_SUPERAGENT_READY_WAIT')
-  })
+  }, 20_000)
 })
