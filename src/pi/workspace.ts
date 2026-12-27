@@ -271,6 +271,18 @@ export function signalProblems(command: string, pidDir: string): string | undefi
   return undefined
 }
 
+/** /tmp is a RAM disk the disk sweeps never free, and one build that fills it swaps every worker on the box: the bash-side twin of the write/edit workspace rule (agent-inbox#2125). */
+export function scratchPathProblems(command: string, workspace: string): string[] {
+  const literals = new Set<string>()
+  for (const m of command.matchAll(/(^|[\s'"`(=>;])(\/tmp\b[^\s'"`|&;)]*)/g)) {
+    // The write/edit rule's own shape: a resolved path under the workspace is the allowed target, not a RAM-disk write.
+    if (m[2]!.startsWith(`${workspace}/`)) continue
+    literals.add(m[2]!)
+  }
+  if (!literals.size) return []
+  return [`${[...literals].join(', ')} names /tmp, a small RAM disk: scratch written there is RAM, and the disk sweeps never see it to free it. Write scratch under $TMPDIR, which is inside this workspace (${workspace})`]
+}
+
 export function decideToolCall(call: ToolCall, policy: ToolCallPolicy): { deny: string } | undefined {
   if (!policy.allowDelegation && DELEGATION_TOOLS.includes(call.toolName)) {
     return { deny: `${call.toolName} is closed to a ticket worker: work outside this session has no mandate, no workspace bound, and no report` }
@@ -320,7 +332,10 @@ export function decideToolCall(call: ToolCall, policy: ToolCallPolicy): { deny: 
     const ticketWrite = ticketWriteProblems(command)
     if (ticketWrite) return { deny: ticketWrite }
     const signal = signalProblems(command, policy.pidDir ?? join(policy.workspace, 'pids'))
-    return signal ? { deny: signal } : undefined
+    if (signal) return { deny: signal }
+    // Ordered after bundleWrite on purpose: the specific rule's denial must win for `git bundle create /tmp/...`.
+    const scratch = scratchPathProblems(command, policy.workspace)
+    return scratch.length ? { deny: scratch.join(' ') } : undefined
   }
   if (call.toolName === 'edit' || call.toolName === 'write') {
     const path = String(call.args.path ?? '')

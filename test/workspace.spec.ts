@@ -160,7 +160,7 @@ describe('a worker cannot archive work out of the box (agent-inbox#1504)', () =>
   })
   it('leaves every git route to GitHub open', () => {
     expect(decideToolCall({ toolName: 'bash', args: { command: 'git push origin main' } }, policy)).toBeUndefined()
-    expect(decideToolCall({ toolName: 'bash', args: { command: 'git bundle list-heads /tmp/x.bundle' } }, policy)).toBeUndefined()
+    expect(decideToolCall({ toolName: 'bash', args: { command: 'git bundle list-heads ./.tmp-bundle/x.bundle' } }, policy)).toBeUndefined()
     expect(decideToolCall({ toolName: 'bash', args: { command: 'gh repo fork o/r --remote-name fork' } }, policy)).toBeUndefined()
   })
 })
@@ -210,7 +210,8 @@ describe('a signal the run did not earn (agent-inbox#2123)', () => {
     return { dir, pidDir }
   }
   const denyFor = (pidDir: string) => (command: string) =>
-    decideToolCall({ toolName: 'bash', args: { command } }, { blocked: [], workspace: '/ws/TK-1', pidDir })?.deny
+    // The scratch rule reads literals outside the workspace as RAM-disk writes, so this fixture's workspace is its worker dir, as in a real run.
+    decideToolCall({ toolName: 'bash', args: { command } }, { blocked: [], workspace: join(pidDir, '..'), pidDir })?.deny
 
   it('refuses the name sweeps: pkill, pgrep and killall signal every process that matches the name', () => {
     const { pidDir } = worker()
@@ -288,6 +289,7 @@ describe('scratch that would fill the RAM disk (agent-inbox#2125)', () => {
       'mktemp -d -p ./.tmp',
       'make > .tmp/build.log 2>&1',
       'grep -r TMPDIR src/ | head',
+      'kill $(cat /ws/TK-9/pids/run.pid)',
     ]
     for (const command of commands) {
       expect(decideToolCall({ toolName: 'bash', args: { command } }, policy), command).toBeUndefined()
@@ -302,6 +304,8 @@ describe('scratch that would fill the RAM disk (agent-inbox#2125)', () => {
     expect(problems[0]).toMatch(/\$TMPDIR/)
     expect(problems[0]).toContain('/ws/TK-9')
     expect(scratchPathProblems('ls -la src', '/ws/TK-9')).toEqual([])
+    // A workspace that lives under /tmp (test fixtures, CI tmpdirs) is still the allowed target, as in the write/edit rule.
+    expect(scratchPathProblems('kill $(cat /tmp/pi-ws-x/worker/pids/run.pid)', '/tmp/pi-ws-x/worker')).toEqual([])
   })
 })
 
