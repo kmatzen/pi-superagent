@@ -127,7 +127,11 @@ superagent stop      # leaves a marker, so the health check will not restart it
 superagent stop-ticket ID REASON   # stop one ticket from the shell; the reason lands in its record
 superagent abandon-pull ID THREAD REASON   # stop waiting on one pull request: `#14`, `o/r#14`, or its URL
 superagent start     # clears the marker; refuses a checkout with uncommitted code (--allow-dirty overrides)
-superagent backup    # one sqlite-safe copy of tickets.db per day into <state>/archive, last 14 kept
+superagent backup    # daily integrity-checked copy of tickets.db, paid-ledger.jsonl and
+                     #   paid-delegations.jsonl into <state>/archive: last 14 of each kept, the whole
+                     #   archive capped at 2 GiB (PI_SUPERAGENT_BACKUP_MAX_BYTES), today's copy never evicted
+superagent restore ARCHIVE_DIR   # recreate a --state dir from the newest intact copy of each artifact;
+                     #   an artifact the dir already holds is kept, never overwritten
 ```
 
 **`status` reports two things, in two words, because they fail apart.** `engine:` is the process that runs
@@ -274,9 +278,13 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.example.superagent
 
 `/tmp/superagent-health.log` carries every pass, each line dated, so a remedy that repeats reads as one:
 `2026-11-09T15:20:03Z health: running and not beating: health.json is 16 min old ...; restarting the router`.
-The job ends with `superagent backup`: once a day it writes an integrity-checked copy of `tickets.db` into
-`<state>/archive`, keeping the last 14. The database is the queue, the read positions and the receipts; a box
-that loses its disk loses all of it, and the code rebuilds from a clone in a minute.
+The job ends with `superagent backup`: once a day it writes integrity-checked copies of `tickets.db`,
+`paid-ledger.jsonl` and `paid-delegations.jsonl` into `<state>/archive`, keeping the last 14 of each under a
+size cap. The database is the queue, the read positions and the receipts, and the two ledgers are the spend
+record the paid lane is audited by; a box that loses its disk loses all of it, and the code rebuilds from a
+clone in a minute. `superagent restore <archive-dir>` recreates a state directory from the newest intact
+copy of each artifact — an artifact the target already holds is kept — so a rebuilt router starts on its
+history, not on an empty queue.
 
 `superagent start` refuses a checkout whose `src/` or `scripts/` has uncommitted changes, because the router
 runs those files as they are: on 2026-11-10 an uncommitted edit to the script ran live and posted on the board.
