@@ -233,6 +233,9 @@ export function claims(files = docFiles()) {
   return out
 }
 
+// Computed in check(), where the target's lines are at hand, so `--json` carries the replacement and no line number is invented for a name that left the file.
+const citeSpan = (target, at, from, to) => (to > from ? `${target}:${at}-${at + (to - from)}` : `${target}:${at}`)
+
 export function check() {
   const cache = new Map()
   const linesOf = (rel) => {
@@ -244,25 +247,33 @@ export function check() {
   for (const a of all) {
     const lines = linesOf(a.target)
     if (!lines) {
-      stale.push({ ...a, actual: null, reason: 'target file does not exist' })
+      stale.push({ ...a, actual: null, fix: 'rewrite the prose: the target file does not exist', reason: 'target file does not exist' })
       continue
     }
     if (a.to > lineCount(a.target)) {
-      stale.push({ ...a, actual: null, reason: `line ${a.to} is past the end of a ${lineCount(a.target)}-line file` })
+      // Past the end the name may still sit in the file, so the fix is its line, not a prose rewrite.
+      const at = a.word === null ? null : nearest(lines, a.word, a.to)
+      stale.push({
+        ...a,
+        actual: null,
+        fix: at === null ? 'rewrite the prose: the quoted name is not in the target' : citeSpan(a.target, at, a.from, a.to),
+        reason: `line ${a.to} is past the end of a ${lineCount(a.target)}-line file`,
+      })
       continue
     }
     if (a.word === null) continue
     const hits = occurrences(lines, a.word)
     if (!hits.length) {
-      stale.push({ ...a, actual: null, reason: `${a.target} never mentions \`${a.word}\`` })
+      stale.push({ ...a, actual: null, fix: `rewrite the prose: \`${a.word}\` is not in ${a.target}`, reason: `${a.target} never mentions \`${a.word}\`` })
       continue
     }
     if (hits.some((n) => n >= a.from - WINDOW && n <= a.to + WINDOW)) continue
     const actual = nearest(lines, a.word, a.from)
-    stale.push({ ...a, actual, reason: `\`${a.word}\` sits at ${a.target}:${actual}` })
+    stale.push({ ...a, actual, fix: citeSpan(a.target, actual, a.from, a.to), reason: `\`${a.word}\` sits at ${a.target}:${actual}` })
   }
   const allClaims = claims()
-  return { anchors: all, stale, claims: allClaims, wrongClaims: allClaims.filter((c) => c.reported !== c.actual) }
+  const wrongClaims = allClaims.filter((c) => c.reported !== c.actual).map((c) => ({ ...c, fix: `${c.actual} lines` }))
+  return { anchors: all, stale, claims: allClaims, wrongClaims }
 }
 
 function table(rows, cols, header) {
@@ -279,8 +290,8 @@ export function report(result, out = console) {
     out.log(
       table(
         stale.map((s) => ({ ...s, reported: s.to > s.from ? `${s.from}-${s.to}` : s.from })),
-        ['doc', 'line', 'quoted', 'target', 'reported', 'actual', 'reason'],
-        ['doc', 'line', 'quoted', 'target', 'reported', 'actual', 'why'],
+        ['doc', 'line', 'quoted', 'target', 'reported', 'actual', 'fix', 'reason'],
+        ['doc', 'line', 'quoted', 'target', 'reported', 'actual', 'paste this', 'why'],
       ),
     )
   }
@@ -289,8 +300,8 @@ export function report(result, out = console) {
     out.log(
       table(
         wrongClaims.map((c) => ({ ...c, reason: `${c.actual - c.reported} lines off` })),
-        ['doc', 'line', 'target', 'reported', 'actual', 'reason'],
-        ['doc', 'line', 'file', 'reported', 'actual', 'why'],
+        ['doc', 'line', 'target', 'reported', 'actual', 'fix', 'reason'],
+        ['doc', 'line', 'file', 'reported', 'actual', 'paste this', 'why'],
       ),
     )
   }
