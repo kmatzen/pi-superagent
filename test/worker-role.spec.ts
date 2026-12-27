@@ -215,6 +215,12 @@ describe('the worker role', () => {
     expect(verdict('bash', { command: 'gh pr create --title Layer --body "Closes acme/board#340"' }))
       .toMatchObject({ block: true, reason: expect.stringContaining('Part of') })
     expect(verdict('bash', { command: 'git commit -m "fix acme/board#340"' }), 'a commit message closes it too').toMatchObject({ block: true })
+    // agent-inbox#2135: in the home checkout a bare `#340` resolves against acme/board, so the same commit form closes it.
+    expect(verdict('bash', { command: 'git commit -m "Fix the parser. Closes #340"' }), 'a bare reference in a commit targets the home repository')
+      .toMatchObject({ block: true, reason: expect.stringContaining('Part of') })
+    expect(verdict('bash', { command: 'gh pr create --title Layer --body "Closes #340"' }), 'a pull request body with no --repo publishes to home')
+      .toMatchObject({ block: true })
+    expect(verdict('bash', { command: 'gh pr create --repo acme/models --body "Closes #340"' }), 'the foreign repository owns that number').toBeUndefined()
     expect(verdict('bash', { command: 'gh pr create --title Layer --body "Part of acme/board#340"' })).toBeUndefined()
     expect(verdict('ticket_report', { state: 'ready', summary: 'This closes acme/board#340 once all five merge.' }),
       'a report is not a pull request').toBeUndefined()
