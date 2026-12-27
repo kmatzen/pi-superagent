@@ -1,6 +1,7 @@
 /** The Assessor port: renders each Candidate and sends it to the judge, one at a time; the judge's
  *  `ticket_decide` call brings the answer back. */
 import { UserError, type Assessor, type AssessmentOutcome, type Candidate, type Engine, type Ticket } from '../core/index.ts'
+import { inferredRuleIds } from './router.ts'
 import { ACK_FORMAT } from './firstpost.ts'
 import { threadUrl } from './pulls.ts'
 
@@ -49,7 +50,7 @@ export const renderCandidate = (c: Candidate): string => {
         + 'answer ignore when it still waits on a person or external blocker, or when its work is done.'
       : 'The ready sweep sent this, not a person: a worker slot is free and no worker is on this thread. '
         + 'accept is the answer when the issue is work an agent can take now; ignore when it needs a person first, '
-        + 'when its work is done, or when it is chatter. Name the rules you matched, e.g. rules: ["swept-ready-ask"].']
+        + 'when its work is done, or when it is chatter. Name the rule you matched, rules: ["swept-ready-ask"].']
     // The merge floor's wake carries the login of whoever merged the link before, so the judge must know the router wrote it.
     : c.triggers.some(t => t.meta?.via === 'merge-floor')
       ? ['The merge floor sent this, from the router, not the person its author line names: a link in this stack '
@@ -63,6 +64,8 @@ export const renderCandidate = (c: Candidate): string => {
   + 'when the ask states none — an accept that yields no bar is refused and no worker starts. '
   + 'Ignore is the answer for chatter, and for a request someone else already owns.\n'
   + `The acknowledgement is the first post on the asker's issue, and an accept is refused without it rendering in blocks: ${ACK_FORMAT}`,
+  // Rendered from the registry the gate reads, so prompt and gate cannot drift (agent-inbox#2137).
+  `The rules of an accept name ids from the rule registry the router enforces; a rules list naming anything else is refused — no mandate, no ticket, no worker. Admissible rule ids: ${inferredRuleIds().join(', ')}.`,
   ].join('\n')
 }
 
