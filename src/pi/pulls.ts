@@ -24,6 +24,9 @@ export interface PullState {
   /** The commit the checks run on, and the commit a review is about: the same head is the same work. It comes
    *  free with the pull read, and it is the key a check state belongs to. */
   headSha?: string
+  /** The branches this pull points at, free with the same read: a sibling based on this head lands after it, and the report path orders the stack by them (agent-inbox#2131). */
+  baseRef?: string
+  headRef?: string
   /** Auto-merge is armed, so green checks land the pull request by themselves. */
   autoMergeArmed?: boolean
   /** Comments people left on it: the conversation count, inline review comments included. */

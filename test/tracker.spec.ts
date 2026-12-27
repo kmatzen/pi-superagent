@@ -119,6 +119,45 @@ describe('the status comment on the issue', () => {
     expect(trackerRows(landed, order, () => undefined, 'o/inbox').map(r => r.label)).toEqual(['kit#345', 'app#210', 'doc#7'])
   })
 
+  it('a stack named backwards is stored in the order its branches say, and the correction is said', () => {
+    // agent-inbox#2131: a link listed above its own base got "**you: merge**" while its base branch had not moved, so the stored order comes from the branches the pull read carries.
+    const stacked = ticket([{ thread: 'github:org/kit#1' }, { thread: 'github:org/kit#2' }])
+    const b = board(undefined, {
+      'org/kit#1': { baseRef: 'main', headRef: 'stack/a' },
+      'org/kit#2': { baseRef: 'stack/a', headRef: 'stack/b' },
+    })
+    b.tracker.ordered(stacked, ['https://github.com/org/kit/pull/2', 'https://github.com/org/kit/pull/1'])
+    expect((b.kv.get('tracker:t1') as { order: string[] }).order)
+      .toEqual(['https://github.com/org/kit/pull/1', 'https://github.com/org/kit/pull/2'])
+    expect(b.logged).toContain('tracker.order_corrected')
+  })
+
+  it('an independent set keeps the order the worker named, and a stack listed right is no correction', () => {
+    const b = board()
+    b.tracker.ordered(two, ['https://github.com/org/app/pull/210', 'https://github.com/org/kit/pull/345'])
+    expect((b.kv.get('tracker:t1') as { order: string[] }).order, 'the worker\'s plan stands for links the branches do not connect')
+      .toEqual(['https://github.com/org/app/pull/210', 'https://github.com/org/kit/pull/345'])
+    expect(b.logged, 'nothing moved, nothing said').toEqual([])
+    const stacked = ticket([{ thread: 'github:org/kit#1' }, { thread: 'github:org/kit#2' }])
+    const s = board(undefined, { 'org/kit#1': { baseRef: 'main', headRef: 'stack/a' }, 'org/kit#2': { baseRef: 'stack/a', headRef: 'stack/b' } })
+    s.tracker.ordered(stacked, ['https://github.com/org/kit/pull/1', 'https://github.com/org/kit/pull/2'])
+    expect((s.kv.get('tracker:t1') as { order: string[] }).order)
+      .toEqual(['https://github.com/org/kit/pull/1', 'https://github.com/org/kit/pull/2'])
+    expect(s.logged).toEqual([])
+  })
+
+  it('a merged base constrains nothing: the report naming the stack after it lands keeps its order', () => {
+    const stacked = ticket([{ thread: 'github:org/kit#1' }, { thread: 'github:org/kit#2' }])
+    const b = board(undefined, {
+      'org/kit#1': { baseRef: 'main', headRef: 'stack/a', merged: true, open: false },
+      'org/kit#2': { baseRef: 'stack/a', headRef: 'stack/b' },
+    })
+    b.tracker.ordered(stacked, ['https://github.com/org/kit/pull/2', 'https://github.com/org/kit/pull/1'])
+    expect((b.kv.get('tracker:t1') as { order: string[] }).order, 'the base has landed: the order the worker named lands fine')
+      .toEqual(['https://github.com/org/kit/pull/2', 'https://github.com/org/kit/pull/1'])
+    expect(b.logged).toEqual([])
+  })
+
   it('a write that fails is said and tried again on the next change, not lost', async () => {
     let fail = true
     const writes: Array<number | undefined> = []
