@@ -2,12 +2,16 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import {
-  capScratch, configFrom, diskHealth, diskLowEmitter, folderGrowthWarnings, folderGrowthWarner, mergedWorktrees,
-  sweepWorktrees, writeHealth, WORKER_TMP,
+  capScratch, clearTicketScratch, configFrom, createRouterExtension, diskHealth, diskLowEmitter, folderGrowthWarnings,
+  folderGrowthWarner, mergedWorktrees, sweepWorktrees, writeHealth, WORKER_TMP,
+  type PiLike, type RegisteredTool,
 } from '../src/pi/extension.ts'
 import type { FolderSample } from '../src/pi/extension.ts'
+import type { RouterConfig, SdkSurface } from '../src/pi/router.ts'
+import type { GithubApi, IssueComment, IssueState } from '../src/pi/source-github.ts'
+import { SqliteRepositories } from '../src/pi/store.ts'
 import type { Ticket } from '../src/core/index.ts'
 
 const dirs: string[] = []
@@ -209,6 +213,264 @@ describe('the disk floor as one number on every surface', () => {
     expect(configFrom({ ...base, PI_SUPERAGENT_FOLDER_WARN_EVERY_MS: '900000' })?.folderWarnEveryMs).toBe(900_000)
   })
 })
+
+describe('the report-boundary scratch sweep (agent-inbox#2132)', () => {
+  // The sweep that replaces the prose at router.ts:289: it runs at the report, over the launch's cap, and sweeps only what git does not keep.
+  const seedWorkspace = (ws: string): string => {
+    const origin = mkdtempSync(join(tmpdir(), 'sa-report-origin-'))
+    dirs.push(origin)
+    git(origin, 'init', '-q', '--bare', '.')
+    mkdirSync(ws, { recursive: true })
+    spawnSync('git', ['clone', '-q', origin, join(ws, 'repo')], { encoding: 'utf8' })
+    writeFileSync(join(ws, 'repo', 'f'), 'tracked work\n')
+    git(join(ws, 'repo'), 'add', '-A')
+    git(join(ws, 'repo'), 'commit', '-q', '-m', 'work')
+    return join(ws, 'repo')
+  }
+  const putScratch = (ws: string, name: string, ageMs: number): string => {
+    const dir = join(ws, WORKER_TMP)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, '.gitignore'), '*\n')
+    const path = join(dir, name)
+    writeFileSync(path, name)
+    aged(path, ageMs)
+    return path
+  }
+  const putVenv = (checkout: string, ageMs: number): string => {
+    mkdirSync(join(checkout, '.venv'), { recursive: true })
+    writeFileSync(join(checkout, '.venv', 'python'), 'rebuilt from the lock file')
+    aged(join(checkout, '.venv'), ageMs)
+    return join(checkout, '.venv')
+  }
+  const commits = (dir: string): string[] =>
+    spawnSync('git', ['-C', dir, 'log', '--oneline'], { encoding: 'utf8' }).stdout.trim().split('\n').filter(Boolean)
+
+  it('sweeps the over-cap non-code bytes oldest-first and leaves tracked files, commits and the rest alone', async () => {
+    const ws = join(tmp(), 'tk')
+    const checkout = seedWorkspace(ws)
+    putScratch(ws, 'old', 3_000)
+    putScratch(ws, 'mid', 2_000)
+    putScratch(ws, 'new', 1_000)
+    putVenv(checkout, 4_000)
+    writeFileSync(join(checkout, 'scratch.dat'), 'untracked build output')
+    // 5 GB of non-code bytes over a 4 GB cap: 3 GB of `.tmp`, a 1.5 GB `.venv`, a 0.5 GB untracked file.
+    const sizes: Record<string, number> = {
+      [join(ws, WORKER_TMP)]: 3 * GB, [join(ws, WORKER_TMP, 'old')]: 2 * GB,
+      [join(ws, WORKER_TMP, 'mid')]: 0.75 * GB, [join(ws, WORKER_TMP, 'new')]: 0.25 * GB,
+      [join(checkout, '.venv')]: 1.5 * GB, [join(checkout, 'scratch.dat')]: 0.5 * GB,
+    }
+    const took = await clearTicketScratch(ws, 4 * GB, async path => sizes[path] ?? 0)
+    expect(took.bytes, 'the overage is freed, oldest scratch first').toBe(2 * GB)
+    expect(took.removed).toEqual(['.tmp/old'])
+    expect(existsSync(join(ws, WORKER_TMP, 'old')), 'the oldest scratch is gone').toBe(false)
+    expect(existsSync(join(ws, WORKER_TMP, 'mid')), 'the bytes that fit the cap stay').toBe(true)
+    expect(existsSync(join(checkout, '.venv')), '.venv goes only when the scratch capping cannot cover the overage').toBe(true)
+    expect(existsSync(join(checkout, 'scratch.dat')), 'untracked entries go last, and this one was not needed').toBe(true)
+    expect(existsSync(join(ws, WORKER_TMP, '.gitignore')), 'the ignore guard survives').toBe(true)
+    expect(readFileSync(join(checkout, 'f'), 'utf8'), 'tracked files are never swept').toBe('tracked work\n')
+    expect(commits(checkout), 'commits are never swept').toHaveLength(1)
+  })
+
+  it('drops a .venv when the overage is the environment, and keeps every scratch byte that fits', async () => {
+    const ws = join(tmp(), 'tk')
+    const checkout = seedWorkspace(ws)
+    putScratch(ws, 'keep', 1_000)
+    putVenv(checkout, 2_000)
+    const sizes: Record<string, number> = {
+      [join(ws, WORKER_TMP)]: 0.5 * GB, [join(ws, WORKER_TMP, 'keep')]: 0.5 * GB, [join(checkout, '.venv')]: 4.5 * GB,
+    }
+    const took = await clearTicketScratch(ws, 4 * GB, async path => sizes[path] ?? 0)
+    expect(took).toMatchObject({ bytes: 4.5 * GB })
+    expect(took.removed).toEqual(['repo/.venv'])
+    expect(existsSync(join(checkout, '.venv'))).toBe(false)
+    expect(existsSync(join(ws, WORKER_TMP, 'keep')), 'the sweep takes the environment, not the worker\'s recent scratch').toBe(true)
+  })
+
+  it('sweeps untracked entries when .tmp and .venv cannot cover the overage, oldest first', async () => {
+    const ws = join(tmp(), 'tk')
+    const checkout = seedWorkspace(ws)
+    writeFileSync(join(checkout, 'a.dat'), 'older output')
+    aged(join(checkout, 'a.dat'), 9_000)
+    writeFileSync(join(checkout, 'b.dat'), 'newer output')
+    aged(join(checkout, 'b.dat'), 1_000)
+    const sizes: Record<string, number> = { [join(checkout, 'a.dat')]: 3 * GB, [join(checkout, 'b.dat')]: 2.5 * GB }
+    const took = await clearTicketScratch(ws, 4 * GB, async path => sizes[path] ?? 0)
+    expect(took.bytes).toBe(3 * GB)
+    expect(took.removed).toEqual(['repo/a.dat'])
+    expect(existsSync(join(checkout, 'a.dat'))).toBe(false)
+    expect(existsSync(join(checkout, 'b.dat')), 'the newest output is the one a worker reads again').toBe(true)
+    expect(commits(checkout)).toHaveLength(1)
+  })
+
+  it('a workspace under the cap produces no sweep: nothing measured over, nothing removed, nothing said', async () => {
+    const ws = join(tmp(), 'tk')
+    const checkout = seedWorkspace(ws)
+    putScratch(ws, 'one', 1_000)
+    putVenv(checkout, 2_000)
+    const sizes: Record<string, number> = {
+      [join(ws, WORKER_TMP)]: 1 * GB, [join(ws, WORKER_TMP, 'one')]: 1 * GB, [join(checkout, '.venv')]: 2 * GB,
+    }
+    expect(await clearTicketScratch(ws, 4 * GB, async path => sizes[path] ?? 0)).toEqual({ removed: [], bytes: 0 })
+    expect(existsSync(join(ws, WORKER_TMP, 'one'))).toBe(true)
+    expect(existsSync(join(checkout, '.venv'))).toBe(true)
+  })
+
+  it('a missing workspace, a zero cap, and a git that cannot answer are all no-ops, never an error', async () => {
+    const root = tmp()
+    expect(await clearTicketScratch(join(root, 'never-created'), 4 * GB, async () => 9 * GB)).toEqual({ removed: [], bytes: 0 })
+    const ws = join(root, 'tk')
+    const checkout = seedWorkspace(ws)
+    putScratch(ws, 'one', 1_000)
+    const big = async () => 9 * GB
+    expect((await clearTicketScratch(ws, 0, big)).bytes, 'a zero cap switches the sweep off').toBe(0)
+    expect(existsSync(join(ws, WORKER_TMP, 'one'))).toBe(true)
+    expect(commits(checkout)).toHaveLength(1)
+  })
+})
+
+describe('the sweep a ready report triggers (agent-inbox#2132)', () => {
+  // The ask's own numbers, through the real router: 5 GB of scratch over a 4 GB cap, judged at report time.
+  const settle = () => new Promise<void>(resolve => setTimeout(resolve, 15))
+  const until = async (ok: () => boolean, ms = 8000) => {
+    for (const end = Date.now() + ms; !ok() && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  const liveRouters: Array<{ stop(): void }> = []
+  afterEach(() => { for (const r of liveRouters.splice(0)) r.stop() })
+
+  interface Spy { prompts: string[]; report?: (args: Record<string, unknown>) => unknown }
+  function reportFixture(scratchCapGb: number, sizes: Record<string, number>) {
+    const dir = tmp()
+    const feed: { issues: IssueState[]; comments: IssueComment[]; posts: Array<{ issue: number; body: string }> }
+      = { issues: [], comments: [], posts: [] }
+    const api: GithubApi = {
+      issues: async () => [...feed.issues],
+      issueState: async () => 'open',
+      comments: async () => [...feed.comments],
+      postComment: async (issue, body) => { feed.posts.push({ issue, body }) },
+      closeIssue: async () => {},
+      createIssue: async () => 999,
+    }
+    const config: RouterConfig = {
+      dataDir: dir, worktreeRoot: join(dir, 'work'), self: 'pi-superagent', githubRepo: 'o/r', prepare: 'true',
+      bots: new Set(), tickMs: 5, minFreeGb: 0, maxConcurrent: 1, scratchCapGb,
+    }
+    const workers: Spy[] = []
+    const judge: Spy = { prompts: [] }
+    const sdk: SdkSurface = {
+      createAgentSession: async (options) => {
+        const tool = (options.customTools as RegisteredTool[])[0]!
+        if (tool.name === 'ticket_decide') {
+          judge.report = args => tool.execute('judge-1', args as never)
+          return { session: { sessionId: 'judge', prompt: async (t: string) => { judge.prompts.push(t) },
+            subscribe: () => () => {}, abort: () => {}, dispose: () => {} } }
+        }
+        const spy: Spy = { prompts: [], report: args => tool.execute('call-1', args as never) }
+        workers.push(spy)
+        return { session: { sessionId: `w${workers.length}`, prompt: async (t: string) => { spy.prompts.push(t) },
+          subscribe: () => () => {}, abort: () => {}, dispose: () => {} } }
+      },
+      SessionManager: { inMemory: () => ({}) },
+      DefaultResourceLoader: class { async reload() {} },
+      getAgentDir: () => dir,
+    }
+    const pi: FakePi = { tools: new Map(), registerTool: t => { pi.tools.set(t.name, t) }, sendUserMessage: () => {}, on: () => () => {} }
+    const running = createRouterExtension(pi, {
+      config, sdk, githubApi: api, now: () => new Date().toISOString(),
+      scopesWork: () => false, capWorkerGroup: () => true, sizeOf: async path => sizes[path] ?? 4096,
+    })
+    liveRouters.push(running)
+    const accept = () => {
+      const evalId = /Assess eval (\S+)/.exec(judge.prompts.at(-1) ?? '')?.[1]
+      if (!evalId) return false
+      judge.report!({ evalId, kind: 'accept', reason: 'the operator asked', title: 'Ship it', scope: 'the named change', acknowledgement: 'on it' })
+      return true
+    }
+    const ticketId = (n: string) => {
+      const store = new SqliteRepositories(join(dir, 'tickets.db'))
+      try { return store.tickets.open().find(t => t.channels.some(c => c.thread === `#${n}`))?.id }
+      finally { store.close() }
+    }
+    return { dir, feed, api, config, workers, running, accept, ticketId,
+      addComment: (n: string, author: string, body: string, at = '2026-12-20T09:00:00Z') => {
+        if (!feed.issues.some(i => String(i.issue) === n)) feed.issues.push({
+          issue: Number(n), title: 'DO: the thing', author: 'pi-superagent', association: 'OWNER',
+          createdAt: '2026-12-19T09:00:00Z', updatedAt: at })
+        feed.comments.push({ issue: Number(n), author, association: 'OWNER', at, body })
+      },
+      receipts: (n: string) => feed.posts.filter(p => String(p.issue) === n).map(p => p.body).join('\n'),
+      trail: () => readFileSync(join(dir, 'engine.log'), 'utf8'),
+    }
+  }
+
+  async function workerOn(f: ReturnType<typeof reportFixture>, issue: string, seed: (ws: string) => void) {
+    f.addComment(issue, 'octocat', 'the only ask')
+    await f.running.tick()
+    await settle()
+    expect(f.accept()).toBe(true)
+    await until(() => f.workers.length === 1)
+    const ws = join(f.config.worktreeRoot, f.ticketId(issue)!)
+    seed(ws)
+    return ws
+  }
+
+  it('a ready report over the cap logs scratch.capped, frees the overage, states the GB, and keeps the work', async () => {
+    const sizes: Record<string, number> = {}
+    const f = reportFixture(4, sizes)
+    const ws = await workerOn(f, '111', dir => {
+      const origin = mkdtempSync(join(tmpdir(), 'sa-report-origin-'))
+      dirs.push(origin)
+      git(origin, 'init', '-q', '--bare', '.')
+      mkdirSync(dir, { recursive: true })
+      spawnSync('git', ['clone', '-q', origin, join(dir, 'repo')], { encoding: 'utf8' })
+      writeFileSync(join(dir, 'repo', 'f'), 'tracked work\n')
+      git(join(dir, 'repo'), 'add', '-A')
+      git(join(dir, 'repo'), 'commit', '-q', '-m', 'work')
+      mkdirSync(join(dir, WORKER_TMP), { recursive: true })
+      writeFileSync(join(dir, WORKER_TMP, '.gitignore'), '*\n')
+      writeFileSync(join(dir, WORKER_TMP, 'old'), 'old bytes')
+      writeFileSync(join(dir, WORKER_TMP, 'new'), 'new bytes')
+      mkdirSync(join(dir, 'repo', '.venv'), { recursive: true })
+      writeFileSync(join(dir, 'repo', '.venv', 'python'), 'env')
+    })
+    // 5 GB of `.tmp`/`.venv` over the fixture's 4 GB cap, read as the sweep reads the workspace.
+    Object.assign(sizes, {
+      [join(ws, WORKER_TMP)]: 3 * GB, [join(ws, WORKER_TMP, 'old')]: 2 * GB,
+      [join(ws, WORKER_TMP, 'new')]: 1 * GB, [join(ws, 'repo', '.venv')]: 1.5 * GB,
+    })
+    await f.workers[0]!.report!({ state: 'ready', summary: 'the change is in review' })
+    await until(() => f.receipts('111').includes('Scratch cleared'))
+    const receipt = f.receipts('111')
+    expect(receipt).toContain('Scratch cleared')
+    expect(receipt, 'the receipt states the freed GB, the number a person reads').toMatch(/2 GB/)
+    expect(f.trail()).toMatch(/scratch\.capped/)
+    expect(existsSync(join(ws, WORKER_TMP, 'old')), 'the overage is freed at report time').toBe(false)
+    expect(existsSync(join(ws, WORKER_TMP, 'new')), 'the scratch that fits the cap stays').toBe(true)
+    expect(existsSync(join(ws, 'repo', '.venv'))).toBe(true)
+    expect(readFileSync(join(ws, 'repo', 'f'), 'utf8')).toBe('tracked work\n')
+    expect(spawnSync('git', ['-C', join(ws, 'repo'), 'log', '--oneline'], { encoding: 'utf8' }).stdout.trim().split('\n')).toHaveLength(1)
+  }, 30_000)
+
+  it('a ready report on a clean workspace produces no sweep and the receipt says nothing about scratch', async () => {
+    const sizes: Record<string, number> = {}
+    const f = reportFixture(4, sizes)
+    const ws = await workerOn(f, '222', dir => {
+      mkdirSync(join(dir, WORKER_TMP), { recursive: true })
+      writeFileSync(join(dir, WORKER_TMP, '.gitignore'), '*\n')
+      writeFileSync(join(dir, WORKER_TMP, 'one'), 'small scratch')
+      mkdirSync(join(dir, 'repo', '.venv'), { recursive: true })
+      writeFileSync(join(dir, 'repo', '.venv', 'python'), 'env')
+    })
+    Object.assign(sizes, { [join(ws, WORKER_TMP)]: 1 * GB, [join(ws, WORKER_TMP, 'one')]: 1 * GB, [join(ws, 'repo', '.venv')]: 2 * GB })
+    await f.workers[0]!.report!({ state: 'ready', summary: 'shipped, nothing left behind' })
+    await until(() => f.receipts('222').includes('Ready:'))
+    expect(f.receipts('222'), 'no overage, no sweep, no scratch line').not.toContain('Scratch cleared')
+    expect(f.trail(), 'a clean dir logs no scratch.capped').not.toMatch(/scratch\.capped/)
+    expect(existsSync(join(ws, WORKER_TMP, 'one'))).toBe(true)
+    expect(existsSync(join(ws, 'repo', '.venv'))).toBe(true)
+  }, 30_000)
+})
+
+interface FakePi extends PiLike { tools: Map<string, RegisteredTool> }
 
 const reading = (entries: Record<string, readonly [bytes: number, free: number]>): Map<string, FolderSample> =>
   new Map(Object.entries(entries).map(([job, [bytes, free]]) => [job, { bytes, free }]))
