@@ -43,7 +43,7 @@ import { workerRole } from './worker-role.ts'
 import { createPanelServer } from './server.ts'
 import { checkoutRepository, guardExtension, prepareWorkspace, setupProblems } from './workspace.ts'
 import { briefFor, ghAccounts, loadSdk, paidBrief, policyOf, pullBrief, pushCredentialBrief, scopeOf, type RouterConfig, type SdkSurface } from './router.ts'
-import { parsePaidModelLabel, parsePaidModelLabels, type PaidGrant } from './delegation.ts'
+import { parsePaidModelLabel, parsePaidModelLabels, readSpendEnvelope, spendCapOf, type PaidGrant } from './delegation.ts'
 import { mintBrief, mintPaidGrant, paidLaneEnv, readPaidSeat, type Mint } from './paid-mint.ts'
 import { paidPolicy, type Grant } from './paid-lane.ts'
 import { ghPushProbe, namedRepos, parseTokenMap, preflightRefusal, pushAccessCache, selectTokenFile, selectWorkCredential, type PullMode, type PushAccess, type WorkCredential } from './push-access.ts'
@@ -1988,7 +1988,10 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       const { session } = await sdk.createAgentSession({
         cwd: workspace.dir,
         sessionManager: sdk.SessionManager.inMemory(workspace.dir),
-        customTools: [reportTool(report), chainRebaseLockTool(stack, {
+        customTools: [reportTool(report, {
+          // agent-inbox#2079: the spend gate reads the deployment's own envelope — this dir's paid ledger and the configured cap.
+          spendEnvelope: () => readSpendEnvelope(cfg.dataDir, spendCapOf(cfg.paidModelLimitUsd), new Date().toISOString()),
+        }), chainRebaseLockTool(stack, {
           thread: channel?.thread ?? ticket.id,
           holder: `the worker on ${channel?.thread ?? ticket.id}`,
           ...(cfg.githubRepo ? { repo: cfg.githubRepo } : {}),

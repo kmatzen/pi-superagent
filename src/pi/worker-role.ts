@@ -13,7 +13,7 @@ import {
 } from './merge-evidence.ts'
 import { openRebaseLocks } from './stack.ts'
 import { guardExtension, type ToolCallPolicy } from './workspace.ts'
-import { parsePaidModelLabels } from './delegation.ts'
+import { parsePaidModelLabels, readSpendEnvelope, spendCapOf } from './delegation.ts'
 import { declaredChildShape, declaredCostUsd, paidGuard } from './paid-lane.ts'
 import { COST_FIELD } from './delegation.ts'
 import { NOT_ENGLISH, nonEnglish, publishedText } from './english.ts'
@@ -155,6 +155,11 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   }, {
     // agent-inbox#2037: herdr-workers names the scope by this dir's basename, and this pi is the tree's root: the gate reads what this run started, not what the box holds.
     liveChild: () => liveChildOfWorker(basename(dir), process.pid, READY_GRACE_SECONDS),
+    // agent-inbox#2079: the envelope is the paid guard's own source — the state dir's ledger and the launch env's cap.
+    ...(env.PI_SUPERAGENT_STATE?.trim() ? {
+      spendEnvelope: () => readSpendEnvelope(env.PI_SUPERAGENT_STATE!.trim(),
+        spendCapOf(Number(env.PI_SUPERAGENT_PAID_MODEL_LIMIT_USD) || undefined), new Date().toISOString()),
+    } : {}),
   }))
   pi.on('tool_call', (event?: unknown) => {
     if (!handedOver || (event as { toolName?: string }).toolName === 'ticket_report') return

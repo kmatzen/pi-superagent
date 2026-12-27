@@ -118,6 +118,20 @@ export function fleetSpendUsd(events: readonly PaidEvent[], at: string, windowHo
   return events.filter(e => Date.parse(e.at) >= from).reduce((sum, e) => sum + e.authorizedUsd, 0)
 }
 
+/** What the deployment can still spend on delegated paid work. `enabled: false` means the envelope cannot be
+ *  measured (the paid ledger is unreadable), which is never a licence to spend without asking. */
+export interface SpendEnvelope {
+  enabled: boolean
+  remainingUSD: number
+}
+
+/** Envelope for the spend ruling (agent-inbox#2079): same source `checkFleetSpend` charges against, so guard and gate can never disagree. */
+export function readSpendEnvelope(stateDir: string, capUsd: number, at: string, windowHours = 24): SpendEnvelope {
+  const ledger = readLedger(stateDir)
+  if (ledger.unreadable) return { enabled: false, remainingUSD: 0 }
+  return { enabled: true, remainingUSD: capUsd - fleetSpendUsd(ledger.events, at, windowHours) }
+}
+
 export interface AuthorizeInput {
   grants: readonly PaidGrant[]
   events: readonly PaidEvent[]
