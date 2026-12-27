@@ -12,7 +12,7 @@ export const NOT_ENGLISH = 'Not sent: this text is not in English. Write every p
 
 export const nonEnglish = (text: string): boolean => (text.match(CJK) ?? []).length >= NON_ENGLISH_LIMIT
 
-const PUBLISHES = /\bgh\s+(?:pr|issue)\s+(?:create|edit|comment|review)\b|\bgh\s+api\b|\bgit\b[^|;&\n]*\b(?:commit|tag)\b/
+export const PUBLISHES = /\bgh\s+(?:pr|issue)\s+(?:create|edit|comment|review)\b|\bgh\s+api\b|\bgit\b[^|;&\n]*\b(?:commit|tag)\b/
 /** `--body-file`, `-F`/`--file` (gh, git commit) and `gh api` fields read with `@`: text that lives in a file. */
 const FROM_FILE = /(?:--body-file|--file|-F)(?:=|\s+)("[^"]+"|'[^']+'|[^\s;&|]+)|=@("[^"]+"|'[^']+'|[^\s;&|]+)/g
 const unquote = (s: string): string => s.replace(/^["']|["']$/g, '')
