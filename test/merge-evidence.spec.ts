@@ -1,5 +1,12 @@
-import { describe, expect, it } from 'vitest'
-import { CI_STATE, evidenceProblems, evidenceLines, mergeSurfaceProblems, mergeEvidenceTool, testLine, trunkChecksState, type PullEvidence } from '../src/pi/merge-evidence.ts'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterAll, describe, expect, it } from 'vitest'
+import {
+  CI_STATE, evidenceProblems, evidenceLines, mergeSurfaceProblems, mergeEvidenceTool, namedCommentNumbers,
+  reviewCoverageProblems, testLine, trunkChecksState, type LatestHumanReview, type PullEvidence,
+} from '../src/pi/merge-evidence.ts'
+import { workerRole, type WorkerPi } from '../src/pi/worker-role.ts'
 
 /** A pull request as GitHub answers for it, with every field a read. */
 const pr = (over: Partial<PullEvidence> = {}): PullEvidence => ({
@@ -127,5 +134,142 @@ describe('the merge surface a ready report has to cite', () => {
     expect(await trunkChecksState('o/r', trunk([])), 'an empty history says nothing about a build').toBe('unknown')
     expect(await trunkChecksState('o/r', async () => { throw new Error('gh: HTTP 404') })).toBe('unknown')
     expect(await trunkChecksState('o/r', async () => null)).toBe('unknown')
+  })
+})
+
+// agent-inbox#2130: a report saying "addressed the review" used to answer a numbered review by its own word.
+describe('the review coverage a ready report has to show', () => {
+  const review = (over: Partial<LatestHumanReview> = {}): LatestHumanReview => ({
+    reviewId: 55, author: 'kmatzen', state: 'CHANGES_REQUESTED', at: '2026-12-20T10:00:00Z',
+    comments: [{ id: 901, path: 'src/a.ts', line: 10 }, { id: 902, path: 'src/b.ts', line: 20 }, { id: 903, path: 'src/c.ts', line: 30 }],
+    answered: [901], ...over,
+  })
+
+  it('names each numbered comment the report and GitHub both leave unanswered', async () => {
+    const problems = await reviewCoverageProblems(['https://github.com/o/r/pull/12'], async () => review(),
+      'answered the review: comment 1 fixed, comment 2 declined — the guard is needed')
+    expect(problems).toHaveLength(1)
+    expect(problems[0]!.missing.join('; ')).toContain('comment 3 unanswered')
+    expect(problems[0]!.missing.join('; '), 'the answered numbers are not named as problems')
+      .not.toMatch(/comment [12] unanswered/)
+  })
+
+  it('passes the report whose every number is answered — a reply on GitHub, or the number named in the report', async () => {
+    expect(await reviewCoverageProblems(['https://github.com/o/r/pull/12'], async () => review({ answered: [901, 903] }),
+      'comment 2 declined: the caller already guards it')).toEqual([])
+    expect(await reviewCoverageProblems(['https://github.com/o/r/pull/12'], async () => review({ answered: [] }),
+      '1. fixed the wake\n2. declined, guarded upstream\n3. fixed the mask')).toEqual([])
+  })
+
+  it('says so when the reviews are unreadable, because an uncounted review proves no coverage', async () => {
+    const problems = await reviewCoverageProblems(['https://github.com/o/r/pull/12'], async () => undefined, 'all answered')
+    expect(problems[0]!.missing.join(' ')).toMatch(/reviews? .*not readable/i)
+  })
+
+  it('says nothing when no human review asked anything, and skips a URL the router cannot follow', async () => {
+    const calls: string[] = []
+    const counting = async (_repo: string, n: number) => { calls.push(String(n)); return review({ comments: [], answered: [] }) }
+    expect(await reviewCoverageProblems([], counting, 'done')).toEqual([])
+    expect(await reviewCoverageProblems(['https://github.example-corp.com/o/r/pull/9'], counting, 'done')).toEqual([])
+    expect(await reviewCoverageProblems(['https://github.com/o/r/pull/12'], counting, 'done')).toEqual([])
+    expect(await reviewCoverageProblems(['https://github.com/o/r/pull/12'], async () => undefined, 'done'),
+      'a pull request with no human review has no numbers to answer — an empty read is not an unreadable one')
+      .toEqual([])
+  })
+
+  it('reads the numbers the report lists: `comment 3`, `comments 1 and 2`, `#3`, and an enumerated `2.` line', () => {
+    expect([...namedCommentNumbers('comment 1 fixed, comment 2 declined')]).toEqual([1, 2])
+    expect([...namedCommentNumbers('comments 1 and 2 are in; #3 answers the mask point')]).toEqual([1, 2, 3])
+    expect([...namedCommentNumbers('1. fixed\n2. declined\n3. fixed')]).toEqual([1, 2, 3])
+    expect([...namedCommentNumbers('the suite printed 1485 passed in 41s')], 'a count of tests is not a comment number').toEqual([])
+    expect([...namedCommentNumbers('follow issue #34 for the carrier')], '#34 is not number 3').not.toContain(3)
+  })
+})
+
+describe('the ready report a numbered review can refuse', () => {
+  const dirs: string[] = []
+  const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'merge-cov-')); dirs.push(d); return d }
+  afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }) })
+  const lines = (file: string) => existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l) as Record<string, unknown>) : []
+
+  function fakePi() {
+    const handlers = new Map<string, Array<(event?: unknown) => unknown>>()
+    const tools: Array<{ name: string; execute: (id: string, args: Record<string, unknown>) => unknown }> = []
+    const pi: WorkerPi = {
+      registerTool: tool => { tools.push(tool) },
+      on: (event, handler) => { handlers.set(event, [...(handlers.get(event) ?? []), handler]) },
+      sendUserMessage: () => undefined,
+    }
+    const emit = (event: string, payload?: unknown) => (handlers.get(event) ?? []).map(h => h(payload))
+    return { pi, tools, emit }
+  }
+
+  const ROLLED = { data: { repository: { object: { statusCheckRollup: { state: 'SUCCESS' } } } } }
+  const pullRow = {
+    number: 12, draft: false, merged: false, mergeable: true, mergeable_state: 'clean',
+    head: { sha: 'c0ffee1234567890' }, auto_merge: { merge_method: 'squash' }, user: { login: 'matzenbot_adobe', type: 'User' },
+    body: 'Fix the router wake.\n\nTest: npm test -> 1485 passed (1485)\n',
+  }
+  const humanReview = { id: 55, submitted_at: '2026-12-20T10:00:00Z', state: 'CHANGES_REQUESTED', body: 'three points', user: { login: 'kmatzen', type: 'User' } }
+  const onTheCode = [
+    { id: 901, path: 'src/a.ts', line: 10, user: { login: 'kmatzen' } },
+    { id: 902, path: 'src/b.ts', line: 20, user: { login: 'kmatzen' } },
+    { id: 903, path: 'src/c.ts', line: 30, user: { login: 'kmatzen' } },
+  ]
+
+  const coveragePane = (dir: string, replies: { id: number; in_reply_to_id: number }[]) => {
+    const f = fakePi()
+    const gh = async (args: string[]) => {
+      const joined = args.join(' ')
+      if (joined.includes('defaultBranchRef')) return JSON.stringify({ data: { repository: { defaultBranchRef: { target: { history: { nodes: [{ statusCheckRollup: null }] } } } } } })
+      if (args[1] === 'graphql') return JSON.stringify(ROLLED)
+      const path = String(args[1] ?? '')
+      if (path.startsWith('repos/o/r/pulls/12/reviews/55/comments')) return JSON.stringify(onTheCode)
+      if (path.startsWith('repos/o/r/pulls/12/reviews/')) return JSON.stringify([])
+      if (path.startsWith('repos/o/r/pulls/12/reviews')) return JSON.stringify([humanReview])
+      if (path.startsWith('repos/o/r/pulls/12/comments')) return JSON.stringify([...onTheCode, ...replies])
+      return JSON.stringify(pullRow)
+    }
+    workerRole(f.pi, {
+      PI_SUPERAGENT_ROLE: 'worker', PI_SUPERAGENT_WORKER_DIR: dir, PI_SUPERAGENT_MERGE_SURFACE: 'true',
+      PI_SUPERAGENT_HOME_REPO: 'o/r', PI_REPORT_JUDGE: 'off',
+    }, 1000, 1000, { gh })
+    return f
+  }
+
+  // The gate holds the report while GitHub is read; the verdict arrives on the next call — the judge's shape.
+  const reportGate = async (f: ReturnType<typeof fakePi>, said: string) => {
+    const call = () => f.emit('tool_call', {
+      toolName: 'ticket_report',
+      input: { state: 'ready', summary: said, pullRequests: ['https://github.com/o/r/pull/12'] },
+    })
+    let verdicts = call()
+    for (let i = 0; i < 8; i++) {
+      await new Promise(resolve => setTimeout(resolve, 0))
+      verdicts = call()
+      if (!(verdicts.filter(Boolean) as Array<{ reason: string }>).some(v => /being read from GitHub/.test(v.reason))) break
+    }
+    return verdicts
+  }
+
+  const said = 'addressed the review: comment 1 fixed, comment 2 declined — the caller guards it'
+
+  it('refuses the ready report whose newest CHANGES_REQUESTED review has a numbered comment unanswered', async () => {
+    const dir = tmp()
+    const f = coveragePane(dir, [{ id: 910, in_reply_to_id: 901 }])
+    const verdicts = await reportGate(f, said)
+    const block = verdicts.find(v => (v as { block?: boolean } | undefined)?.block) as { reason: string } | undefined
+    expect(block, 'replies on 1 and a report naming 1 and 2 do not answer 3').toBeTruthy()
+    expect(block!.reason).toContain('comment 3 unanswered')
+    expect(lines(join(dir, 'reports.jsonl')), 'nothing reaches the router over an unanswered number').toEqual([])
+  })
+
+  it('passes the same report once a reply to comment 3 lands on GitHub', async () => {
+    const dir = tmp()
+    const f = coveragePane(dir, [{ id: 910, in_reply_to_id: 901 }, { id: 911, in_reply_to_id: 903 }])
+    const verdicts = await reportGate(f, said)
+    expect(verdicts.filter(v => v), 'a reply answers the number; the merge surface reads green').toEqual([])
+    f.tools.find(t => t.name === 'ticket_report')!.execute('c1', { state: 'ready', summary: said, pullRequests: ['https://github.com/o/r/pull/12'] })
+    expect(lines(join(dir, 'reports.jsonl')).at(-1)).toMatchObject({ state: 'ready' })
   })
 })
