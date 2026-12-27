@@ -1,0 +1,36 @@
+# One health pass for the router in the default state directory: the Linux half of the job launchd/ runs on
+# macOS, the pair scripts/superagent's exit-code contract header names, and the recovery for SIGKILL — the
+# one signal no process can refuse. A box enables the plain timer first, after copying these files into
+# ~/.config/systemd/user from systemd/ in the package:
+#   systemctl --user enable --now superagent-router-watch.timer
+# A router in an extra state directory gets an instance of superagent-router-watch@.timer; this unit runs
+# the installed superagent with no --state, the default directory `superagent status` reads. No cadence
+# number lives here: the .timer beside it carries the interval, scripts/superagent quotes it, and
+# test/health-job-paths.spec.ts keeps the two equal (agent-inbox#2142).
+[Unit]
+Description=pi-superagent router health pass
+Documentation=https://github.com/kmatzen/pi-superagent
+# `Wants=`, not `Requires=`, for the reason superagent-router-watch@.service records: a box with no herdr
+# keeps running the pass, and the pass says why it did nothing.
+Wants=herdr.service
+After=herdr.service
+
+[Service]
+Type=oneshot
+# A login shell's service gets a stock PATH, so a `superagent` npm-installed in ~/.npm-global is not on it;
+# %h is this user's home, expanded by systemd.
+Environment=PATH=%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+# The remedy caps restarts at one per this window (the knob's contract and default live in scripts/superagent);
+# config.env wins over this value, so the unit states the default the scheduler runs with, it does not freeze it.
+Environment=PI_SUPERAGENT_RESTART_COOLDOWN_MIN=30
+# remedy is the exit-code contract, and its code is the job's exit code; backup (the daily database copy,
+# free on every pass after the first of the day) rides it, as in the launchd plist. The journal stamps lines.
+ExecStart=/bin/bash -lc 'superagent --respect-stop remedy; rc=$?; superagent backup; exit "$rc"'
+StandardOutput=journal
+StandardError=journal
+# One pass must not overlap the next: a `start` waits READY_WAIT (60 s) for the panel, and a second pass
+# starting the router the first is starting is the double-engine fault. That wait plus a stop's grace, so a
+# wedged pass is killed and the next one runs.
+TimeoutStartSec=180
+# The user-unit rule from superagent-router-watch@.service: the router stamps its environment into every
+# worker and owns the state directory's files, so the pass runs as that user, never as a system unit.

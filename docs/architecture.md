@@ -200,7 +200,7 @@ by default and logs the chosen port if it has to bind a free one. It checks the 
 loopback names and requires `x-superagent-request: 1` on API calls.
 
 `scripts/superagent` configures the repository, starts or stops the router and reports health.
-The macOS job in `launchd/` runs `remedy` every five minutes: it starts a router that is down, restarts one
+The macOS job in `launchd/` runs `remedy` every minute: it starts a router that is down, restarts one
 whose tick loop has stalled (the fault `start` refuses, the router being up), and respects the operator's stop
 marker and the restart cooldown.
 
