@@ -26,6 +26,8 @@ export function workerToolPolicy(env: NodeJS.ProcessEnv): ToolCallPolicy {
     blocked: (env.PI_SUPERAGENT_BLOCKED ?? '').split(',').map(s => s.trim()).filter(Boolean),
     workspace: env.PI_SUPERAGENT_WORKSPACE ?? process.cwd(),
     allowDelegation: env.PI_SUPERAGENT_ALLOW_DELEGATION === '1',
+    // The signal guard proves a `kill` against pid files this run writes here (agent-inbox#2123).
+    ...(env.PI_SUPERAGENT_WORKER_DIR ? { pidDir: join(env.PI_SUPERAGENT_WORKER_DIR, 'pids') } : {}),
   }
   const stateDir = env.PI_SUPERAGENT_STATE?.trim()
   if (env.PI_SUPERAGENT_PAID_MODEL !== '1' || !stateDir) return base

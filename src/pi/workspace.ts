@@ -1,5 +1,5 @@
 /** A workspace per ticket, a prepare command that must succeed, and blocked names that refuse on its PATH. */
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { execFile, execFileSync } from 'node:child_process'
@@ -169,6 +169,8 @@ export interface ToolCallPolicy {
   paidModel?: PaidModelPolicy
   /** Paid delegations this session has been granted; a restart re-reads the ceiling from the ledger, not here. */
   paidModelSpend?: number
+  /** Where this run's pid files live; a `kill` must show its pid in a file here (agent-inbox#2123). */
+  pidDir?: string
 }
 
 export type ToolCall = { toolName: string; args: Record<string, unknown> }
@@ -222,6 +224,53 @@ export function ticketWriteProblems(command: string): string | undefined {
     + 'your ticket_report summary; the router writes the receipt (agent-inbox#2124).'
 }
 
+/** Name sweeps signal every process whose name matches: on 2026-11-30 a worker's `pgrep -x pi` matched the live router and the fleet was down for five minutes. */
+const NAME_SWEEP = /(^|[;&|\s(`])(sudo\s+)?(pkill|killall|pgrep)\b/
+
+/** The pids a run can prove it started: every number written in a file under the pid dir the run owns. */
+const listedPids = (pidDir: string): Set<string> => {
+  const pids = new Set<string>()
+  let files: string[]
+  try { files = readdirSync(pidDir, { recursive: true }) as string[] } catch { return pids }
+  for (const file of files) {
+    try { for (const m of readFileSync(join(pidDir, file), 'utf8').matchAll(/\d+/g)) pids.add(m[0]) } catch { /* a directory lists no pid */ }
+  }
+  return pids
+}
+
+/** A signal claims ownership of a process; the only proof a run has is a pid file it wrote, so sweeps are refused and `kill` needs a pid the files name (agent-inbox#2123). */
+export function signalProblems(command: string, pidDir: string): string | undefined {
+  const ritual = `start the process with a pid file (\`cmd & echo $! > ${pidDir}/run.pid\`) and signal only the pid read back from it (\`kill $(cat ${pidDir}/run.pid)\`)`
+  if (NAME_SWEEP.test(command)) {
+    return 'pkill, pgrep and killall are refused: they signal every process whose name matches, and a worker\'s name '
+      + 'sweep killed the live router this way (2026-11-30: `pgrep -x pi`, the fleet was down for five minutes). '
+      + `Signal only a process this run started: ${ritual}.`
+  }
+  const strangers: string[] = []
+  const foreign: string[] = []
+  for (const m of command.matchAll(/(?:^|[;&|\s(`])(?:sudo\s+)?kill\s+([^\n;&|]*)/g)) {
+    const argStr = m[1] ?? ''
+    // `$(cat path)` is several shell words, so substitutions are matched in the whole argument string, not after the split.
+    for (const cat of argStr.matchAll(/\$\(\s*cat\s+([^)]+?)\s*\)/g)) {
+      if (!cat[1]!.trim().startsWith(`${pidDir}/`)) foreign.push(cat[1]!.trim())
+    }
+    const args = argStr.replace(/\$\(\s*cat\s+[^)]+?\s*\)/g, ' ').trim().split(/\s+/).filter(Boolean)
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i]!
+      // Signal options carry no pid: -9, -TERM, and -s/-n consume their value.
+      if (/^-[A-Za-z0-9]+$/.test(arg)) { if (/^-[sn]$/.test(arg)) i++; continue }
+      if (/^\d+$/.test(arg) && !listedPids(pidDir).has(arg)) strangers.push(arg)
+    }
+  }
+  if (strangers.length) {
+    return `kill ${strangers.join(', ')} is refused: ${strangers.join(', ')} ${strangers.length === 1 ? 'is' : 'are'} not listed in any pid file under ${pidDir}, so this run cannot show it started ${strangers.length === 1 ? 'that process' : 'those processes'}. Signal only a process this run started: ${ritual}.`
+  }
+  if (foreign.length) {
+    return `kill $(cat ${foreign.join(', ')}) is refused: ${foreign.join(', ')} ${foreign.length === 1 ? 'is' : 'are'} not a pid file this run wrote under ${pidDir}. Signal only a process this run started: ${ritual}.`
+  }
+  return undefined
+}
+
 export function decideToolCall(call: ToolCall, policy: ToolCallPolicy): { deny: string } | undefined {
   if (!policy.allowDelegation && DELEGATION_TOOLS.includes(call.toolName)) {
     return { deny: `${call.toolName} is closed to a ticket worker: work outside this session has no mandate, no workspace bound, and no report` }
@@ -269,7 +318,9 @@ export function decideToolCall(call: ToolCall, policy: ToolCallPolicy): { deny: 
     const bundle = bundleWrite(command)
     if (bundle) return { deny: bundle }
     const ticketWrite = ticketWriteProblems(command)
-    return ticketWrite ? { deny: ticketWrite } : undefined
+    if (ticketWrite) return { deny: ticketWrite }
+    const signal = signalProblems(command, policy.pidDir ?? join(policy.workspace, 'pids'))
+    return signal ? { deny: signal } : undefined
   }
   if (call.toolName === 'edit' || call.toolName === 'write') {
     const path = String(call.args.path ?? '')
