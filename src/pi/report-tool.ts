@@ -1,6 +1,9 @@
 import { parsePull } from './pulls.ts'
 import { REPORT_EXAMPLES, REPORT_WRITING } from './voice.ts'
 import { ageOf, type LiveChildProbe } from './worker-stall.ts'
+import type { SpendEnvelope } from './delegation.ts'
+
+export type { SpendEnvelope }
 
 export interface ReportTool {
   name: string
@@ -36,9 +39,24 @@ export type Reporter = (state: string, summary: string, question?: string | null
 export const WAKE_MIN = 5
 export const WAKE_MAX = 360
 
+/** The spend autonomy ruling (agent-inbox#2079): under this ceiling, inside the deployment envelope, a spend ask
+ *  is a rails defect, so the ask path refuses it. The ceiling is under, not at: a report of exactly 100 asks. */
+export const SPEND_CEILING_USD = 100
+
+/** The classes an ask may declare. Only `spend` is delegable; every other category is an approval class the
+ *  ruling preserved, and stays an ask at any size. Classification reads these fields, never the report's tone. */
+export const REPORT_CATEGORIES = ['spend', 'environment', 'credential', 'route', 'provider', 'outbound', 'seal-rewrite'] as const
+
+/** The tool's word for the ask (`blocked`) and the board's word for it (`needs_decision`): the gate guards both. */
+const ASK_STATES = new Set(['blocked', 'needs_decision'])
+
+const usd = (n: number): string => `$${n.toFixed(2)}`
+
 export interface ReportToolDeps {
   /** The assignment's process tree read at report time. The worker role wires its own scope; a process hosting no worker leaves it out. */
   liveChild?: LiveChildProbe
+  /** The deployment's remaining spend room, read at report time from the ledger and cap the paid guard uses. Unwired means no proof of delegation, so no ask is refused. */
+  spendEnvelope?: () => SpendEnvelope
 }
 
 const NOT_RECORDED = 'not recorded: this ticket has no running worker, so nothing was written to it and no reply was posted. '
@@ -82,11 +100,13 @@ export function reportTool(report: Reporter, deps: ReportToolDeps = {}): ReportT
         pullRequests: { type: 'array', items: { type: 'string' } },
         wakeInMinutes: { type: 'number' }, notes: { type: 'string' },
         branch: { type: 'string' },
+        spendEstimateUSD: { type: 'number', description: 'For an ask: the campaign money the action would spend. Under the delegated ceiling and inside the deployment envelope, the ask is refused — decide, buy, report.' },
+        category: { type: 'string', enum: [...REPORT_CATEGORIES], description: 'For an ask: what class of action it is. Only `spend` is delegable; every other category keeps its approval requirement at any size.' },
       },
       required: ['state', 'summary'],
     },
     execute: (_id, args) => {
-      const a = args as unknown as { state: string; summary: string; question?: string; pullRequests?: unknown; wakeInMinutes?: unknown; notes?: unknown; branch?: unknown }
+      const a = args as unknown as { state: string; summary: string; question?: string; pullRequests?: unknown; wakeInMinutes?: unknown; notes?: unknown; branch?: unknown; spendEstimateUSD?: unknown; category?: string }
       const pulls = Array.isArray(a.pullRequests) ? a.pullRequests.filter((p): p is string => typeof p === 'string') : []
       const unreadable = pulls.filter(url => !parsePull(url))
       if (unreadable.length) {
@@ -125,6 +145,20 @@ export function reportTool(report: Reporter, deps: ReportToolDeps = {}): ReportT
       if (wake !== undefined && (wake < WAKE_MIN || wake > WAKE_MAX)) return refuse(`wakeInMinutes must be ${WAKE_MIN}-${WAKE_MAX}.`)
       if (wake !== undefined && a.state !== 'waiting' && a.state !== 'blocked') {
         return refuse('only a waiting or blocked report schedules a wake-up: if something you started still runs, report waiting.')
+      }
+      // agent-inbox#2079: "under US$100 of campaign money: decide, buy, report" lived in AGENTS.md prose, and prose
+      // on the ask path is a wish — workers filed decision requests for spends the operator had already delegated
+      // ("why did i have to ask for it?", at $0 of $100 spent). The gate reads the report's structured fields, never
+      // its tone, and the envelope is the paid guard's own source; no envelope wired means no proof of delegation.
+      const est = typeof a.spendEstimateUSD === 'number' && Number.isFinite(a.spendEstimateUSD) ? a.spendEstimateUSD : undefined
+      if (ASK_STATES.has(a.state) && a.category === 'spend' && est !== undefined) {
+        const envelope = deps.spendEnvelope?.()
+        if (envelope?.enabled && est <= envelope.remainingUSD && est < SPEND_CEILING_USD) {
+          return refuse(`spend ask refused: ${usd(est)} is inside the envelope the operator delegated — inside envelope: decide, buy, report. `
+            + `The delegated ceiling is ${usd(SPEND_CEILING_USD)} and ${usd(envelope.remainingUSD)} remains of this deployment's cap, so the ask is the rails defect the ruling names. `
+            + 'Buy it, and report what you spent, with its ceiling, in the summary. '
+            + 'Asking stays correct above the ceiling, above the remaining envelope, and for every non-spend category (environment, credential, route, provider, outbound, seal-rewrite).')
+        }
       }
       const notes = typeof a.notes === 'string' && a.notes.trim() ? a.notes.trim().slice(0, 8000) : undefined
       const branch = typeof a.branch === 'string' && a.branch.trim() ? a.branch.trim().slice(0, 200) : undefined
