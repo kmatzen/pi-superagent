@@ -5,7 +5,8 @@ import { contractGates as intakeContractGates } from './intake-contract.ts'
 import {appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync} from 'node:fs'
 import { basename, join } from 'node:path'
 import { reportTool, type AsyncReportTool } from './report-tool.ts'
-import { liveChildOfWorker, READY_GRACE_SECONDS } from './worker-stall.ts'
+import { ageOf, liveChildOfWorker, READY_GRACE_SECONDS } from './worker-stall.ts'
+import { liveRunChild, type RunChild } from './worker-children.ts'
 import { chainRebaseLockTool } from './stack-tool.ts'
 import {
   checksState, mergeEvidenceTool, mergeSurfaceProblems, reviewCoverageProblems, MERGE_SURFACE_READING,
@@ -127,6 +128,8 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   judge?: (draft: { state: string; summary: string; question?: string | null }) => Promise<JudgeVerdict>
   /** GitHub as this role speaks it. A test names one that answers from a canned page; production leaves the shell's. */
   gh?: (args: string[], stdin?: string) => Promise<string>
+  /** The run's live-children read for the tree gate. A test names one over a child of its own; production reads the session scope. */
+  runChild?: () => RunChild | undefined
 } = {}): boolean {
   const dir = env.PI_SUPERAGENT_WORKER_DIR
   if (env.PI_SUPERAGENT_ROLE !== 'worker' || !dir) return false
@@ -187,6 +190,19 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     if (typeof call.input?.wakeInMinutes === 'number') return
     const held = heldClaims()
     if (held.length) return { block: true, reason: unwatched(held) }
+  })
+  // The tree counterpart of the claims gate (agent-inbox#2136): the ledger never sees the processes the run left alive, so the brief's rule is code from here.
+  const liveRun = deps.runChild ?? (() => liveRunChild(basename(dir), process.pid, READY_GRACE_SECONDS))
+  const unwatchedTree = (child: RunChild): string => `Not reported: pid ${child.pid} (\`${child.command}\`, ${ageOf(child.ageSeconds)} old) `
+    + 'is a process this run started and it is still alive, and a hand-over report frees the slot while it keeps running. '
+    + 'Stop it first, then report; if the work it is doing belongs to the ticket, report waiting (or blocked) with '
+    + 'wakeInMinutes for when a fresh worker should check on it.'
+  pi.on('tool_call', (event?: unknown) => {
+    const call = event as { toolName?: string; input?: Record<string, unknown> }
+    if (call.toolName !== 'ticket_report' || !HANDS_OVER.includes(String(call.input?.state))) return
+    if (typeof call.input?.wakeInMinutes === 'number') return
+    const child = liveRun()
+    if (child) return { block: true, reason: unwatchedTree(child) }
   })
   // The merge surface (agent-inbox#1430). The fleet's merge order ends with `arm auto-merge and PROVE the
   // arming`, and a `ready` report on a ticket whose work merges is where that claim becomes a board fact. It

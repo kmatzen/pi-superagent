@@ -1,8 +1,11 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { once } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join, basename } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { AFTER_HANDOVER, PERSON_FILE, SILENT_FINISH, SILENT_NUDGE_FILE, workerRole, type WorkerPi } from '../src/pi/worker-role.ts'
+import { AFTER_HANDOVER, PERSON_FILE, SILENT_FINISH, SILENT_NUDGE_FILE, START_GRACE_MS, workerRole, type WorkerPi } from '../src/pi/worker-role.ts'
+import { liveRunChildren, type RunChild } from '../src/pi/worker-children.ts'
 import { NOT_ENGLISH } from '../src/pi/english.ts'
 
 const dirs: string[] = []
@@ -205,6 +208,53 @@ describe('the worker role', () => {
     expect(lines(join(dir, 'reports.jsonl'))).toMatchObject([{ state: 'waiting', wakeInMinutes: 60, notes: 'check the dose curve' }])
     writeFileSync(ledger, JSON.stringify({ entries: [claim(basename(dir), '2000-01-01')] }))
     expect(verdict('ticket_report', { state: 'ready', summary: 'shipped' }), 'an expired claim holds nothing').toBeUndefined()
+  })
+
+  it('refuses a hand-over report while a process this run started is alive, and records it once the child exits', () => {
+    // Operator, 2026-11-12: a worker reported ready with run 31 training; the ledger gate saw no entry, so the tree is the second witness (agent-inbox#2136).
+    const dir = tmp()
+    let child: RunChild | undefined = { pid: 4242, comm: 'python', command: 'python train.py …', ageSeconds: 600 }
+    const f = fakePi()
+    workerRole(f.pi, { PI_SUPERAGENT_ROLE: 'worker', PI_SUPERAGENT_WORKER_DIR: dir, PI_SUPERAGENT_WORKSPACE: '/w' },
+      1000, START_GRACE_MS, { runChild: () => child })
+    const verdict = (input: Record<string, unknown>) => f.emit('tool_call', { toolName: 'ticket_report', input }).find(v => v)
+    const refused = verdict({ state: 'ready', summary: 'shipped' }) as { block?: boolean; reason?: string }
+    expect(refused, 'ready with a live child of the run').toMatchObject({ block: true })
+    expect(refused.reason, 'the refusal names the child command').toContain('python train.py')
+    expect(refused.reason, 'the refusal names the pid').toContain('4242')
+    expect(refused.reason, 'the refusal points at the watched hand-over').toContain('wakeInMinutes')
+    expect(verdict({ state: 'blocked', summary: 'needs a person' }), 'an ask hands over too').toMatchObject({ block: true })
+    expect(verdict({ state: 'waiting', summary: 'training runs', wakeInMinutes: 60 }), 'a wake-up keeps the watch').toBeUndefined()
+    expect(verdict({ state: 'failed', summary: 'the run died' }), 'a failure hands nothing over').toBeUndefined()
+    expect(lines(join(dir, 'reports.jsonl')), 'the refused reports filed nothing').toEqual([])
+    child = undefined
+    expect(verdict({ state: 'ready', summary: 'shipped' }), 'the same report passes once the child is gone').toBeUndefined()
+    f.tools.find(t => t.name === 'ticket_report')!.execute('c1', { state: 'ready', summary: 'shipped' })
+    expect(lines(join(dir, 'reports.jsonl'))).toMatchObject([{ state: 'ready', summary: 'shipped' }])
+  })
+
+  it('the tree read names a live child started during the run and drops it once it exits', async () => {
+    // Real children on a real /proc, the seam worker-stall's networkChildrenOf uses (agent-inbox#2136).
+    const dir = tmp()
+    const child = spawn('sleep', ['30'], { stdio: 'ignore' })
+    // The run's pi session is the tree's shell, never one of its children: a binary named pi, like the worker's own.
+    const piCopy = join(dir, 'pi')
+    copyFileSync('/bin/sleep', piCopy)
+    const piChild = spawn(piCopy, ['30'], { stdio: 'ignore' })
+    try {
+      await until(() => existsSync(join('/proc', String(child.pid), 'stat')) && existsSync(join('/proc', String(piChild.pid), 'stat')))
+      const pids = [child.pid!, piChild.pid!, process.pid]
+      const hits = liveRunChildren(pids, process.pid, 0)
+      expect(hits.find(h => h.pid === child.pid), 'the sleep started during the run is named').toMatchObject({ comm: 'sleep', command: 'sleep 30' })
+      expect(hits.find(h => h.pid === piChild.pid), 'pi/herdr is the shell, not a child').toBeUndefined()
+      expect(hits.find(h => h.pid === process.pid), 'the reporting session is not its own child').toBeUndefined()
+      child.kill(); piChild.kill()
+      await Promise.all([once(child, 'exit'), once(piChild, 'exit')])
+      expect(liveRunChildren(pids, process.pid, 0), 'after the child exits the tree is clean').toEqual([])
+    } finally {
+      child.kill(); piChild.kill()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('refuses a pull request or commit that would close a board issue on merge, and lets a plain reference through', () => {
