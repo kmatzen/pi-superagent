@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { FreshnessGate, pullSnapshot, watched } from '../src/pi/freshness.ts'
 import { REPLY_MARKER, type IssueComment, type PositionStore } from '../src/pi/source-github.ts'
@@ -67,6 +68,18 @@ function stored(fp: string, state: PullState | undefined, comments: IssueComment
 }
 
 const UNTOUCHED = 'kmatzen/widget#307:open/22f2b15/0/2026-11-09T09:00:00.000Z#none'
+
+function callSpans(src: string, call: string): Array<[number, number]> {
+  const spans: Array<[number, number]> = []
+  for (let at = src.indexOf(call); at >= 0; at = src.indexOf(call, at + call.length)) {
+    let depth = 0
+    for (let i = at + call.length - 1; i < src.length; i++) {
+      if (src[i] === '(') depth += 1
+      else if (src[i] === ')' && --depth === 0) { spans.push([at, i]); break }
+    }
+  }
+  return spans
+}
 
 describe('FreshnessGate', () => {
   it('watches only a settled ticket that is waiting on a pull request it opened, and its ask', () => {
@@ -207,15 +220,37 @@ describe('FreshnessGate', () => {
   it('news the router was told about is a dispatch, not a withheld pass', async () => {
     const g = stored(UNTOUCHED, pullState())
     expect(await g.stale(settled()), 'the untouched pull request and ask are the state it reported').toBe(true)
-    g.disturb('t1')
+    const recruited: string[] = []
+    g.gate(settled(), () => { recruited.push('checks settled') })
+    expect(recruited, 'the wrapper recruits the worker it cleared for').toEqual(['checks settled'])
     expect(await g.stale(settled()), 'a checks event is news the gate cannot read off the pull request').toBe(false)
     expect(await g.stale(settled()), 'the news is the new baseline, so the next repeat is withheld').toBe(true)
   })
 
   it('news on a ticket the gate has never read costs a dispatch, not the withheld one', async () => {
     const { g } = gate(api(pullState(), []))
-    g.disturb('t1')
+    let dispatched = 0
+    g.gate(settled(), () => { dispatched += 1 })
+    expect(dispatched).toBe(1)
     expect(await g.stale(settled())).toBe(false)
+  })
+
+  it('a lane cannot dispatch around the clear: the router recruits only inside gate() (#2033)', () => {
+    // The predicate agent-inbox#2033 asked for: a lane whose news the gate cannot read (checks, an appointment, a
+    // stack merge, the judge's resume) dispatches inside the call that clears, so a lane that forgets fails here.
+    const extension = readFileSync(new URL('../src/pi/extension.ts', import.meta.url), 'utf8')
+    const freshness = readFileSync(new URL('../src/pi/freshness.ts', import.meta.url), 'utf8')
+    const inside = callSpans(extension, '.gate(')
+    const wakeDispatches = [...extension.matchAll(/id: `wake:/g)]
+      .map(m => extension.lastIndexOf('engine.receive(', m.index))
+      .filter(at => at >= 0 && !inside.some(([start, end]) => at > start && at < end))
+    expect(wakeDispatches, 'every wake lane dispatches inside gate(), so the clear cannot be skipped').toEqual([])
+    const resume = extension.indexOf('Judge reevaluation resumed this parked ticket')
+    const retry = extension.indexOf('engine.retryTicket(owner.id)', resume)
+    expect(inside.some(([start, end]) => retry > start && retry < end), 'the judge\'s resume clears the baseline too').toBe(true)
+    expect([...extension.matchAll(/\.disturb\(/g)], 'a lane cannot clear the baseline by hand').toHaveLength(0)
+    expect(freshness, 'the clear is a private method, not an exported entry point').toMatch(/private disturb\(/)
+    expect(freshness).not.toMatch(/export (const|function|class)\s+\w*disturb/)
   })
   it('an answer that lands inside the memo window starts the worker on the pass it lands in', async () => {
     const positions = store()
