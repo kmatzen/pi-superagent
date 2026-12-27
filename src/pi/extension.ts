@@ -1947,6 +1947,8 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
             ...(token && tokenFile ? { PI_SUPERAGENT_WORKER_TOKEN_FILE: tokenFile } : {}),
             ...(cfg.blockedCommands?.length ? { PI_SUPERAGENT_BLOCKED: cfg.blockedCommands.join(',') } : {}),
             ...(cfg.allowDelegation ? { PI_SUPERAGENT_ALLOW_DELEGATION: '1' } : {}),
+            // The fan-out guard caps parallel jobs at this worker's own CPU share, the same number limitsBrief prints (agent-inbox#2133).
+            ...(limits ? { PI_SUPERAGENT_WORKER_CPU_PERCENT: String(limits.cpuPercent) } : {}),
             ...(paidLabels.length && cfg.allowDelegation ? {
               PI_SUPERAGENT_PAID_MODEL: '1',
               PI_SUPERAGENT_PAID_MODEL_GRANTS: paidLabels.join(','),

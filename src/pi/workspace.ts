@@ -171,6 +171,8 @@ export interface ToolCallPolicy {
   paidModelSpend?: number
   /** Where this run's pid files live; a `kill` must show its pid in a file here (agent-inbox#2123). */
   pidDir?: string
+  /** The launch's CPU share in percent (WorkerLimits.cpuPercent); ceil(percent/100) caps parallel fan-out (agent-inbox#2133). */
+  cpuPercent?: number
 }
 
 export type ToolCall = { toolName: string; args: Record<string, unknown> }
@@ -238,6 +240,47 @@ export function longWait(command: string, depth = 0): string | undefined {
   for (const payload of payloads) {
     const verdict = longWait(payload, depth + 1)
     if (verdict) return verdict
+  }
+  return undefined
+}
+
+/** An unbounded fan-out is what the shared box cannot absorb: `make -j` starts a compiler per core, the CPU
+ *  quota throttles the router's tick and every sibling worker, and the throttle hides the cause, so the worker
+ *  just repeats it (agent-inbox#2133). Refuse every unbounded shape (`-j`, `-j$(nproc)`, `-j0`, `-n auto`,
+ *  `-P 0`, `--parallel(auto)`), and a numeric fan-out past ceil(cpuPercent/100) — the same cores limitsBrief prints. */
+export function parallelFanout(command: string, cores?: number): string | undefined {
+  const cap = cores && cores > 0 ? Math.ceil(cores) : undefined
+  // An unbounded shape (no number, a shell expansion, a 0 that means every core) is refused on any budget; a numeric one only past the cap.
+  const judge = (shape: string, flag: string, token: string | undefined): string | undefined => {
+    const numeric = token !== undefined && /^\d+$/.test(token) ? Number(token) : undefined
+    if (numeric === undefined || numeric === 0) {
+      return `\`${shape}\` fans out to every core: this machine is shared and an unbounded build starves the router `
+        + (cap ? `and its sibling workers; cap it (use \`${flag}${cap}\`)` : `and its sibling workers; cap it to this worker's core count, which its brief names`)
+    }
+    if (cap !== undefined && numeric > cap) {
+      return `\`${shape}\` runs ${numeric} parallel jobs past this worker's CPU budget of ${cap} cores; cap it (use \`${flag}${cap}\`)`
+    }
+    return undefined
+  }
+  for (const m of command.matchAll(/(?:^|[\s;&|(])(?:--jobs(?:[=\s]+([^\s;&|]*))?|-j\s*([^\s;&|]*))(?![\w-])/g)) {
+    const deny = judge(m[0]!.trim(), m[1] !== undefined ? '--jobs=' : '-j', m[1] ?? m[2])
+    if (deny) return deny
+  }
+  if (/\b(pytest|py\.test)\b/.test(command)) {
+    for (const m of command.matchAll(/(?:^|[\s;&|(])-n[\s=]*([^\s;&|]*)(?![\w])/g)) {
+      const deny = judge(m[0]!.trim(), '-n', m[1])
+      if (deny) return deny
+    }
+  }
+  if (/\bxargs\b/.test(command)) {
+    for (const m of command.matchAll(/(?:^|[\s;&|(])-P[\s=]*([^\s;&|]*)(?![\w])/g)) {
+      const deny = judge(m[0]!.trim(), '-P', m[1])
+      if (deny) return deny
+    }
+  }
+  for (const m of command.matchAll(/(?:^|[\s;&|(])--parallel[=\s(]*([^\s;&|)]*)(?![\w.-])/g)) {
+    const deny = judge(m[0]!.trim(), '--parallel ', m[1])
+    if (deny) return deny
   }
   return undefined
 }
@@ -370,6 +413,8 @@ export function decideToolCall(call: ToolCall, policy: ToolCallPolicy): { deny: 
     if (ticketWrite) return { deny: ticketWrite }
     const signal = signalProblems(command, policy.pidDir ?? join(policy.workspace, 'pids'))
     if (signal) return { deny: signal }
+    const fanout = parallelFanout(command, policy.cpuPercent === undefined ? undefined : Math.ceil(policy.cpuPercent / 100))
+    if (fanout) return { deny: fanout }
     // Ordered after bundleWrite on purpose: the specific rule's denial must win for `git bundle create /tmp/...`.
     const scratch = scratchPathProblems(command, policy.workspace)
     return scratch.length ? { deny: scratch.join(' ') } : undefined

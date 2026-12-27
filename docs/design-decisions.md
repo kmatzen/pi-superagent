@@ -176,8 +176,10 @@ operator can see whether it needs help or is simply waiting for a build.
 **Keep tool use within the assignment.** Worker tool hooks check file edits and writes against the
 ticket workspace, block configured commands and disable delegation by default. The prepare hook
 also gets a PATH with shims for blocked commands. Operators can use these controls to restrict
-personal tools such as `gh`. The brief asks workers sharing the machine to run builds sequentially
-and bound parallel jobs. Clean-up of processes is code, not ask: `ticket_report` refuses a `ready`
+personal tools such as `gh`. Fan-out on the shared box is code, not ask: the guard refuses an
+unbounded parallel build (`make -j`, `-j$(nproc)`, `pytest -n auto`, `xargs -P0`) and a numeric
+fan-out past the worker's CPU share, naming the allowed count (agent-inbox#2133). Clean-up of
+processes is code, not ask: `ticket_report` refuses a `ready`
 report while a process the run started is alive past a two-minute grace window, naming its pid and
 command, so the worker stops it and re-reports, or reports `waiting` with `wakeInMinutes` when that
 process is the work still running (agent-inbox#2037, after one `ssh` held a pod 3 h 32 m past a
