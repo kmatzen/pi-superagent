@@ -39,6 +39,12 @@ export class MemoryRepositories implements Repositories {
   readonly tickets = {
     get: (id: string) => clone(this.ticketRows.get(id)),
     save: (ticket: Ticket) => { this.ticketRows.set(ticket.id, clone(ticket)) },
+    // A stored ended row refuses this write, as the SQLite store's single UPDATE does (agent-inbox#2029).
+    saveIfLive: (ticket: Ticket): boolean => {
+      if (this.ticketRows.get(ticket.id)?.ended) return false
+      this.ticketRows.set(ticket.id, clone(ticket))
+      return true
+    },
     /** Newest first, matching the SQLite Store's order. */
     list: () => [...this.ticketRows.values()].reverse().map(clone),
     open: () => this.tickets.list().filter(ticket => !ticket.ended),

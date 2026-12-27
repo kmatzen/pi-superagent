@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Engine, MemoryRepositories, UserError, followupOwners, key, runningAssignment, ticketOutcome, ticketStage,
   waitsForPerson, waitsForTrigger } from '../src/core/index.ts'
-import type { Assessor, Assignment, Candidate, EngineOptions, Executor, OutboundMessage, Outcome, Policy, Ticket, Trigger } from '../src/core/index.ts'
+import type { Assessor, Assignment, Candidate, EngineOptions, Executor, OutboundMessage, Outcome, Policy, ReportResult, Ticket, Trigger } from '../src/core/index.ts'
 
 const member = { source: 'chat', id: 'alice' }
 const guest = { source: 'chat', id: 'guest' }
@@ -70,6 +70,8 @@ function accepted(h: ReturnType<typeof harness>, id = '1', thread = 't1') {
   h.settle()
   return decision
 }
+/** The ticket a report wrote; a refusal here is the test's own failure, not the transition under test. */
+const admitted = (result: ReportResult): Ticket => { if ('admitted' in result) throw new Error(`report refused: ${result.reason}`); return result }
 
 describe('intake', () => {
   it('stores a trigger once and records source filtering', () => {
@@ -1066,16 +1068,16 @@ describe('worker reports', () => {
   it('asks, keeps, replaces and clears the question for a person, and says which question a report replaced', () => {
     const h = harness()
     const ticketId = accepted(h).ticketId!
-    const asked = h.engine.report(ticketId, { state: 'progress', summary: 'need a call', question: 'Which color?', askedBy: '1' })
+    const asked = admitted(h.engine.report(ticketId, { state: 'progress', summary: 'need a call', question: 'Which color?', askedBy: '1' }))
     expect(asked.attention).toMatchObject({ question: 'Which color?', triggerId: '1' })
-    expect(h.engine.report(ticketId, { state: 'blocked', summary: 'still waiting' }).attention).toEqual(asked.attention)
+    expect(admitted(h.engine.report(ticketId, { state: 'blocked', summary: 'still waiting' })).attention).toEqual(asked.attention)
     expect(h.withdrawn).toEqual([])
-    const replaced = h.engine.report(ticketId, { state: 'progress', summary: 'other question', question: 'Which size?' })
+    const replaced = admitted(h.engine.report(ticketId, { state: 'progress', summary: 'other question', question: 'Which size?' }))
     expect(replaced.attention).toMatchObject({ question: 'Which size?' })
     expect(replaced.attention).not.toHaveProperty('triggerId')
     // The replaced question is withdrawn from the outbox if its message has not gone out yet.
     expect(h.withdrawn).toEqual([key('attention-reply', asked.attention!.id)])
-    const cleared = h.engine.report(ticketId, { state: 'progress', summary: 'answered', question: null })
+    const cleared = admitted(h.engine.report(ticketId, { state: 'progress', summary: 'answered', question: null }))
     expect(cleared).not.toHaveProperty('attention')
     expect(h.withdrawn).toEqual([key('attention-reply', asked.attention!.id), key('attention-reply', replaced.attention!.id)])
   })
@@ -1119,11 +1121,11 @@ describe('worker reports', () => {
     expect(report({ answers: '4' })).toThrow(new UserError('notAnswerable'))
     expect(report({ answers: '1' })()).toMatchObject({ answers: ['1'] })
   })
-  it('refuses a report on an ended ticket', () => {
+  it('refuses a report on an ended ticket with the typed rejection, not a throw (agent-inbox#2029)', () => {
     const h = harness()
     const ticketId = accepted(h).ticketId!
     h.engine.stopTicket(ticketId)
-    expect(() => h.engine.report(ticketId, { state: 'progress', summary: 'x' })).toThrow(new UserError('ticketEnded'))
+    expect(h.engine.report(ticketId, { state: 'progress', summary: 'x' })).toEqual({ admitted: false, reason: 'ticket_ended' })
   })
 })
 describe('outcomes', () => {

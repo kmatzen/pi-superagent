@@ -65,7 +65,7 @@ cooperative path is load-bearing by design, and the cases above are the workers 
 
 The first version of this document claimed the four idle sessions held four of eight worker **slots**, and that
 this starved the queue. That was wrong, and the code says so: the launch gate is `gateClosed = running >=
-capacity` (`src/pi/executor.ts:585`) and `get running()` counts workers **on a turn** (`src/pi/executor.ts:102`),
+capacity` (`src/pi/executor.ts:593`) and `get running()` counts workers **on a turn** (`src/pi/executor.ts:102`),
 while `parked` counts the alive-and-settled rest. The tick at 04:10Z read `running=8 parked=4 cap=8`: the four
 idle sessions were the parked four, they were visible all along, and they took no slots.
 
@@ -73,14 +73,14 @@ What the four cost is real but smaller: a live session, a herdr tab, and a panel
 speak again, with no signal that distinguishes "waiting for a person" from "dead". What starved the queue is a
 different problem, and the doc now names it: **cap 8 against turns that run for hours, with no aging and no
 fairness among labelled asks**. Four busy workers on long builds is enough; at 04:25Z the freed slots went to
-relaunches (D2), and the queue sat, which is what the guard fixes. `executor.quiet()` (`src/pi/executor.ts:434`) is
+relaunches (D2), and the queue sat, which is what the guard fixes. `executor.quiet()` (`src/pi/executor.ts:442`) is
 the only silence detector, and it *reports once per silent stretch* — it never frees the slot it reports.
 
 Three defects follow from the same root, and each one was measured on 2026-11-10:
 
 - **D1 — parked workers are never reaped.** A settled worker keeps its session, tab, and live entry forever
   (measured: 4 parked, 5.2 to 10.7 h). It costs no slot, so it does not starve the queue; it costs tabs, memory,
-  and an honest panel. `executor.quiet()` (src/pi/executor.ts:434) is the only silence detector, and it
+  and an honest panel. `executor.quiet()` (src/pi/executor.ts:442) is the only silence detector, and it
   *reports once per silent stretch*.
 - **D2 — relaunch has no memory of the report.** `src/pi/extension.ts:1202` relaunches on any `origin ===
   'crash'` with no look at the last report's state. After the operator freed the four slots by closing the

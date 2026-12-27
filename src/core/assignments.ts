@@ -20,6 +20,13 @@ export interface WorkerReport {
 }
 const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
 
+/** A report refused as an expected transition: the ticket had ended by the time its report wrote. Returning it is the contract; throwing it is the crash of agent-inbox#2029. */
+export interface ReportRejection {
+  admitted: false
+  reason: 'ticket_ended'
+}
+export type ReportResult = Ticket | ReportRejection
+
 /**
  * Assignments records what the Executor and its workers report about the Assignments that run tickets: one started, Inputs
  * reached it or failed to, its worker's Session took Inputs into a step, a turn of its worker ended, a host restart
@@ -93,12 +100,13 @@ export class Assignments extends EnginePart {
   /**
    * Records a worker status report on an open ticket's current assignment, updating `attention`, `answers`, held automated
    * inputs, and ending the ticket when `dropped` or when `ready` and not waiting on followed threads (`followsDone`).
-   * @throws UserError for an unknown or ended ticket, an ended assignment, a question combined with a ready result or answer,
+   * @returns the ticket as written, or `{admitted: false, reason: 'ticket_ended'}` for a ticket that has ended — a typed refusal, not a throw.
+   * @throws UserError for an unknown ticket, an ended assignment, a question combined with a ready result or answer,
    * or a question/answer referencing a non-human or unreached trigger.
    */
-  report(ticketId: string, report: WorkerReport): Ticket {
+  report(ticketId: string, report: WorkerReport): ReportResult {
     const ticket = this.require(ticketId)
-    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+    if (!liveTicket(ticket)) return { admitted: false, reason: 'ticket_ended' }
     if (report.question && (report.state === 'ready' || report.answers)) throw new UserError('questionWithResult')
     if (report.askedBy && !report.question) throw new UserError('askerWithoutQuestion')
     const person = (id: string, channel: boolean) => {
@@ -117,14 +125,14 @@ export class Assignments extends EnginePart {
     const attention = report.question === null || report.state === 'ready' ? undefined : asked
     if (attention) ticket.attention = attention
     else delete ticket.attention
-    // A replaced or cleared attention question withdraws any pending unsent reply for the previous question from the outbox.
-    if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id)
     assignment.report = { state: report.state, summary: report.summary, at }
     ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
     if (report.answers) this.takeUp(ticketId, report.answers)
     if (report.state === 'blocked' || report.state === 'failed') ticket.undelivered = ticket.undelivered.filter(id => !automatic(ticket.inputs.find(input => input.id === id)))
-    this.repo.tickets.save(ticket)
+    // Status check and write in one step: a ticket that ends between validation and this write refuses the report exactly as one that ended before it (agent-inbox#2029).
+    if (!this.repo.tickets.saveIfLive(ticket)) return { admitted: false, reason: 'ticket_ended' }
+    if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id)
     // A ticket that follows Threads ends with them: a ready report ends it only once followsDone holds, with that outcome.
     const ready = !ticket.follows?.length ? 'completed' : this.tickets.followsDone(ticket)?.outcome
     // A dropped report after a close the ticket deferred ends it as the close did, which its final notice tells.

@@ -139,6 +139,8 @@ export interface Repositories {
   tickets: {
     get(id: string): Ticket | undefined
     save(ticket: Ticket): void
+    /** Writes only while the stored ticket has not ended: false when an end landed first, which is what makes a status check and the write it guards one atomic step (agent-inbox#2029). */
+    saveIfLive(ticket: Ticket): boolean
     list(): Ticket[]
     open(): Ticket[]
     /** Tickets with undelivered Inputs or a pending or running Assignment, which is always the latest. */

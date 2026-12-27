@@ -253,25 +253,32 @@ export class PiExecutor {
         })
         return 'dropped'
       }
-      this.file(ticket, live.assignmentId, origin, report(state, summary, question), pullRequests, wakeInMinutes, notes, branch)
-      return 'recorded'
+      return this.file(ticket, live.assignmentId, origin, report(state, summary, question), pullRequests, wakeInMinutes, notes, branch)
+        ? 'recorded' : 'dropped'
     }
   }
 
   private file(ticket: Ticket, assignmentId: string, origin: ReportOrigin, filed: Filed, pullRequests?: readonly string[],
-               wakeInMinutes?: number, notes?: string, branch?: string): void {
+               wakeInMinutes?: number, notes?: string, branch?: string): boolean {
     const followed = pullRequests?.length ? this.options.follow?.(ticket, pullRequests) ?? [] : []
+    let result: ReturnType<EngineForExecutor['report']>
     try {
-      this.engine.report(ticket.id, filed)
+      result = this.engine.report(ticket.id, filed)
     } catch (error) {
-      // The engine refuses a report on a ticket that ended (`ticketEnded`, `assignmentEnded`). Throwing keeps the
-      // contract the loop already relies on, and saying it first is what makes the run visible: without this the
-      // launch queue's catch swallows the whole event, and the operator reads a worker that never answered.
+      // An engine throw here (assignmentEnded and the rest) keeps its contract: saying it first is what makes the run visible before the launch queue's catch swallows the event.
       this.options.reportDropped?.({
         ticket: ticket.id, assignment: assignmentId, origin, state: filed.state, reason: `the engine refused it: ${text(error)}`,
         summary: filed.summary.slice(0, 200),
       })
       throw error
+    }
+    if ('admitted' in result) {
+      // The typed ticket_ended refusal: said out loud like every dropped report, not thrown (agent-inbox#2029).
+      this.options.reportDropped?.({
+        ticket: ticket.id, assignment: assignmentId, origin, state: filed.state, reason: `the engine refused it: ${result.reason}`,
+        summary: filed.summary.slice(0, 200),
+      })
+      return false
     }
     if (origin === 'worker') {
       const live = this.live.get(ticket.id)
@@ -281,6 +288,7 @@ export class PiExecutor {
     this.options.reported?.(ticket, assignmentId, origin,
       { ...filed, ...(followed.length ? { pullRequests: followed } : {}), ...(wakeAt ? { wakeAt } : {}), ...(notes ? { notes } : {}),
         ...(branch ? { branch } : {}) })
+    return true
   }
 
   /** The one place `live` grows, so the cap checked here bounds every path that starts a worker. */
