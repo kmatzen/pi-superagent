@@ -61,12 +61,16 @@ export const headerSymbols = (text: string): HeaderSymbol[] => {
       const line = lineAt(0, offset)
       const files = [...ln.matchAll(TS_FILE)].map((m) => m[0])
       for (const m of ln.matchAll(QUALIFIED)) {
-        if (!FILE_EXT.test(m[0])) push(line, m[2], m[0], files)
+        const fn = m[2] ?? ''
+        if (fn && !FILE_EXT.test(m[0])) push(line, fn, m[0], files)
       }
       if (files.length) {
-        for (const m of ln.matchAll(/`([A-Za-z_][A-Za-z0-9_]*)`/g)) push(line, m[1], m[1], files)
+        for (const m of ln.matchAll(/`([A-Za-z_][A-Za-z0-9_]*)`/g)) {
+          const w = m[1] ?? ''
+          if (w) push(line, w, w, files)
+        }
         for (const par of ln.matchAll(/\(([^()]*\bin\s+[A-Za-z0-9._-]+\.ts[^()]*)\)/g)) {
-          const inner = par[1].replace(/\bin\s+[A-Za-z0-9._-]+\.ts\b/g, ' ')
+          const inner = (par[1] ?? '').replace(/\bin\s+[A-Za-z0-9._-]+\.ts\b/g, ' ')
           for (const frag of inner.split(/[+,]/)) {
             const w = frag.trim().replace(/^`+|`+$/g, '')
             if (WORD.test(w) && !/^(in|the|and|on|by|of|to|a|is)$/i.test(w)) push(line, w, w, files)
