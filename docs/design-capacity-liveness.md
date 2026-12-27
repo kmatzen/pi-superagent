@@ -268,7 +268,7 @@ per day). The queue sweep in `extension.ts` then starts it.
 Four sites release a worker, each with its own predicate: a closed pull request, the stalled-launch sweep,
 the duplicate-worker sweep, and the 15-minute quiet rule. Fold them into one pass over live workers with a
 named rule list, and delete the duplicated `awaitsAHuman` predicate (a closure copy and a module copy).
-That file is 4223 lines as of the 2026-12-27 anchor regeneration (1496 when this section was approved), and
+That file is 4226 lines as of the 2026-12-27 anchor regeneration (1496 when this section was approved), and
 every liveness fix of that week landed in it; the fold is the seam for splitting the tick loop from the
 rules. Behaviour must not change, so the tests pin each rule as it moves.
 

@@ -75,13 +75,13 @@ Not a defect. The cost of encoding two lifecycles in one record, in the three pl
    test at five sites — two in code, three in the model. A second resumable kind is five guard edits, and one
    of the two code sites sits outside `core`, where `mandateWithdrawn` (`src/core/model.ts:387`) does not
    reach. Counted today: `mandateWithdrawn` (`src/core/model.ts:388`), the router's own comparison of
-   `stopped.ended?.kind` (`src/pi/extension.ts:2463`), and the model's guards at `stopKind` (`formal/Ticket.tla:78`, `:272`, `:368`).
+   `stopped.ended?.kind` (`src/pi/extension.ts:2469`), and the model's guards at `stopKind` (`formal/Ticket.tla:78`, `:272`, `:368`).
 2. **One expression still encodes both axes.** `resumes` at `src/core/intake.ts:194` is
    `trigger.human && !!ticket && !mandateWithdrawn(ticket) && !followed`: whose speech (thread), a ticket
    exists (index), the mandate stands (mandate), the thread is not context-only (thread). It is shorter than
    the four-term boolean #110 recorded, and it still interleaves the two axes.
 3. **Consumers that read the record instead of the predicate recur.** `attachable()` was the first (#109,
-   fixed); the router's `stopped.ended?.kind` at `src/pi/extension.ts:2463` is the second, and it is alive
+   fixed); the router's `stopped.ended?.kind` at `src/pi/extension.ts:2469` is the second, and it is alive
    today — it works, and it is the class, not the bug. Two of them in the three weeks since the door landed.
 
 ## The proposed rule, when this is taken up
