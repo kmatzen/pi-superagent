@@ -1,8 +1,11 @@
-import { readFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it } from 'vitest'
 
-const plist = readFileSync(join(import.meta.dirname, '..', 'launchd', 'com.example.superagent-health.plist'), 'utf8')
+const ROOT = join(import.meta.dirname, '..')
+const plist = readFileSync(join(ROOT, 'launchd', 'com.example.superagent-health.plist'), 'utf8')
 
 describe('launchd/com.example.superagent-health.plist', () => {
   it('asks the script for the remedy, instead of guessing one from a failing status', () => {
@@ -57,5 +60,115 @@ describe('launchd/com.example.superagent-health.plist', () => {
     for (const comment of plist.match(/<!--[\s\S]*?-->/g) ?? []) {
       expect(comment.slice(4, -3), comment.slice(0, 60)).not.toContain('--')
     }
+  })
+})
+
+// superagent doctor reads the job the box INSTALLED; nothing read it before, and the 2026-11-09 job below exits 0 on a stall.
+
+const SCRIPT = join(ROOT, 'scripts', 'superagent')
+const dirs: string[] = []
+afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }) })
+const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'sa-doctor-')); dirs.push(d); return d }
+
+// PATH leads with a launchctl that exits 1 — the box's "no live job" answer — so cases read the plist under their own HOME, not a macOS dev box's real job.
+const noLiveJob = (): string => {
+  const bin = tmp()
+  writeFileSync(join(bin, 'launchctl'), '#!/bin/sh\nexit 1\n')
+  chmodSync(join(bin, 'launchctl'), 0o755)
+  return bin
+}
+
+const installPlist = (home: string, body: string) => {
+  mkdirSync(join(home, 'Library', 'LaunchAgents'), { recursive: true })
+  writeFileSync(join(home, 'Library', 'LaunchAgents', 'com.example.superagent-health.plist'), body)
+}
+
+const doctorRun = (home: string, bin: string) => spawnSync(SCRIPT, ['doctor'], {
+  encoding: 'utf8',
+  env: { ...process.env, HOME: home, PI_SUPERAGENT_STATE: join(home, 'state'), PATH: `${bin}:${process.env.PATH ?? ''}` },
+})
+const say = (r: ReturnType<typeof doctorRun>) => `${r.stdout}${r.stderr}`
+
+const healthPlist = (command: string, path: string) => `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.example.superagent-health</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>-c</string>
+    <string>${command}</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>${path}</string>
+  </dict>
+</dict>
+</plist>
+`
+
+// Why .npm-global/bin: the shipped template's PATH resolves superagent from __HOME__/.npm-global/bin.
+const renderShipped = (home: string) => plist.replaceAll('__HOME__', home)
+const putOnJobPath = (home: string, ...names: string[]) => {
+  const bin = join(home, '.npm-global', 'bin')
+  mkdirSync(bin, { recursive: true })
+  for (const n of names) { writeFileSync(join(bin, n), '#!/bin/sh\ntrue\n'); chmodSync(join(bin, n), 0o755) }
+}
+
+describe('superagent doctor — reads the installed health job', () => {
+  it('refuses the job that cds into a checkout and runs ./scripts/superagent, naming cd and the path', () => {
+    const home = tmp()
+    installPlist(home, healthPlist('cd "$HOME/git/pi-superagent" &amp;&amp; ./scripts/superagent remedy', '/usr/bin:/bin'))
+    const r = doctorRun(home, noLiveJob())
+    expect(r.status, say(r)).not.toBe(0)
+    expect(say(r)).toContain('cd')
+    expect(say(r)).toContain('scripts/superagent')
+    expect(say(r)).toContain('launchctl bootstrap')
+  })
+
+  it('accepts the shipped template rendered the way the runbook renders it', () => {
+    const home = tmp()
+    putOnJobPath(home, 'superagent', 'pi', 'herdr')
+    installPlist(home, renderShipped(home))
+    const r = doctorRun(home, noLiveJob())
+    expect(r.status, say(r)).toBe(0)
+  })
+
+  it('refuses a job whose PATH no longer resolves superagent, naming PATH', () => {
+    const home = tmp()
+    putOnJobPath(home, 'superagent', 'pi', 'herdr')
+    installPlist(home, renderShipped(home).replace(`:${home}/.npm-global/bin`, ''))
+    const r = doctorRun(home, noLiveJob())
+    expect(r.status, say(r)).not.toBe(0)
+    expect(say(r)).toContain('PATH')
+    expect(say(r)).toContain('superagent')
+  })
+
+  it('reads the live job from launchctl print, where the box can answer', () => {
+    const home = tmp() // no plist anywhere: only what launchctl prints
+    const live = [
+      'gui/501/com.example.superagent-health = {',
+      '\tstate = not running',
+      '',
+      '\tprogram arguments = (',
+      '\t\t/bin/bash',
+      '\t\t-c',
+      '\t\t"cd \\"$HOME/git/pi-superagent\\" && ./scripts/superagent remedy"',
+      '\t)',
+      '',
+      '\tenvironment = {',
+      '\t\tPATH => "/usr/bin:/bin"',
+      '\t\tHOME => "/Users/example"',
+      '\t}',
+      '}',
+    ].join('\n')
+    const bin = tmp()
+    writeFileSync(join(bin, 'launchctl'), `#!/bin/sh\ncat <<'LIVE'\n${live}\nLIVE\n`)
+    chmodSync(join(bin, 'launchctl'), 0o755)
+    const r = doctorRun(home, bin)
+    expect(r.status, say(r)).not.toBe(0)
+    expect(say(r)).toContain('cd')
+    expect(say(r)).toContain('scripts/superagent')
   })
 })

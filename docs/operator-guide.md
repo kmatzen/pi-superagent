@@ -237,12 +237,23 @@ Install it once, on macOS:
 plist="$(npm root -g)/pi-superagent/launchd/com.example.superagent-health.plist"   # launchd/ in a checkout
 sed "s|__HOME__|$HOME|g" "$plist" > ~/Library/LaunchAgents/com.example.superagent-health.plist
 launchctl load ~/Library/LaunchAgents/com.example.superagent-health.plist
+superagent doctor   # reads the job you just installed; exit 0 is the proof it is the shipped one
 ```
 
 The job finds `superagent`, `pi` and `herdr` on its own PATH: Homebrew's directories, `/usr/local/bin` and
 `~/.npm-global/bin`. If `command -v superagent` or `command -v pi` prints a directory outside those, as nvm's
 do, add it to the job's PATH. From a checkout, put the script's full path in front of `remedy`, one path and no
-`cd`, and reload the job after every upgrade of the script.
+`cd`.
+
+You do not re-read this section to check the job: `superagent doctor` reads the job that is installed
+(`launchctl print gui/$(id -u)/com.example.superagent-health`, falling back to the file under
+`~/Library/LaunchAgents`) and asserts what this section used to ask you to remember — the command runs
+`--respect-stop remedy`, it names no `cd` and no checkout path ending `scripts/superagent`, and every
+executable it invokes resolves under a PATH directory the job declares. A non-zero exit names the offending
+field and prints the re-render and `launchctl bootstrap` commands that fix it. `remedy` runs this read on
+every pass, so a job that stopped resolving on an upgrade says so in its own log within a minute of it —
+the box's own 2026-11-09 job ran `cd $HOME/git/pi-superagent && ./scripts/superagent remedy`, every five
+minutes, healing nothing, while this page said the router was watched.
 
 On Linux the pair is a per-state-directory template, because `remedy` acts on one state directory and its exit
 codes are that router's contract. Enable one timer per router, with the state directory escaped by

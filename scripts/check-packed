@@ -58,6 +58,34 @@ out="$(sa stop)"; code=$?
 [ "$code" -eq 0 ] && [[ "$out" == stopped* ]] && [ -f "$STATE/stopped" ] || fail "stop: exit $code with '$out', marker in $STATE: $(ls "$STATE")"
 ok "stop: exit 0, \"$out\", its marker in the state directory it was given"
 
+# doctor reads the health job installed under HOME's LaunchAgents; the launchctl stub answers "no live job"
+# on any box, so this proves the packed command's plist read, not the box's own scheduler.
+mkdir -p "$WORK/home/Library/LaunchAgents" "$WORK/no-launchctl"
+printf '#!/bin/sh\nexit 1\n' > "$WORK/no-launchctl/launchctl"; chmod +x "$WORK/no-launchctl/launchctl"
+sadoc() {
+  env -i HOME="$WORK/home" PATH="$WORK/no-launchctl:$PATH" TMPDIR="${TMPDIR:-/tmp}" USER="${USER:-}" LANG="${LANG:-C}" \
+    PI_SUPERAGENT_STATE="$STATE" "$BIN" --state "$STATE" doctor 2>&1
+}
+printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict>' \
+  '<key>ProgramArguments</key><array><string>/bin/bash</string><string>-c</string>' \
+  '<string>cd "$HOME/git/pi-superagent" &amp;&amp; ./scripts/superagent remedy</string></array>' \
+  '<key>EnvironmentVariables</key><dict><key>PATH</key><string>/usr/bin:/bin</string></dict>' \
+  '</dict></plist>' > "$WORK/home/Library/LaunchAgents/com.example.superagent-health.plist"
+out="$(sadoc)"; code=$?
+[ "$code" -ne 0 ] && grep -q 'cd' <<<"$out" && grep -q 'scripts/superagent' <<<"$out" && grep -q 'launchctl bootstrap' <<<"$out" \
+  || fail "doctor on the installed job: exit $code with '$out', wanted non-zero naming cd, scripts/superagent and the bootstrap fix"
+ok "doctor: the cd + ./scripts/superagent job is refused (exit $code), naming its fields and the fix"
+rm -f "$WORK/home/Library/LaunchAgents/com.example.superagent-health.plist"
+out="$(sadoc)"; code=$?
+if [ "$(uname -s)" = Darwin ]; then
+  [ "$code" -ne 0 ] && grep -q 'launchctl bootstrap' <<<"$out" \
+    || fail "doctor with no job on a launchd box: exit $code with '$out', wanted non-zero naming the bootstrap fix"
+  ok "doctor: a launchd box with no health job at all is refused (exit $code), naming launchctl bootstrap"
+else
+  [ "$code" -eq 0 ] || fail "doctor with no job on a Linux box: exit $code with '$out', wanted 0: systemd is the pair there"
+  ok "doctor: a Linux box with no launchd job is exit 0 (the systemd timer is the pair there)"
+fi
+
 # The extension half: pi loads the installed package through its manifest, as `pi install` would, in the
 # router role. Its own state directory, the stand-in herdr, no panel, no repository: it touches nothing live.
 command -v pi >/dev/null || fail "pi is not on PATH: the extension half has nothing to run in"
