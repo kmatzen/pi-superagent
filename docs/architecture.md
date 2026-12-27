@@ -206,7 +206,11 @@ marker and the restart cooldown.
 
 ## The state directory
 
-The router stores its local state under `~/.pi/superagent`. Set `PI_SUPERAGENT_STATE` to use a different directory.
+The router stores its local state under `~/.pi/superagent`; set `PI_SUPERAGENT_STATE` to use a different
+directory. The table is that directory's inventory, and `test/state-dir-inventory.spec.ts` fails the suite if a
+path the code writes loses its row or a row outlives the code — so a backup, restore or disk plan can be
+written from this table, with one warning: the two spend ledgers and the `archive/` copies are this
+deployment's audit trail, and deletion is the one operation the table cannot take back.
 
 | Path | What it holds |
 | --- | --- |
@@ -216,13 +220,30 @@ The router stores its local state under `~/.pi/superagent`. Set `PI_SUPERAGENT_S
 | `health.json`, `setup.json`, `ready` | what `superagent status` reads |
 | `stopped` | the operator's stop marker: the health check leaves the router stopped |
 | `watchdog-restart` | when the health check last restarted the router, in epoch seconds (its cooldown; the next healthy beat deletes it) |
+| `panel-token` | the panel's POST secret (`0600`), made once on the first start: localhost is not a credential, so pause/stop/retry/abandon require this bearer |
+| `panel.pid`, `panel.port` | the pid and port of the live panel, written on bind: `start` proves a port owner is ours before it kills it, and a caller with the pid and token is useless without the door |
+| `panel-error.txt` | the panel's last bind error, timestamped — read it when the panel serves nothing |
+| `session-id` | the pi session uuid the router's herdr agent resumes, made once: it is what a restart continues, not a fresh boot |
+| `router.herdr` | the herdr pane/tab/workspace the router lives in, written on start and deleted on stop |
+| `signal-guard.json` | the receipt of what processes a worker started, so a signal can target only its own (agent-inbox#1676) |
+| `paid-ledger.jsonl` | Lane A's append-only spend ledger — every grant, token, charge and refusal: the record of what was spent |
+| `paid-delegations.jsonl` | Lane B's ledger — what a label authorised a delegation to spend (agent-inbox#1566) |
+| `patches/` | per-ticket patch archives, kept for a ticket whose branch the router could not push |
+| `bin/` | the `pi` shim that enforces worker limits, first on a limited worker's PATH |
+| `worker-homes/` | the per-worker `$HOME` directories: each holds the `~/.git-credentials` copy its worker was given — the inventory of who held the token (agent-inbox#2116) |
+| `revoked-credentials` | the fingerprints of revoked git credentials: the startup sweep deletes a credential-bearing worker home only after its fingerprint is recorded here |
 | `archive/tickets-<YYYYMMDD>.db` | daily `superagent backup` copy of `tickets.db`, integrity-checked, last 14 kept |
 | `workers/<session>/` | one directory per worker: its record, inbox, events and reports |
 | `workers/<session>/corrupt.jsonl` | a line the router could not parse, with its reason, kept as the cursor passes it |
+| `workers/<session>/cursor.json` | the router's read position in that worker's events and reports; unreadable, it rebuilds from the files' sizes |
 | `work/<ticket>/` | one workspace per ticket |
 | `worker-bin/` | shims that refuse blocked commands, first on the PATH of each workspace's setup script |
 
-To start over, stop the router and delete the directory. On the next start, the first poll records existing open issues as history.
+To start over, stop the router and delete the directory. Delete it wholesale and the two spend ledgers, the
+`archive/` copies and every worker workspace go with it — so copy out `config.env`, `tickets.db`,
+`paid-ledger.jsonl` and `paid-delegations.jsonl` (and `archive/`, if you take backups) before the delete,
+and keep them as long as you keep the money the router spent. On the next start, the first poll records
+existing open issues as history.
 
 ## Where each guarantee lives
 
