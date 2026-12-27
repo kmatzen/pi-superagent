@@ -18,8 +18,8 @@ const say = (r: ReturnType<typeof run>) => `${r.stdout}${r.stderr}`
 const json = (root: string) => JSON.parse(run(root, '--json').stdout) as {
   anchors: number
   claims: number
-  stale: { doc: string; line: number; target: string; from: number; word: string | null; actual: number | null; reason: string }[]
-  wrongClaims: { doc: string; line: number; target: string; reported: number; actual: number }[]
+  stale: { doc: string; line: number; target: string; from: number; word: string | null; actual: number | null; fix: string; reason: string }[]
+  wrongClaims: { doc: string; line: number; target: string; reported: number; actual: number; fix: string }[]
 }
 
 /** A fixture repo, because "the checker found nothing" and "the code has no anchors" must not look the same. */
@@ -106,12 +106,23 @@ describe('doc → code anchors', () => {
       'docs/broken.md:7 target file does not exist',
       'docs/broken.md:11 src/thing.ts never mentions `binds`',
     ])
+    // Every stale entry carries the paste-ready replacement, not just the gap (agent-inbox#2217).
+    expect(found.stale.map((s) => s.fix)).toEqual([
+      'src/thing.ts:20',
+      'src/thing.ts:20',
+      'rewrite the prose: `noSuchName` is not in src/thing.ts',
+      'rewrite the prose: the target file does not exist',
+      'rewrite the prose: `binds` is not in src/thing.ts',
+    ])
     expect(found.stale.find((s) => s.doc === 'docs/fresh.md')).toBeUndefined()
-    expect(found.wrongClaims).toEqual([{ doc: 'docs/broken.md', line: 9, target: 'src/thing.ts', reported: 999, actual: 40 }])
+    expect(found.wrongClaims).toEqual([{ doc: 'docs/broken.md', line: 9, target: 'src/thing.ts', reported: 999, actual: 40, fix: '40 lines' }])
     expect(human).toContain('5 stale anchor(s) of 12')
     expect(human).toContain('1 stale "N lines" claim(s) of 2')
     expect(human).toContain('doc')
     expect(human).toContain('noSuchName')
+    expect(human).toContain('paste this')
+    expect(human).toContain('src/thing.ts:20')
+    expect(human).toContain('40 lines')
   })
 
   it('--write relocates an anchor to the line its quoted name moved to', () => {
@@ -137,6 +148,8 @@ describe('doc → code anchors', () => {
     expect(after.status).toBe(1)
     expect(after.stdout).toContain('src/thing.ts')
     expect(after.stdout).toContain('30')
+    expect(after.stdout).toContain('src/thing.ts:30')
+    expect(after.stdout).toContain('50 lines')
     cpSync(join(ROOT, 'scripts', 'doc-anchors.mjs'), join(dir, 'scripts', 'doc-anchors.mjs'))
     expect(run(dir, '--write').stdout).toContain('relocated')
     expect(json(dir).stale).toEqual([])
