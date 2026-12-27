@@ -7,7 +7,7 @@ import { MAX_WAIT_S } from './workspace.ts'
 import { mandateBar } from '../core/index.ts'
 import { PAID_MODEL_LIMIT_USD, type PaidGrant } from './delegation.ts'
 import type { PullMode } from './push-access.ts'
-import type { Policy, SourceScope, Ticket } from '../core/index.ts'
+import type { AcceptMode, MandateBasis, Policy, SourceScope, Strength, Ticket } from '../core/index.ts'
 import type { GhOptions } from './gh-api.ts'
 
 export interface RouterConfig {
@@ -386,6 +386,44 @@ export const pullBrief = (closes?: string, mode: PullMode | boolean = 'pull-requ
   ].join('\n')
 }
 
+/** One rule the judge may name on an accept. The judge prompt's vocabulary and the admissibility gate both read
+ *  this one list, so they cannot drift: a rules list naming a string outside it admits nothing (agent-inbox#2137). */
+export interface InferredRule {
+  readonly id: string
+  readonly name: string
+  /** A rule admits inference, never a person's words: an explicit ask speaks for itself. */
+  readonly admits: Strength
+  /** The observation modes this rule is legal under. A candidate observed under any other mode, or under none, is not admitted by it. */
+  readonly modes: readonly AcceptMode[]
+  /** A disabled rule admits nothing; its id stays listed so an old Mandate basis keeps naming a known rule. */
+  readonly enabled: boolean
+}
+
+/** The rules an inferred accept may name. Adding one here adds it to the judge's prompt; disabling one retires it
+ *  from the gate — the prompt and the gate read this export, so the two cannot disagree (agent-inbox#2137). */
+export const INFERRED_RULES: readonly InferredRule[] = [
+  { id: 'swept-ready-ask',
+    name: 'The ready sweep found a free slot and the issue is work an agent can take now.',
+    admits: 'inferred', modes: ['auto'], enabled: true },
+  { id: 'artifact-implies-request',
+    name: 'A person posted an artifact — an alert, a log, a link — and posting it is the request to resolve what it shows.',
+    admits: 'inferred', modes: ['observe', 'auto'], enabled: true },
+]
+
+export const inferredRuleIds = (): string[] => INFERRED_RULES.filter(rule => rule.enabled).map(rule => rule.id)
+
+/** The `admitsInferred` gate: every named rule is a member of {@link INFERRED_RULES}, enabled, admits this
+ *  strength, and is legal under the candidate's observation mode. An empty list, an invented id, a disabled rule,
+ *  or a rule for another mode returns false, and the accept starts no ticket — `rules.length > 0` let the model
+ *  grant itself the accept with any non-empty string (agent-inbox#2137). */
+export function admitsInferredRules(rules: readonly string[], basis?: MandateBasis): boolean {
+  if (rules.length === 0) return false
+  const mode = basis && 'observation' in basis ? basis.observation?.mode : undefined
+  return rules.every(id => INFERRED_RULES.some(rule => rule.id === id
+    && rule.enabled && rule.admits === 'inferred'
+    && mode !== undefined && rule.modes.includes(mode)))
+}
+
 export function policyOf(config: RouterConfig): Policy {
   return {
     // v2 marks the judge brief that treats a bare artifact link as the request it implies.
@@ -399,14 +437,16 @@ export function policyOf(config: RouterConfig): Policy {
     // says human, and one such trigger (an agent asking the operator to approve a test) became a ticket to run it.
     gate: trigger => trigger.meta?.sweep === true
       // The ready sweep asks for a free slot, so the sender is the router and not a person: an inferred candidate,
-      // admissible only on rules the judge names (`admitsInferred`). Inferred is the strength that cannot stop a
+      // admissible only on rules `admitsInferredRules` finds in `INFERRED_RULES` — enabled and legal for the
+      // candidate's observation mode — and the judge's prompt enumerates that same registry, so a string the model
+      // invented admits nothing (agent-inbox#2137). Inferred is the strength that cannot stop a
       // ticket, cannot resume one, and cannot speak as an operator's explicit request.
       ? { admissible: true, strength: 'inferred', basis: { via: 'sweep', observation: { mode: 'auto' } } }
       : (trigger.human && !isListed(trigger.actor.id, config.bots)
         ? { admissible: true, strength: 'explicit', basis: { via: 'listed' } }
         : { admissible: false, reason: 'not human' }),
     revalidate: () => true,
-    admitsInferred: rules => rules.length > 0,
+    admitsInferred: admitsInferredRules,
   }
 }
 

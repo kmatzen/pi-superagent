@@ -176,8 +176,9 @@ export class Evals extends EnginePart {
     if (outcome.kind !== 'stop') this.leftToWorkers(trigger)
     const thread = target ?? this.thread(trigger.threads[0]!)
     const evaluation = target?.evaluating ?? this.directEval(thread, trigger, outcome.kind, outcome.kind === 'stop' ? outcome.ticketId : undefined)
-    // An inferred candidate is accepted only on enabled rules its assessment matched, while assessments may accept.
-    if (outcome.kind === 'accept' && evaluation.strength !== 'explicit' && !this.policy().admitsInferred(outcome.rules ?? [])) {
+    // An inferred candidate is accepted only on registry-admitted rules its assessment matched — a string outside the registry admits nothing (agent-inbox#2137).
+    if (outcome.kind === 'accept' && evaluation.strength !== 'explicit'
+      && !this.policy().admitsInferred(outcome.rules ?? [], evaluation.basis)) {
       throw new UserError('notExplicit')
     }
     return this.decideEval(thread, evaluation, outcome)

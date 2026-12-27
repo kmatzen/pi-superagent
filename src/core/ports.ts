@@ -20,8 +20,10 @@ export interface Policy {
   gate(trigger: Trigger, thread: Thread, tickets: Ticket[]): GateResult
   /** Re-check a mandate's gate-layer basis under this policy, such as before an ended ticket resumes. */
   revalidate(mandate: Mandate): boolean
-  /** Whether an inferred candidate may be accepted on the rules its assessment matched: assessments accept, and each rule is enabled. */
-  admitsInferred(rules: readonly string[]): boolean
+  /** Whether an inferred candidate may be accepted on the rules its assessment matched: assessments accept, and each rule is
+   *  enabled and legal for the candidate — `basis` is how the gate admitted it, and a rule that names observation modes
+   *  admits only a candidate observed under one of them. An empty list admits nothing. */
+  admitsInferred(rules: readonly string[], basis?: MandateBasis): boolean
   /** How long an assessor may take before an eval is recorded as unavailable. */
   evalTimeoutMs: number
 }
