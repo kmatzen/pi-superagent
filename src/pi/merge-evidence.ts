@@ -188,7 +188,8 @@ export function evidenceProblems(evidence: PullEvidence | undefined, url: string
 export const MERGE_SURFACE_REFUSED = (problems: readonly EvidenceProblem[]): string =>
   `report blocked with the merge surface: this ticket's work merges, and a ready report has to cite the merge `
   + `as GitHub reads it — a test that ran, checks green at the head (in a repository that runs no build at all, `
-  + `the runner receipt stands in for the build), and the merge armed. Read back:\n`
+  + `the runner receipt stands in for the build), the merge armed, and an answer for every numbered comment of `
+  + `the newest human review. Read back:\n`
   + problems.map(p => `- ${p.url}: ${p.missing.join('; ')}`).join('\n')
   + '\nNothing was reported; fix it, read it back, and call ticket_report again.'
 
@@ -223,6 +224,91 @@ export async function mergeSurfaceProblems(
         + ungated.map(g => `\`${g}\``).join(', ')
         + ' — add one line per gate to a pull request body: `Gate receipt: <gate> | <command> -> <last output line>`'],
     })
+  }
+  return problems
+}
+
+/**
+ * The newest human review of a pull request, and what it got in answer, all of it read. `comments` is in
+ * GitHub's order and index i is comment i+1 — the same 1..K numbering the review arrives numbered with in
+ * the worker's brief (pulls.ts `onTheCode`), so the number the worker saw is the number this counts.
+ */
+export interface LatestHumanReview {
+  reviewId: number
+  author: string
+  state: string
+  at: string
+  /** The review's comments on the code, in GitHub's order: the first is comment 1, as the brief numbers them. */
+  comments: { id: number; path: string; line?: number }[]
+  /** Ids above that GitHub shows a reply to: a row in the pull request's comment list with `in_reply_to_id` pointing at them. */
+  answered: number[]
+}
+
+/** Reads a pull request's newest human review. A read that fails is `undefined`; "no human review" is an empty one. */
+export type LatestHumanReviewReader = (repo: string, number: number) => Promise<LatestHumanReview | undefined>
+
+/** `comment 3`, `comments 1 and 2`: the word, the digit, and any `,`/`and`/`&`/`/`/`or` continuation of the run. */
+const COMMENT_WORD = /\bcomments?\s+#?(\d+)((?:\s*(?:,|and|&|\/|or)\s*#?\d+)*)/gi
+/** `#3` names a number; a `2.` line is the enumerated report the prose asks for. `#34` is 34, never 3. */
+const HASH_REF = /#(\d+)/g
+const LIST_ITEM = /^[ \t]*(\d+)[.)][ \t]+\S/gm
+
+/**
+ * The comment numbers a report names: "list each number with what you did", made readable. A bare count
+ * ("1485 passed") carries no marker and is deliberately not read as one.
+ */
+export function namedCommentNumbers(text: string): Set<number> {
+  const out = new Set<number>()
+  for (const m of text.matchAll(COMMENT_WORD)) {
+    out.add(Number(m[1]))
+    for (const d of (m[2] ?? '').matchAll(/\d+/g)) out.add(Number(d[0]))
+  }
+  for (const m of text.matchAll(HASH_REF)) out.add(Number(m[1]))
+  for (const m of text.matchAll(LIST_ITEM)) out.add(Number(m[1]))
+  return out
+}
+
+/** A report that speaks about the review at all is the one an unreadable review cannot be taken on its word for. */
+const CLAIMS_REVIEW = /\b(review|comment|answer|address)/i
+
+/**
+ * What a `ready` report owes the numbered comments of a human review (agent-inbox#2130): the numbering is
+ * produced by code and answered in prose, and prose was the only check — five numbered comments, two
+ * answered, a report saying "addressed the review", and the person re-reads their own unanswered comments.
+ * So the count moves to the report path: every comment of the newest human review must show a reply on
+ * GitHub (`in_reply_to_id`) or have its number named in the report, and the refusal names the numbers that
+ * have neither. An unreadable review refuses a report that speaks about the review and passes one that
+ * does not: the uncounted review cannot prove coverage, and it has no claim of coverage to check.
+ */
+export async function reviewCoverageProblems(
+  pullRequests: readonly string[],
+  read: LatestHumanReviewReader,
+  reportText: string,
+): Promise<EvidenceProblem[]> {
+  const problems: EvidenceProblem[] = []
+  const named = namedCommentNumbers(reportText)
+  for (const url of pullRequests) {
+    const ref = parsePull(url)
+    if (!ref) continue // report-tool.ts refuses a URL the router cannot follow; that refusal owns the wording
+    const review = await read(ref.repo, ref.number)
+    if (!review) {
+      if (CLAIMS_REVIEW.test(reportText)) {
+        problems.push({ url, missing: ['the reviews were not readable from GitHub, so no numbered comment is proven '
+          + 'answered, and a review answered on your own word is a review not counted — answer each comment with a '
+          + 'reply on GitHub, or report again once the read works and name the numbers there'] })
+      }
+      continue
+    }
+    const unanswered = review.comments
+      .map((c, i) => ({ n: i + 1, covered: review.answered.includes(c.id) || named.has(i + 1) }))
+      .filter(c => !c.covered)
+      .map(c => c.n)
+    if (unanswered.length) {
+      problems.push({ url, missing: [`comment${unanswered.length > 1 ? 's' : ''} ${unanswered.join(', ')} unanswered `
+        + `on its newest human review (${review.state.toLowerCase().replace(/_/g, ' ')} by ${review.author}): answer `
+        + 'each on GitHub with a reply to the comment, or name its number in this report with what you did — the '
+        + 'numbering is the one the review arrived with'] })
+    }
   }
   return problems
 }

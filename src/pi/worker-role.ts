@@ -8,8 +8,9 @@ import { reportTool, type AsyncReportTool } from './report-tool.ts'
 import { liveChildOfWorker, READY_GRACE_SECONDS } from './worker-stall.ts'
 import { chainRebaseLockTool } from './stack-tool.ts'
 import {
-  checksState, mergeEvidenceTool, mergeSurfaceProblems, MERGE_SURFACE_READING, MERGE_SURFACE_REFUSED,
-  MERGE_SURFACE_UNREADABLE, pullEvidenceReader, trunkChecksState, CI_STATE, type EvidenceProblem, type GhPull,
+  checksState, mergeEvidenceTool, mergeSurfaceProblems, reviewCoverageProblems, MERGE_SURFACE_READING,
+  MERGE_SURFACE_REFUSED, MERGE_SURFACE_UNREADABLE, pullEvidenceReader, trunkChecksState, CI_STATE,
+  type EvidenceProblem, type GhPull, type LatestHumanReview,
 } from './merge-evidence.ts'
 import { openRebaseLocks } from './stack.ts'
 import { guardExtension, type ToolCallPolicy } from './workspace.ts'
@@ -203,14 +204,19 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     }
     return ticketContract.gates
   }
-  const mergeGate = (state: string, pullRequests: readonly string[]): { block?: string } => {
+  const mergeGate = (state: string, pullRequests: readonly string[], summary: string): { block?: string } => {
     if (state !== 'ready' || env.PI_SUPERAGENT_MERGE_SURFACE !== 'true' || !pullRequests.length) return {}
     const key = pullRequests.join(',')
     if (!mergeRead || mergeRead.key !== key) {
       mergeRead = { key, settled: false, problems: [], failed: false }
       void ticketGates()
-      mergeSurfaceProblems(pullRequests, pullEvidence.read, ticketContract.gates).then(
-        problems => { if (mergeRead?.key === key) { mergeRead.problems = problems; mergeRead.settled = true } },
+      Promise.all([
+        mergeSurfaceProblems(pullRequests, pullEvidence.read, ticketContract.gates),
+        reviewCoverageProblems(pullRequests, humanReview.read, summary),
+      ]).then(
+        ([problems, coverage]) => {
+          if (mergeRead?.key === key) { mergeRead.problems = [...problems, ...coverage]; mergeRead.settled = true }
+        },
         error => {
           // A gate whose own read failed must not read as "the merge is proven", and must not pass the claim:
           // say what failed, and ask again once GitHub answers.
@@ -230,7 +236,7 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     if (call.toolName !== 'ticket_report') return
     const pulls = Array.isArray(call.input?.pullRequests)
       ? (call.input!.pullRequests as unknown[]).filter((p): p is string => typeof p === 'string') : []
-    const blocked = mergeGate(String(call.input?.state ?? ''), pulls)
+    const blocked = mergeGate(String(call.input?.state ?? ''), pulls, String(call.input?.summary ?? ''))
     if (blocked.block) return { block: true, reason: blocked.block }
   })
   
@@ -277,6 +283,35 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   // `gh pr merge` resolves against the checkout and arms whatever pull request that repository has (#1427).
   const armAutoMerge = (repo: string, pr: number, mergeMethod: string) =>
     gh(['pr', 'merge', String(pr), '--repo', repo, '--auto', `--${mergeMethod}`])
+  // The review coverage (agent-inbox#2130): the newest human review's comments on the code, in the 1..K
+  // numbering the review arrives with, and which of them GitHub shows a reply to. A pull request with no
+  // human review reads as an empty one; only a read that fails is `undefined`, which the gate counts as
+  // unproven coverage for a report that speaks about the review, never as proven coverage.
+  const humanReview = { read: async (repo: string, number: number): Promise<LatestHumanReview | undefined> => {
+    try {
+      const pull = await ghJson(['api', `repos/${repo}/pulls/${number}`]) as { user?: { login?: string } } | null
+      const reviews = await ghJson(['api', `repos/${repo}/pulls/${number}/reviews`]) as
+        { id?: number; state?: string; submitted_at?: string; user?: { login?: string; type?: string } }[] | null
+      const human = (Array.isArray(reviews) ? reviews : []).filter(r => r?.id
+        && r.user?.type !== 'Bot' && !/\[bot\]$/i.test(r.user?.login ?? '')
+        && (r.user?.login ?? '').toLowerCase() !== (pull?.user?.login ?? '').toLowerCase())
+      const latest = human.reduce<(typeof human)[number] | undefined>(
+        (best, r) => !best || Date.parse(r.submitted_at ?? '') > Date.parse(best.submitted_at ?? '') ? r : best, undefined)
+      if (!latest) return { reviewId: 0, author: '', state: 'NO_REVIEW', at: '', comments: [], answered: [] }
+      const rows = await ghJson(['api', `repos/${repo}/pulls/${number}/reviews/${latest.id}/comments`]) as
+        { id?: number; path?: string; line?: number }[] | null
+      const replies = await ghJson(['api', `repos/${repo}/pulls/${number}/comments`]) as
+        { in_reply_to_id?: number }[] | null
+      const top = (Array.isArray(rows) ? rows : []).filter(r => typeof r?.id === 'number')
+      const answeredBy = new Set((Array.isArray(replies) ? replies : [])
+        .map(r => r?.in_reply_to_id).filter((x): x is number => typeof x === 'number'))
+      return {
+        reviewId: latest.id!, author: latest.user?.login ?? '', state: latest.state ?? '', at: latest.submitted_at ?? '',
+        comments: top.map(r => ({ id: r.id!, path: r.path ?? '', ...(r.line ? { line: r.line } : {}) })),
+        answered: top.filter(r => answeredBy.has(r.id!)).map(r => r.id!),
+      }
+    } catch { return undefined }
+  } }
   // The tool is the worker's own readback, so it is offered wherever GitHub is reachable: with a token file the
   // router named, or the shell's own identity, which is what a bare `gh pr create` in that pane used.
   if (tokenFile || deps.gh) {

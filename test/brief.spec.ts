@@ -59,7 +59,7 @@ describe('how work reaches a repository', () => {
   })
 
   it('asks for every pull request of a multi-repository change, whose merge order the board computes', () => {
-    expect(pullBrief('o/r#7')).toMatch(/comments on the code numbered: answer every number[\s\S]*list each number with what you did/)
+    expect(pullBrief('o/r#7')).toMatch(/comments on the code numbered: answer every number[\s\S]*list each number with what you did[\s\S]*a ready report is refused while the newest human review has a numbered comment with no reply on\s+GitHub and no number named in the report/)
     expect(pullBrief('o/r#7')).toMatch(/several pull requests,\s+in one repository or across several, list every one in pullRequests: the board computes the merge order/)
   })
 
