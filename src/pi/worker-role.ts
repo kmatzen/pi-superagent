@@ -186,7 +186,8 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
   // is synchronous, so this is the report judge's shape, and the worker is told to call again in a moment.
   let mergeRead: { key: string; settled: boolean; problems: EvidenceProblem[]; failed: boolean } | undefined
   const ticketContract = { gates: [] as string[], read: false }
-  const contractGates = async (): Promise<string[]> => {
+  // Named to keep the `contractGates` import callable: shadowed, this memo's caller threw into its own catch and the gates read as "none".
+  const ticketContractGates = async (): Promise<string[]> => {
     if (!ticketContract.read) {
       ticketContract.read = true
       ticketContract.gates = await issueContractGates().catch(() => [])
@@ -198,7 +199,7 @@ export function workerRole(pi: WorkerPi, env: NodeJS.ProcessEnv, pollMs = 1000, 
     const key = pullRequests.join(',')
     if (!mergeRead || mergeRead.key !== key) {
       mergeRead = { key, settled: false, problems: [], failed: false }
-      void contractGates()
+      void ticketContractGates()
       mergeSurfaceProblems(pullRequests, pullEvidence.read, ticketContract.gates).then(
         problems => { if (mergeRead?.key === key) { mergeRead.problems = problems; mergeRead.settled = true } },
         error => {
