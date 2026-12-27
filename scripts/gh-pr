@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# gh-pr — open a pull request through `gh pr create` with the base pinned to the repository's default branch.
+#
+# The incident this exists for (kmatzen/pi-superagent #77, recorded in the harness runbook): a PR was opened
+# with --base set to a sibling feature branch because its author read the "merge after #76" note in the body
+# as a base ref. #76 squash-merged into trunk seconds before #77 merged into the branch #76 had just deleted:
+# both PRs looked green, the code never reached trunk, and a carrier PR with a cherry-pick repaired the loss.
+#
+# Dependency order is a merge order, not a base ref. gh-pr keeps them apart by construction:
+#   - it resolves the repository's default branch with `gh repo view` before creating anything;
+#   - it refuses (exit 1, naming defaultBranch) any --base that is not the default branch, regardless of any
+#     "merge after #NN" prose note, and never calls `gh pr create` in that case;
+#   - it pins the base to the default branch when --base is omitted;
+#   - it turns --after #NN into a "merge after #NN" line in the PR body, where ordering intent belongs.
+# There is no bypass flag on purpose: the agent that reaches for a bypass is the same agent that typed the
+# sibling base, so an escape hatch would leave the rule as prose with extra steps. A legitimate non-default
+# base (a release branch, a genuinely stacked sequence) is a design decision, not a runtime exception.
+#
+# usage: gh-pr create <gh pr create args...> [--after #NN]
+#   --after #NN        add the line "merge after #NN" to the PR body (kept exactly once if it is already there)
+#   --repo, -R <o/r>   the repository, passed through to gh exactly as gh pr create takes it
+# Arguments after `create` are forwarded to `gh pr create` unchanged; a call that opens with something other
+# than `create` is forwarded whole, so raw `gh pr create` arguments work too. The exit code is gh's, except
+# the refusals above, which exit 1. Set GH_BIN to point at a stub; the test suite (test/gh-pr.test.ts) uses
+# that hook.
+set -uo pipefail
+
+GH_BIN="${GH_BIN:-gh}"
+
+die() { echo "gh-pr: $*" >&2; exit 1; }
+
+args=()          # arguments forwarded to `gh pr create` verbatim (minus --base/--after, which are rebuilt)
+repo=()          # --repo value, also kept in args, needed early to resolve the default branch
+after=""
+base=""
+body=""
+bodyFile=""
+bodyFrom=0       # 1 = --body carried a string, 2 = --body-file carried a path
+
+argv=("$@")
+n=$#
+i=0
+while [ "$i" -lt "$n" ]; do
+  a="${argv[$i]}"; i=$((i + 1))
+  case "$a" in
+    create) [ "$i" -eq 1 ] && continue ;;  # the wrapper's own subcommand, not an argument for gh
+    --repo|-R) [ "$i" -lt "$n" ] || die "$a needs a value"; repo=("${argv[$i]}"); args+=("$a" "${argv[$i]}"); i=$((i + 1)) ;;
+    --repo=*)  repo=("${a#*=}"); args+=("$a") ;;
+    --base)    [ "$i" -lt "$n" ] || die "--base needs a value"; base="${argv[$i]}"; i=$((i + 1)) ;;
+    --base=*)  base="${a#*=}" ;;
+    --after)   [ "$i" -lt "$n" ] || die "--after needs a value"; after="${argv[$i]}"; i=$((i + 1)) ;;
+    --after=*) after="${a#*=}" ;;
+    --body)    [ "$i" -lt "$n" ] || die "--body needs a value"; body="${argv[$i]}"; bodyFrom=1; i=$((i + 1)) ;;
+    --body=*)  body="${a#*=}"; bodyFrom=1 ;;
+    --body-file) [ "$i" -lt "$n" ] || die "--body-file needs a value"; bodyFile="${argv[$i]}"; bodyFrom=2; i=$((i + 1)) ;;
+    --body-file=*) bodyFile="${a#*=}"; bodyFrom=2 ;;
+    *) args+=("$a") ;;
+  esac
+done
+
+note=""
+if [ -n "$after" ]; then
+  num="${after#\#}"
+  case "$num" in ('' | *[!0-9]*) die "--after wants a pull request number, got '$after'" ;; esac
+  note="merge after #$num"
+fi
+
+# Resolve the default branch from the repository itself, never from a memory of it. `gh repo view` takes the
+# repository as a positional argument (it has no --repo flag): --repo's value when given, the cwd's repo else.
+default="$("$GH_BIN" repo view ${repo[@]+"${repo[@]}"} --json defaultBranchRef -q .defaultBranchRef.name 2>&1)" \
+  || die "cannot resolve defaultBranch: gh repo view failed: $default"
+[ -n "$default" ] || die "cannot resolve defaultBranch: gh repo view returned no branch name"
+
+if [ -n "$base" ] && [ "$base" != "$default" ]; then
+  die "refusing: base '$base' is not the default branch.
+  defaultBranch: $default
+  A dependency is a merge order, not a base ref. Open against the default branch and write the order in the
+  body, e.g. gh-pr create --after #76 ... — the base is always $default, no prose note changes that."
+fi
+
+out=(pr create ${args[@]+"${args[@]}"})
+out+=(--base "$default")
+
+if [ -n "$note" ]; then
+  # Compose the final body from --body / --body-file plus the ordering note, and hand gh a file: the note must
+  # land in the body the reviewer reads, not in an argument that quoting can mangle.
+  current=""
+  case "$bodyFrom" in
+    1) current="$body" ;;
+    2) if [ "$bodyFile" = "-" ]; then current="$(cat)"; else
+         [ -f "$bodyFile" ] || die "cannot read --body-file: $bodyFile"
+         current="$(cat "$bodyFile")"
+       fi ;;
+  esac
+  case $'\n'"$current"$'\n' in
+    *$'\n'"$note"$'\n'*) : ;;  # the note is already a line of the body: keep the body as written
+    *) current="${current:+$current
+
+}$note" ;;
+  esac
+  bodyTmp="$(mktemp "${TMPDIR:-/tmp}/gh-pr-body.XXXXXX")"
+  printf '%s\n' "$current" > "$bodyTmp"
+  out+=(--body-file "$bodyTmp")
+elif [ "$bodyFrom" = 1 ]; then
+  out+=(--body "$body")
+elif [ "$bodyFrom" = 2 ]; then
+  out+=(--body-file "$bodyFile")
+fi
+
+exec "$GH_BIN" "${out[@]}"
