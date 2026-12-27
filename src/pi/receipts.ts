@@ -19,6 +19,8 @@ export interface ReportedRun {
   workspace?: string
   /** The bundle the router wrote of `branch`, when it could. A workspace is swept when the disk fills; this is not. */
   patch?: SavedPatch
+  /** GB of non-code scratch the router swept from the workspace over its cap as it accepted this report (agent-inbox#2132). */
+  scratchFreedGb?: number
 }
 
 const STILL_OPEN = 'The worker is still open: reply here to steer it, or close the issue to drop the ticket.'
@@ -191,6 +193,10 @@ export function receiptText(thread: string, origin: ReportOrigin, run: ReportedR
       const pulls = run.pullRequests?.length ? pullLines(run.pullRequests, tracker, pullReads) : ''
       const mergedTail = allMerged ? MERGED_ALREADY(named, pullReads) : ''
       const patch = run.branch ? patchLines(run.branch, run.workspace, run.patch) : ''
+      const scratch = run.state === 'ready' && run.scratchFreedGb
+        ? `\n\n**Scratch cleared:** the router swept ${run.scratchFreedGb} GB of non-code scratch (\`.tmp\`, \`.venv\`, `
+          + 'untracked files) that sat over the ticket workspace\u2019s cap, as it accepted this report.'
+        : ''
       const next = !run.wakeAt ? '' : checksPending
         ? `\n\nNext check: a fresh worker the moment its pull-request checks finish; a timed backstop looks at it at ${run.wakeAt.slice(11, 16)} UTC if nothing fires.`
         : `\n\nNext check: a fresh worker looks at it at ${run.wakeAt.slice(11, 16)} UTC.`
@@ -204,13 +210,13 @@ export function receiptText(thread: string, origin: ReportOrigin, run: ReportedR
         : `${freshHead}${pulls}${patch}${mergedTail}${next}`
       if (run.state === 'failed') return `${freshHead}${pulls}${patch}${mergedTail}\n\n${STILL_OPEN}`
       if (run.state === 'ready' && !pulls) {
-        if (!run.branch) return `${head}${patch}\n\n${FINISHED}`
+        if (!run.branch) return `${head}${patch}${scratch}\n\n${FINISHED}`
         const landed = run.patch ? isPublished(run.patch) : true
-        return `${head}${patch}\n\n${landed ? (opensPull(run.patch) ? FINISHED_PULL : FINISHED_PATCH) : UNDELIVERED}`
+        return `${head}${patch}${scratch}\n\n${landed ? (opensPull(run.patch) ? FINISHED_PULL : FINISHED_PATCH) : UNDELIVERED}`
       }
       // A merged pull request is not in review: the ticket ends when the follower sees it closed, and the receipt
       // says merged rather than asking for the merge that already happened.
-      if (run.state === 'ready' && pulls) return `${freshHead}${pulls}${mergedTail || `\n\n${(run.pullRequests?.length ?? 0) > 1 ? IN_REVIEW_MANY : IN_REVIEW}`}`
+      if (run.state === 'ready' && pulls) return `${freshHead}${pulls}${scratch}${mergedTail || `\n\n${(run.pullRequests?.length ?? 0) > 1 ? IN_REVIEW_MANY : IN_REVIEW}`}`
       return `${freshHead}${pulls}${mergedTail}`
     }
   }
