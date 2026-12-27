@@ -156,6 +156,18 @@ describe('the chain rebase lock', () => {
     expect(noRepo.execute('c', { action: 'acquire', branch: 'wt/report-bar', pr: 63, basePr: 62 }).isError,
       'a chain lock with no repository named is a question, not a lock').toBe(true)
   })
+
+  it('names the chain a holder holds — the question the bash guard asks a worker that skips the tool (agent-inbox#2126)', () => {
+    const c = useClock()
+    const { locks } = memoryLocks(c.clock)
+    expect(locks.heldBy('#62 (aaaa)'), 'no lock is held yet').toBeUndefined()
+    const first = locks.acquire(link62)
+    expect(first.granted).toBe(true)
+    expect(locks.heldBy('#62 (aaaa)')?.chain, 'the holder is asked by its own id').toBe(first.chain)
+    expect(locks.heldBy('#63 (bbbb)'), 'a worker that holds nothing is answered with nobody').toBeUndefined()
+    locks.release({ repo: REPO, holder: '#62 (aaaa)', branch: link62.branch, chain: first.chain })
+    expect(locks.heldBy('#62 (aaaa)'), 'the release gives the chain back, and the answer is nobody again').toBeUndefined()
+  })
 })
 
 describe('the merge wake for the link above', () => {
