@@ -1201,7 +1201,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
   // before the door, and git's work stays off the router's event loop (the 47 s sync-git tick is the scar).
   const announce = (ticket: Ticket, assignmentId: string, origin: ReportOrigin, run: ReportedRun, relaunched: boolean,
                      patch?: Promise<SavedPatch | undefined>, pullReads?: Promise<readonly PullReport[]>,
-                     scratch?: Promise<{ removed: string[], bytes: number } | undefined>): void => {
+                     scratch?: Promise<{ removed: string[], bytes: number } | undefined>): Promise<void> | void => {
     const channel = ticket.channels[0]
     if (!channel) return
     const said = origin === 'launch' ? ''
@@ -1217,8 +1217,9 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     }
     // Synchronous when nothing is in flight: the receipt of a report that closes its issue must be on the thread
     // before the door closes, and a promise — even a resolved one — puts it after (the close is in this tick).
-    if (!patch && !pullReads && !scratch) send()
-    else void Promise.all([patch ?? Promise.resolve(undefined), pullReads ?? Promise.resolve([]), scratch ?? Promise.resolve(undefined)])
+    // The caller gets the promise so the ticket ends only after its receipt lands.
+    if (!patch && !pullReads && !scratch) { send(); return }
+    return Promise.all([patch ?? Promise.resolve(undefined), pullReads ?? Promise.resolve([]), scratch ?? Promise.resolve(undefined)])
       .then(([saved, reads, cleared]) => send(saved, reads, cleared), () => send())
   }
   // One fresh worker per crash, per ticket per process; the engine's retry requeues comments the dead one never read.
@@ -1290,7 +1291,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
           })
           .catch(() => undefined)
       : undefined
-    announce(ticket, assignmentId, origin, run, fresh, patch, reads, scratch)
+    const announced = announce(ticket, assignmentId, origin, run, fresh, patch, reads, scratch)
     if (run.pullRequests?.length) { tracker.ordered(repos.tickets.get(ticket.id) ?? ticket, run.pullRequests); refreshTracker(ticket.id) }
     // The operator's rule 2026-11-08 and its 2026-11-09 extension: a worker gives up its agent, tab and slot
     // whenever a person is the only thing it can be waiting for — it asked, it needs an answer, or it finished
@@ -1304,6 +1305,10 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     pullEnded(ticket.id)
     // The report the person reads has gone out; these two bound what a finished ticket can do next.
     if (origin === 'worker') capRepeats(repos.tickets.get(ticket.id) ?? ticket, run)
+    // The close waits on a receipt in flight: the door shuts only after its words are on the thread (as the sync path did).
+    const endTicket = (): void => { finishIssue(ticket.id) }
+    if (announced) void announced.then(endTicket, endTicket)
+    else endTicket()
     // A settled report writes the freshness baseline down at the moment it lands, so the FIRST dispatch that
     // repeats it is the withheld one. Measured 2026-11-09: #213's three sessions in 25 minutes and #289's
     // thirteen were runs 2 and onward — a ticket whose receipt says "the pull request waits for a merge", with
@@ -1314,7 +1319,6 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       const settled = repos.tickets.get(ticket.id)
       if (settled && !settled.ended) void freshness.note(settled)
     }
-    finishIssue(ticket.id)
   }
   // A worker's working notes go to the next worker on its ticket and never to the issue: told to put what to check next in
   // the summary, a worker posted its to-do list as the ticket's update (2026-11-13).

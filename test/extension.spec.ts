@@ -2424,7 +2424,8 @@ describe('a pull request per ticket', () => {
     const f = fixture(true, undefined, undefined, undefined, { pullApi: pullsFake().api })
     const ticket = await working(f, '500')
     f.workers[0]!.report!({ state: 'ready', summary: 'the staging keys rotate on Fridays' })
-    await f.running.tick()
+    // The close waits on the receipt now (agent-inbox#2132): the report-boundary sweep can hold it a beat.
+    await until(() => f.closes.includes(500))
     expect(ticket().ended).toMatchObject({ outcome: 'completed' })
     expect(f.receipts('500')).toMatch(/ends with the report[\s\S]*nothing runs it now/)
     expect(f.closes, 'the issue leaves intake\'s hearing').toEqual([500])

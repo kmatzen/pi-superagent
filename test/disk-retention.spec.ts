@@ -429,6 +429,8 @@ describe('the sweep a ready report triggers (agent-inbox#2132)', () => {
       writeFileSync(join(dir, WORKER_TMP, '.gitignore'), '*\n')
       writeFileSync(join(dir, WORKER_TMP, 'old'), 'old bytes')
       writeFileSync(join(dir, WORKER_TMP, 'new'), 'new bytes')
+      aged(join(dir, WORKER_TMP, 'old'), 3_000)
+      aged(join(dir, WORKER_TMP, 'new'), 1_000)
       mkdirSync(join(dir, 'repo', '.venv'), { recursive: true })
       writeFileSync(join(dir, 'repo', '.venv', 'python'), 'env')
     })
