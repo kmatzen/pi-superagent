@@ -5,17 +5,25 @@ one it finds, or close the tab? Small differences in timing matter here. These m
 TLC, the TLA+ model checker, explore the possible orderings within a set of bounds. Start with
 the model closest to the code you’re changing.
 
-| Specification | Code it models | Distinct states |
+| Configuration | Code it models | Distinct states |
 | --- | --- | ---: |
-| [Ticket.tla](Ticket.tla) | Ticket lifecycle in `src/core/` | 924,784 |
-| [Intake.tla](Intake.tla) | GitHub polling in `src/pi/source-github.ts`, and the ready sweep's trigger at `engine.receive` | 385,777 |
-| [IntakeGrant.tla](IntakeGrant.tla) | Who may start a worker: `isAuthorizedIssue`, the poll's admit, and the ungated `commentTriggers` in `src/pi/source-github.ts` | 2,625 with the comment grant, 1,235 as shipped |
-| [Sweep.tla](Sweep.tla) | The ready sweep's own rules in `Intake.sweep` (`src/core/intake.ts`) | 482 |
-| [Workers.tla](Workers.tla) | Worker records and herdr tabs in `src/pi/herdr-workers.ts` | 94 |
-| [TicketBudget.tla](TicketBudget.tla) | The launch budget a ticket may spend: `standingAskEntitled` + `regrant` in `src/pi/extension.ts`, and `REGRANT_CAP`'s per-day window | 24 with the refill, 18 without |
-| [Triage.tla](Triage.tla) | Triage, not labels: thread revisions, the Decision answered against them, source budgets, and sweep eligibility (`src/core/intake.ts`) | reported by `scripts/check-formal` |
-| [Compaction.tla](Compaction.tla) | An extension's compaction request against pi-core's own compaction in `pi-context` | 17 |
-| [GoalLifecycle.tla](GoalLifecycle.tla) | Goal states, pauses, and who an abort blames in `pi-goal-x` | 14 |
+| [`Ticket.cfg`](Ticket.cfg) | Ticket lifecycle in `src/core/` | 924,784 |
+| [`Intake.cfg`](Intake.cfg) | GitHub polling in `src/pi/source-github.ts`, and the ready sweep's trigger at `engine.receive` | 385,777 |
+| [`IntakeGrant-shipped.cfg`](IntakeGrant-shipped.cfg) | Who may start a worker: `isAuthorizedIssue`, the poll's admit, and the ungated `commentTriggers` in `src/pi/source-github.ts` | 1,235 |
+| [`IntakeGrant-comment.cfg`](IntakeGrant-comment.cfg) | Who may start a worker: `isAuthorizedIssue`, the poll's admit, and the ungated `commentTriggers` in `src/pi/source-github.ts` | 2,625 |
+| [`IntakeGrant-comment-quiet.cfg`](IntakeGrant-comment-quiet.cfg) | Who may start a worker: `isAuthorizedIssue`, the poll's admit, and the ungated `commentTriggers` in `src/pi/source-github.ts` | 1,425 |
+| [`IntakeGrant-opsoauto.cfg`](IntakeGrant-opsoauto.cfg) | Who may start a worker: `isAuthorizedIssue`, the poll's admit, and the ungated `commentTriggers` in `src/pi/source-github.ts` | 32 |
+| [`IntakeGrant-nogate.cfg`](IntakeGrant-nogate.cfg) | Who may start a worker: `isAuthorizedIssue`, the poll's admit, and the ungated `commentTriggers` in `src/pi/source-github.ts` | 32 |
+| [`Sweep.cfg`](Sweep.cfg) | The ready sweep's own rules in `Intake.sweep` (`src/core/intake.ts`) | 482 |
+| [`TicketBudget-refill.cfg`](TicketBudget-refill.cfg) | The launch budget a ticket may spend: `standingAskEntitled` + `regrant` in `src/pi/extension.ts`, and `REGRANT_CAP`'s per-day window | 24 |
+| [`TicketBudget-nofill.cfg`](TicketBudget-nofill.cfg) | The launch budget a ticket may spend: `standingAskEntitled` + `regrant` in `src/pi/extension.ts`, and `REGRANT_CAP`'s per-day window | 18 |
+| [`Workers.cfg`](Workers.cfg) | Worker records and herdr tabs in `src/pi/herdr-workers.ts` | 94 |
+| [`Triage.cfg`](Triage.cfg) | Triage, not labels: thread revisions, the Decision answered against them, source budgets, and sweep eligibility (`src/core/intake.ts`) | 104,128 |
+| [`Triage-gated.cfg`](Triage-gated.cfg) | Triage, not labels: thread revisions, the Decision answered against them, source budgets, and sweep eligibility (`src/core/intake.ts`) | — (initial state) |
+| [`Compaction.cfg`](Compaction.cfg) | An extension's compaction request against pi-core's own compaction in `pi-context` | 17 |
+| [`CompactionLegacy.cfg`](CompactionLegacy.cfg) | An extension's compaction request against pi-core's own compaction in `pi-context` | 9 |
+| [`GoalLifecycle.cfg`](GoalLifecycle.cfg) | Goal states, pauses, and who an abort blames in `pi-goal-x` | 14 |
+| [`GoalLifecycleLegacy.cfg`](GoalLifecycleLegacy.cfg) | Goal states, pauses, and who an abort blames in `pi-goal-x` | 11 |
 
 `TicketBudget.tla` answers a question the lifecycle specs above cannot: `Ticket.tla`'s R7 carries the escape
 clause `\/ Len(tickets[k].asg) = MaxAsg`, so it is satisfied the moment a ticket runs out of launches and says

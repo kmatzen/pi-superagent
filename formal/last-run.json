@@ -1,0 +1,138 @@
+[
+  {
+    "cfg": "Compaction",
+    "module": "Compaction",
+    "states": 38,
+    "distinct": 17,
+    "verdict": "pass",
+    "ts": "2026-12-27T16:58:39Z"
+  },
+  {
+    "cfg": "CompactionLegacy",
+    "module": "Compaction",
+    "states": 9,
+    "distinct": 9,
+    "verdict": "Invariant C1 is violated",
+    "ts": "2026-12-27T16:58:40Z"
+  },
+  {
+    "cfg": "GoalLifecycle",
+    "module": "GoalLifecycle",
+    "states": 22,
+    "distinct": 14,
+    "verdict": "pass",
+    "ts": "2026-12-27T16:58:41Z"
+  },
+  {
+    "cfg": "GoalLifecycleLegacy",
+    "module": "GoalLifecycle",
+    "states": 13,
+    "distinct": 11,
+    "verdict": "Invariant C1 is violated",
+    "ts": "2026-12-27T16:58:42Z"
+  },
+  {
+    "cfg": "Intake",
+    "module": "Intake",
+    "states": 2125934,
+    "distinct": 385777,
+    "verdict": "pass",
+    "ts": "2026-12-27T17:10:40Z"
+  },
+  {
+    "cfg": "IntakeGrant-comment",
+    "module": "IntakeGrant",
+    "states": 14156,
+    "distinct": 2625,
+    "verdict": "pass",
+    "ts": "2026-12-27T17:11:46Z"
+  },
+  {
+    "cfg": "IntakeGrant-comment-quiet",
+    "module": "IntakeGrant",
+    "states": 7414,
+    "distinct": 1425,
+    "verdict": "pass",
+    "ts": "2026-12-27T17:11:01Z"
+  },
+  {
+    "cfg": "IntakeGrant-nogate",
+    "module": "IntakeGrant",
+    "states": 52,
+    "distinct": 32,
+    "verdict": "Invariant S1_LaunchIsAskedFor is violated",
+    "ts": "2026-12-27T17:11:47Z"
+  },
+  {
+    "cfg": "IntakeGrant-opsoauto",
+    "module": "IntakeGrant",
+    "states": 52,
+    "distinct": 32,
+    "verdict": "Invariant S4_NoUnaskedAutomationStart is violated",
+    "ts": "2026-12-27T17:11:48Z"
+  },
+  {
+    "cfg": "IntakeGrant-shipped",
+    "module": "IntakeGrant",
+    "states": 6132,
+    "distinct": 1235,
+    "verdict": "Temporal properties were violated",
+    "ts": "2026-12-27T17:11:49Z"
+  },
+  {
+    "cfg": "Sweep",
+    "module": "Sweep",
+    "states": 2337,
+    "distinct": 482,
+    "verdict": "pass",
+    "ts": "2026-12-27T17:11:50Z"
+  },
+  {
+    "cfg": "Ticket",
+    "module": "Ticket",
+    "states": 5401881,
+    "distinct": 924784,
+    "verdict": "pass",
+    "ts": "2026-12-27T17:24:37Z"
+  },
+  {
+    "cfg": "TicketBudget-nofill",
+    "module": "TicketBudget",
+    "states": 46,
+    "distinct": 18,
+    "verdict": "Temporal properties were violated",
+    "ts": "2026-12-27T17:24:38Z"
+  },
+  {
+    "cfg": "TicketBudget-refill",
+    "module": "TicketBudget",
+    "states": 87,
+    "distinct": 24,
+    "verdict": "pass",
+    "ts": "2026-12-27T17:24:38Z"
+  },
+  {
+    "cfg": "Triage",
+    "module": "Triage",
+    "states": 1205029,
+    "distinct": 104128,
+    "verdict": "pass",
+    "ts": "2026-12-27T17:27:59Z"
+  },
+  {
+    "cfg": "Triage-gated",
+    "module": "Triage",
+    "states": null,
+    "distinct": null,
+    "verdict": "Invariant T5_EveryExclusionIsNamed is violated",
+    "ts": "2026-12-27T17:24:39Z"
+  },
+  {
+    "cfg": "Workers",
+    "module": "Workers",
+    "states": 357,
+    "distinct": 94,
+    "verdict": "pass",
+    "ts": "2026-12-27T17:28:00Z"
+  }
+]

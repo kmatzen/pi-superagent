@@ -15,22 +15,34 @@ models ask who may start a worker, what the triage lane may drop, when the ready
 and how many launches a ticket may spend. The compaction and goal models carry pi-context's deferred
 compaction and pi-goal-x's abort attribution, one conversation and one goal apiece.
 
-| Specification | Models | States explored (distinct) | Claims |
-| --- | --- | --- | --- |
-| [`Ticket.tla`](../formal/Ticket.tla) | the engine's ticket lifecycle (`src/core`) | 12,325,891 (1,398,882) | 7 |
-| [`Intake.tla`](../formal/Intake.tla) | the GitHub source (`source-github.ts`) | 565,551 (113,281) | 6 |
-| [`IntakeGrant.tla`](../formal/IntakeGrant.tla) | intake authorization: the gate, the poll's admit, the comment path (`source-github.ts`) | 2,625 (6 designs' runs, 32–2,625) | 6 |
-| [`Sweep.tla`](../formal/Sweep.tla) | the ready sweep's own rules (`Intake.sweep`, `src/core/intake.ts`) | — (482) | 8 |
-| [`TicketBudget.tla`](../formal/TicketBudget.tla) | the launch budget a ticket may spend (`standingAskEntitled` + `regrant`, `REGRANT_CAP` in `src/pi/extension.ts`) | — (24 refill, 18 no-refill) | 3 |
-| [`Workers.tla`](../formal/Workers.tla) | worker records, tabs and agents (`herdr-workers.ts`) | 347 (94) | 5 |
-| [`Triage.tla`](../formal/Triage.tla) | triage, not labels: thread revisions, the Decision answered against them, source budgets, sweep eligibility (`src/core/intake.ts`) | — (see `scripts/check-formal`) | 6 |
+| Configuration | Model | States explored (distinct) | Claims | Verdict |
+| --- | --- | --- | --- | --- |
+| [`Ticket.cfg`](../formal/Ticket.cfg) | the engine's ticket lifecycle (`src/core`) | 924,784 | 7 | pass |
+| [`Intake.cfg`](../formal/Intake.cfg) | the GitHub source (`source-github.ts`) | 385,777 | 6 | pass |
+| [`IntakeGrant-shipped.cfg`](../formal/IntakeGrant-shipped.cfg) | intake authorization: the gate, the poll's admit, the comment path (`source-github.ts`) | 1,235 | 6 | Temporal properties were violated |
+| [`IntakeGrant-comment.cfg`](../formal/IntakeGrant-comment.cfg) | intake authorization: the gate, the poll's admit, the comment path (`source-github.ts`) | 2,625 | 6 | pass |
+| [`IntakeGrant-comment-quiet.cfg`](../formal/IntakeGrant-comment-quiet.cfg) | intake authorization: the gate, the poll's admit, the comment path (`source-github.ts`) | 1,425 | 6 | pass |
+| [`IntakeGrant-opsoauto.cfg`](../formal/IntakeGrant-opsoauto.cfg) | intake authorization: the gate, the poll's admit, the comment path (`source-github.ts`) | 32 | 6 | Invariant S4_NoUnaskedAutomationStart is violated |
+| [`IntakeGrant-nogate.cfg`](../formal/IntakeGrant-nogate.cfg) | intake authorization: the gate, the poll's admit, the comment path (`source-github.ts`) | 32 | 6 | Invariant S1_LaunchIsAskedFor is violated |
+| [`Sweep.cfg`](../formal/Sweep.cfg) | the ready sweep's own rules (`Intake.sweep`, `src/core/intake.ts`) | 482 | 8 | pass |
+| [`TicketBudget-refill.cfg`](../formal/TicketBudget-refill.cfg) | the launch budget a ticket may spend (`standingAskEntitled` + `regrant`, `REGRANT_CAP` in `src/pi/extension.ts`) | 24 | 3 | pass |
+| [`TicketBudget-nofill.cfg`](../formal/TicketBudget-nofill.cfg) | the launch budget a ticket may spend (`standingAskEntitled` + `regrant`, `REGRANT_CAP` in `src/pi/extension.ts`) | 18 | 3 | Temporal properties were violated |
+| [`Workers.cfg`](../formal/Workers.cfg) | worker records, tabs and agents (`herdr-workers.ts`) | 94 | 5 | pass |
+| [`Triage.cfg`](../formal/Triage.cfg) | triage, not labels: thread revisions, the Decision answered against them, source budgets, sweep eligibility (`src/core/intake.ts`) | 104,128 | 6 | pass |
+| [`Triage-gated.cfg`](../formal/Triage-gated.cfg) | triage, not labels: thread revisions, the Decision answered against them, source budgets, sweep eligibility (`src/core/intake.ts`) | — (initial state) | 6 | Invariant T5_EveryExclusionIsNamed is violated |
+| [`Compaction.cfg`](../formal/Compaction.cfg) | pi-context's deferred compaction against pi-core's own, one conversation (`pi-context`) | 17 | 5 | pass |
+| [`CompactionLegacy.cfg`](../formal/CompactionLegacy.cfg) | pi-context's deferred compaction against pi-core's own, one conversation (`pi-context`) | 9 | 5 | Invariant C1 is violated |
+| [`GoalLifecycle.cfg`](../formal/GoalLifecycle.cfg) | pi-goal-x's abort attribution, one goal (`pi-goal-x`) | 14 | 6 | pass |
+| [`GoalLifecycleLegacy.cfg`](../formal/GoalLifecycleLegacy.cfg) | pi-goal-x's abort attribution, one goal (`pi-goal-x`) | 11 | 6 | Invariant C1 is violated |
 
 The States column carries the distinct-state count — each state counted once — that the last
 complete `scripts/check-formal` run recorded in
 [formal/last-run.json](../formal/last-run.json); that receipt also carries each configuration's
-total states generated and its completion time. A `Configuration` cell that names a verdict is a
+total states generated and its completion time. A `Verdict` cell that names a verdict is a
 row whose result *is* a counterexample: `scripts/check-formal` requires that verdict and fails the
-day it stops reproducing. `test/formal-doc-table.spec.ts` compares this table, the count sentence
+day it stops reproducing. A States cell of `—` is a counterexample TLC finds in the initial state
+(`Triage-gated`): the run stops at that first state, so TLC prints no state counts to quote.
+`test/formal-doc-table.spec.ts` compares this table, the count sentence
 above, and [formal/README.md](../formal/README.md)'s state column against that receipt and against
 the configurations on disk, so this page cannot quote a number no current model reaches. All listed
 properties hold within the bounds below. TLC also caught two errors in the models themselves, one
