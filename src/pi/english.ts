@@ -1,16 +1,19 @@
 /** Workers write in English. The fleet's default model drifted into Chinese and opened four pull requests with Chinese
- *  bodies (2026-11-12), so every text a worker publishes is checked before it leaves. */
+ *  bodies (2026-11-12), so every text a worker publishes is checked before it leaves. That model family is CJK, but the
+ *  brief promises any language, so the table names every non-Latin script, not one range (agent-inbox#2138). */
 import { readFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 
-const CJK = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uff66-\uff9f]/gu
+const NON_LATIN_SCRIPTS = ['Cyrillic', 'Greek', 'Armenian', 'Georgian', 'Arabic', 'Hebrew', 'Thai', 'Devanagari',
+  'Han', 'Hiragana', 'Katakana', 'Hangul'] as const
+const NON_LATIN = new RegExp(NON_LATIN_SCRIPTS.map(s => `\\p{Script=${s}}`).join('|'), 'gu')
 /** A short quote (an error message, a file name) passes; a sentence does not. */
 export const NON_ENGLISH_LIMIT = 10
 
 export const NOT_ENGLISH = 'Not sent: this text is not in English. Write every pull request, issue, comment, commit message and '
   + 'ticket_report in English, whatever language you think in, then send it again.'
 
-export const nonEnglish = (text: string): boolean => (text.match(CJK) ?? []).length >= NON_ENGLISH_LIMIT
+export const nonEnglish = (text: string): boolean => (text.match(NON_LATIN) ?? []).length >= NON_ENGLISH_LIMIT
 
 export const PUBLISHES = /\bgh\s+(?:pr|issue)\s+(?:create|edit|comment|review)\b|\bgh\s+api\b|\bgit\b[^|;&\n]*\b(?:commit|tag)\b/
 /** `--body-file`, `-F`/`--file` (gh, git commit) and `gh api` fields read with `@`: text that lives in a file. */

@@ -18,6 +18,28 @@ describe('english', () => {
     expect(nonEnglish('The dataset label "中文标签" is misspelled; fixed it.'), 'a four-character quote is fine').toBe(false)
   })
 
+  it('flags a run of any non-Latin script, not only the CJK ranges', () => {
+    // agent-inbox#2138: the brief promises "any language"; the single CJK class from the 2026-11-12 incident let
+    // the Cyrillic body below through on main. The script table closes the gap; short quotes keep passing.
+    expect(nonEnglish('Это тело pull request, пожалуйста смержите его сейчас'), 'a Cyrillic PR body').toBe(true)
+    expect(nonEnglish('fix: διορθώνει τη φόρτωση των βαρών του επιπέδου προσοχής'), 'a Greek commit message').toBe(true)
+    expect(nonEnglish('The build failed with "内存不足" (out of memory) at rank 3.'), 'a quoted CJK error line is not a body').toBe(false)
+    expect(nonEnglish('The log line "Ошибка" names the loader.'), 'a short Cyrillic quote is not a body').toBe(false)
+  })
+
+  it('knows every non-Latin script the table names', () => {
+    const bodies: Record<string, string> = {
+      Arabic: 'هذا نص عربي يصف تغييرات السلسلة',
+      Hebrew: 'זו היא הודעת קומיט מתארת תיקון טוען המשקולות',
+      Thai: 'แก้ไขการโหลดน้ำหนักของชั้นความสนใจแล้ว',
+      Devanagari: 'यह कमिट संदेश भार लोडर की मरम्मत बताता है',
+      Armenian: 'սա նկարագրում է ուշադրության շերտի ուղղումը',
+      Georgian: 'ეს ტექსტი აღწერს მუხტის ჩატვირთვის გასწორებას',
+    }
+    for (const [script, body] of Object.entries(bodies)) expect(nonEnglish(body), script).toBe(true)
+    expect(nonEnglish('Cette correction répare le chargeur de poids.'), 'Latin-script languages stay allowed').toBe(false)
+  })
+
   it('reads what a command publishes, files included, and nothing from commands that publish nothing', () => {
     const ws = tmp()
     mkdirSync(join(ws, 'app'))
