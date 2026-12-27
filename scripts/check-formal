@@ -6,6 +6,30 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# --only <config> selects one configuration by its cfg basename; repeat it for more. No flags runs the
+# full suite, so the nightly job is unchanged; the repeatable flag is what lets the PR gate (ci.yml
+# formal-fast) carry only the sub-minute configurations.
+ONLY=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --only)
+      [ $# -ge 2 ] && [ -n "${2:-}" ] || { echo "check-formal: --only needs a configuration name"; exit 2; }
+      ONLY="$ONLY $2"; shift 2 ;;
+    --only=*) ONLY="$ONLY ${1#--only=}"; shift ;;
+    -h|--help)
+      echo "usage: check-formal [--only <config>]...   (no --only: every formal/*.cfg)"; exit 0 ;;
+    *) echo "check-formal: unknown argument: $1"; exit 2 ;;
+  esac
+done
+# A typo'd --only name must fail at once, not "pass" by selecting nothing.
+for want in $ONLY; do
+  [ -f "formal/$want.cfg" ] || { echo "check-formal: no formal/$want.cfg for --only $want"; exit 2; }
+done
+selected() {
+  case " $ONLY " in *" $1 "*) return 0 ;; esac
+  [ -z "${ONLY# }" ]
+}
+
 # A version, not "latest": the jar is executed, so an unverified upstream release must not run here — and not
 # in the nightly CI job either (audit 2026-11-11). Bump TLA2TOOLS_VERSION deliberately; the cache path carries
 # the version, so a bump fetches fresh and leaves the old jar alone.
@@ -49,8 +73,11 @@ mod_of()    { sed -n 's/^\\\* SPEC \([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*$/\1/p'
 expect_of() { sed -n 's/^\\\* EXPECT "\(.*\)"[[:space:]]*$/\1/p' "$1" | sed -n 1p; }
 
 rc=0
+ran=0
 for cfg in formal/*.cfg; do
   name="$(basename "${cfg%.cfg}")"
+  selected "$name" || continue
+  ran=$((ran + 1))
   mod="$(mod_of "$cfg")"
   spec="formal/${mod:-$name}"
   expect="$(expect_of "$cfg")"
@@ -84,5 +111,6 @@ for cfg in formal/*.cfg; do
   fi
   rm -f "$out"
 done
+[ "$rc" = 0 ] && [ "$ran" = 0 ] && { echo "check-formal: no configuration ran (--only matched nothing?)"; exit 2; }
 [ "$rc" = 0 ] && echo "check-formal: proof complete — every reachable state checked"
 exit "$rc"
