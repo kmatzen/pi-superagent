@@ -172,8 +172,12 @@ operator can see whether it needs help or is simply waiting for a build.
 **Keep tool use within the assignment.** Worker tool hooks check file edits and writes against the
 ticket workspace, block configured commands and disable delegation by default. The prepare hook
 also gets a PATH with shims for blocked commands. Operators can use these controls to restrict
-personal tools such as `gh`. The brief asks workers sharing the machine to run builds sequentially,
-bound parallel jobs and clean up processes when they finish.
+personal tools such as `gh`. The brief asks workers sharing the machine to run builds sequentially
+and bound parallel jobs. Clean-up of processes is code, not ask: `ticket_report` refuses a `ready`
+report while a process the run started is alive past a two-minute grace window, naming its pid and
+command, so the worker stops it and re-reports, or reports `waiting` with `wakeInMinutes` when that
+process is the work still running (agent-inbox#2037, after one `ssh` held a pod 3 h 32 m past a
+`ready` report).
 
 **Replace a crashed worker once.** The engine records the failed attempt, frees its slot and
 requeues unread comments. The replacement gets the original workspace and a brief explaining the

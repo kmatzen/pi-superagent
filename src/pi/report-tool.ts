@@ -1,5 +1,6 @@
 import { parsePull } from './pulls.ts'
 import { REPORT_EXAMPLES, REPORT_WRITING } from './voice.ts'
+import { ageOf, type LiveChildProbe } from './worker-stall.ts'
 
 export interface ReportTool {
   name: string
@@ -35,6 +36,11 @@ export type Reporter = (state: string, summary: string, question?: string | null
 export const WAKE_MIN = 5
 export const WAKE_MAX = 360
 
+export interface ReportToolDeps {
+  /** The assignment's process tree read at report time. The worker role wires its own scope; a process hosting no worker leaves it out. */
+  liveChild?: LiveChildProbe
+}
+
 const NOT_RECORDED = 'not recorded: this ticket has no running worker, so nothing was written to it and no reply was posted. '
   + 'End your turn now. A comment on the issue starts the work again; reporting again reaches nobody.'
 
@@ -56,7 +62,7 @@ const LOCAL_DELIVERY_HELP = 'a ready report means GitHub holds the work. Push th
   + 'Measured on agent-inbox#1504: a bundle in the state directory, a closed ticket, no branch on GitHub. '
   + 'Nothing was reported; call ticket_report again.'
 
-export function reportTool(report: Reporter): ReportTool {
+export function reportTool(report: Reporter, deps: ReportToolDeps = {}): ReportTool {
   return {
     name: 'ticket_report', label: 'Report the ticket result',
     description: 'Report the result of this ticket. Call it once, at the end. state=blocked requires one yes/no question for the operator. '
@@ -105,6 +111,12 @@ export function reportTool(report: Reporter): ReportTool {
         const handed = !pulls.length && BOX_PATH.test(published) && PUSH_BY_A_PERSON.test(published)
         if (named || handed) {
           return refuse(`ready refused: the report ${named ? 'names a git bundle or patch archive as the deliverable' : 'hands a person a path on this box to push'}, and that is not delivery. ${LOCAL_DELIVERY_HELP}`)
+        }
+        // agent-inbox#2037: `ready` frees the slot a live child keeps hot (git 715ca8f: one `ssh`, 3 h 32 m); `waiting` is left open so a parked worker is never pushed to kill the child it awaits.
+        const child = deps.liveChild?.()
+        if (child) {
+          return refuse(`ready refused: pid ${child.pid} (\`${child.command}\`, ${ageOf(child.ageSeconds)} old) is a process this run started and has not closed, and a ready report frees the slot while it keeps the machine. `
+            + 'Stop it, then call ticket_report again; if the work it is doing belongs to the ticket, report waiting with wakeInMinutes instead.')
         }
       }
       if (a.state === 'waiting' && wake === undefined) {
