@@ -1982,6 +1982,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         cwd: workspace.dir, agentDir: sdk.getAgentDir(),
         extensionFactories: [guardExtension({
           blocked: cfg.blockedCommands ?? [], workspace: workspace.dir, allowDelegation: cfg.allowDelegation ?? false,
+          stateDir: cfg.dataDir,
         })],
       })
       await resourceLoader.reload()
