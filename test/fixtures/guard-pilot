@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# FAKE_HERDR_ENGINE for the guard-armed engine case. fake-herdr records the launcher's pid, and a test runner
+# SIGTERMs the process groups it manages -- a guard behind that pid answers the runner's housekeeping with a
+# refusal (observed under vitest; a bash parent never fires it). setsid gives the engine a session of its own;
+# this shim sits at the recorded pid, ignores the runner's stop signals, and the guard answers only targeted
+# kills and stop_engine's -- all of them after the marker. macOS has no setsid: the exec path keeps the
+# recorded pid, which is the engine identity engine_pids reads there (panel.pid).
+dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if command -v setsid >/dev/null 2>&1; then
+  setsid "${GUARD_NODE_BIN:-node}" "$dir/guard-engine.ts" &
+  child=$!
+  trap 'kill "$child" 2>/dev/null' EXIT
+  trap '' TERM INT
+  while kill -0 "$child" 2>/dev/null; do sleep 0.2; done
+  exit 0
+fi
+exec "${GUARD_NODE_BIN:-node}" "$dir/guard-engine.ts"
