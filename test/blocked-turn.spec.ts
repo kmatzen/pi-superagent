@@ -175,10 +175,10 @@ describe('a turn blocked on a network child (agent-inbox#1688)', () => {
 describe('the probe that reads the tree', () => {
   it('names the oldest network child at least this old, and no other process', () => {
     const procs = [
-      { pid: 10, comm: 'bash', command: 'bash -c ssh gpu-remote-0 tail -f log', ageSeconds: 12700 },
-      { pid: 11, comm: 'ssh', command: 'ssh -n -o ConnectTimeout=15 gpu-remote-0 tail -f chain.log', ageSeconds: 12600 },
-      { pid: 12, comm: 'ssh', command: 'ssh gpu-remote-1 nvidia-smi', ageSeconds: 60 },
-      { pid: 13, comm: 'cc1plus', command: 'cc1plus -o kernel.o kernel.cu', ageSeconds: 12800 },
+      { pid: 10, comm: 'bash', command: 'bash -c ssh gpu-remote-0 tail -f log', ageSeconds: 12700, startTicks: 1000 },
+      { pid: 11, comm: 'ssh', command: 'ssh -n -o ConnectTimeout=15 gpu-remote-0 tail -f chain.log', ageSeconds: 12600, startTicks: 1100 },
+      { pid: 12, comm: 'ssh', command: 'ssh gpu-remote-1 nvidia-smi', ageSeconds: 60, startTicks: 13100 },
+      { pid: 13, comm: 'cc1plus', command: 'cc1plus -o kernel.o kernel.cu', ageSeconds: 12800, startTicks: 900 },
     ]
     const hit = stalledNetworkChild(procs, 3600)
     expect(hit?.comm).toBe('ssh')
