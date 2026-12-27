@@ -8,12 +8,14 @@ import {
   childDirs,
   countCredentials,
   credentialFix,
+  credentialFingerprint,
   credentialProblem,
   describeCredentials,
   findEmbeddedGitCredentials,
   gitConfigFiles,
   holdsCredential,
   maskSecret,
+  purgeWorkerHomes,
   redactCredentials,
   scanGitConfig,
 } from '../src/pi/git-credentials.ts'
@@ -203,6 +205,107 @@ describe('the mask knows Slack token shapes too', () => {
     const prose = 'the xox package, the xoxb- notes file, xoxb-not-a-token'
     expect(countCredentials(prose)).toBe(0)
     expect(redactCredentials(prose)).toBe(prose)
+  })
+})
+
+describe('the worker-home purge: deletion follows revocation, never the other way round', () => {
+  // The startup pass used to `rmSync` <state>/worker-homes unconditionally, destroying the inventory of who held
+  // the token before a human could revoke it (agent-inbox#2116, prose at docs/operator-guide.md "Revoke first").
+  const tokenLine = `https://x-access-token:${SECRET}@github.com\n` // the `.git-credentials` line format
+  const workerHome = (state: string, name: string, content = tokenLine): string => {
+    const home = join(state, 'worker-homes', name)
+    mkdirSync(home, { recursive: true })
+    writeFileSync(join(home, '.git-credentials'), content, { mode: 0o600 })
+    return home
+  }
+  const capture = () => {
+    const events: Array<{ level: string; event: string; fields: Record<string, unknown> }> = []
+    return { events, log: (level: string, event: string, fields: Record<string, unknown> = {}) => void events.push({ level, event, fields }) }
+  }
+  const logged = (events: Array<{ event: string; fields: Record<string, unknown> }>, event: string) =>
+    events.filter(e => e.event === event)
+
+  it('leaves a home holding a credential in place and logs credential.worker_homes_pending count=1', () => {
+    const state = tmp()
+    const home = workerHome(state, 'a')
+    const { events, log } = capture()
+    const report = purgeWorkerHomes(state, { revoked: [], log })
+    expect(existsSync(join(home, '.git-credentials')), 'the inventory stays until a revocation names this credential').toBe(true)
+    const pending = logged(events, 'credential.worker_homes_pending')
+    expect(pending).toHaveLength(1)
+    expect(pending[0]!.fields.count).toBe(1)
+    const printed = JSON.stringify(pending[0]!.fields)
+    expect(printed).toContain(join(home, '.git-credentials')) // masked path: the finding says where
+    expect(printed).toContain(credentialFingerprint(tokenLine)) // the fingerprint a revocation must name
+    expect(printed).not.toContain(SECRET) // the log line never carries the token
+    expect(report.purged).toEqual([])
+    expect(logged(events, 'credential.worker_homes_purged')).toHaveLength(0)
+  })
+
+  it('deletes the home and logs credential.worker_homes_purged count=1 after the marker names the fingerprint', () => {
+    const state = tmp()
+    const home = workerHome(state, 'a')
+    writeFileSync(join(home, '.git-credentials.revoked'), `${credentialFingerprint(tokenLine)}\n`)
+    const { events, log } = capture()
+    purgeWorkerHomes(state, { revoked: [], log })
+    expect(existsSync(home), 'the revocation names this credential: the home goes').toBe(false)
+    const purged = logged(events, 'credential.worker_homes_purged')
+    expect(purged).toHaveLength(1)
+    expect(purged[0]!.fields.count).toBe(1)
+    expect(JSON.stringify(purged[0]!.fields)).not.toContain(SECRET)
+    expect(logged(events, 'credential.worker_homes_pending')).toHaveLength(0)
+  })
+
+  it('refuses when the marker names a DIFFERENT fingerprint: the marker must name that credential', () => {
+    const state = tmp()
+    const home = workerHome(state, 'a')
+    writeFileSync(join(home, '.git-credentials.revoked'), `${credentialFingerprint(`https://other:ghp_${'z'.repeat(36)}@github.com\n`)}\n`)
+    const { events, log } = capture()
+    purgeWorkerHomes(state, { revoked: [], log })
+    expect(existsSync(join(home, '.git-credentials')), 'a marker for another token does not speak for this one').toBe(true)
+    expect(logged(events, 'credential.worker_homes_pending')[0]!.fields.count).toBe(1)
+  })
+
+  it('a fingerprint recorded in <state>/revoked-credentials is a revocation read at the next startup', () => {
+    const state = tmp()
+    const home = workerHome(state, 'a')
+    writeFileSync(join(state, 'revoked-credentials'), `# revoked 2026-12-27 after the leak\n${credentialFingerprint(tokenLine)}\n`)
+    const { events, log } = capture()
+    purgeWorkerHomes(state, { log })
+    expect(existsSync(home)).toBe(false)
+    expect(logged(events, 'credential.worker_homes_purged')[0]!.fields.count).toBe(1)
+  })
+
+  it('the revoked option purges by fingerprint, for a revocation the caller already recorded', () => {
+    const state = tmp()
+    const home = workerHome(state, 'a')
+    const { events, log } = capture()
+    purgeWorkerHomes(state, { revoked: [credentialFingerprint(tokenLine)], log })
+    expect(existsSync(home)).toBe(false)
+    expect(logged(events, 'credential.worker_homes_purged')[0]!.fields.count).toBe(1)
+  })
+
+  it('sweeps homes that hold no credential: the gate is on credentials, not on directories', () => {
+    // Homes with no token are directories, not inventory: the old unconditional sweep must stay free.
+    const state = tmp()
+    const bare = join(state, 'worker-homes', 'bare')
+    mkdirSync(bare, { recursive: true })
+    writeFileSync(join(bare, 'note'), 'no secret here')
+    const empty = workerHome(state, 'empty', '') // a 0-byte .git-credentials holds no token
+    const { events, log } = capture()
+    const report = purgeWorkerHomes(state, { log })
+    expect(existsSync(bare)).toBe(false)
+    expect(existsSync(empty)).toBe(false)
+    expect(report.swept).toBe(2)
+    expect(events.filter(e => e.event.startsWith('credential.worker_homes'))).toEqual([])
+  })
+
+  it('is a no-op on a state directory with no worker-homes, as the startup pass hits it every boot', () => {
+    const state = tmp()
+    const { events, log } = capture()
+    const report = purgeWorkerHomes(state, { log })
+    expect(report).toEqual({ pending: [], purged: [], swept: 0 })
+    expect(events).toEqual([])
   })
 })
 

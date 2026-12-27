@@ -371,7 +371,14 @@ one while the other kept read/write on every repository the account reaches.
 
 Revoking the token is also what cleans the copies you cannot see: every worker home keeps a 0600
 `~/.git-credentials` holding the worker token (62 of them on this box, written by the deployment for workers
-that never finished). Revoke first, then delete the worker homes — deleting first leaves a live token behind.
+that never finished). The ordering is code now, not a sentence you have to remember: the startup pass
+(`purgeWorkerHomes`, `src/pi/git-credentials.ts`) enumerates every such file under `<state>/worker-homes`,
+logs each one masked and fingerprinted as `credential.worker_homes_pending count=N`, and leaves the tree
+intact — the homes are the inventory of who held the token. Revoke the token in GitHub's web UI, then record
+a revocation naming the fingerprint the pending line printed: write it into `<state>/revoked-credentials`
+(one per line) or into `<state>/worker-homes/<home>/.git-credentials.revoked`, and the next startup deletes
+that home and logs `credential.worker_homes_purged count=N`. Deleting before revoking is what the code now
+refuses.
 
 ## When several issues arrive at once
 
@@ -638,9 +645,11 @@ What bounds a worker is the guard in its own pi: the commands in `PI_SUPERAGENT_
 stay inside its workspace. Treat both as guardrails for an honest agent, not confinement: a name block is a
 pattern on the command text, so a worker that copies or renames a binary walks past it, and a symlink inside
 its workspace defeats the write check (audit 2026-11-11). A per-worker `HOME` existed in the code until
-2026-11-11 and never reached a herdr worker; it is gone, and the router deletes `<state>/worker-homes` at
-startup. Plan on that trust: a ticket's text is prompt content, so only people you would hand your terminal to
-should be able to file work — that is what the intake scope decides, and the next section says who it is.
+2026-11-11 and never reached a herdr worker; it is gone, and the router sweeps `<state>/worker-homes` at
+startup — deleting a home that holds a credential only after a revocation names that credential's
+fingerprint (`purgeWorkerHomes`, under "Keep the git credential out of .git/config"). Plan on that trust: a
+ticket's text is prompt content, so only people you would hand your terminal to should be able to file work —
+that is what the intake scope decides, and the next section says who it is.
 
 ### Which repository a ticket declares (2026-12-26, agent-inbox#1929)
 
