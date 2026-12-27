@@ -119,7 +119,7 @@ describe('the PR-open sequence gates the label on the green command', () => {
     const checkout = tmp()
     writeFileSync(join(checkout, 'green.sh'), '#!/bin/sh\necho "evalkit: 39 tests, 0 failures, 2 errors — RED"\nexit 1\n')
     const failing = 'evalkit: 39 tests, 0 failures, 2 errors — RED'
-    writeFileSync(join(checkout, 'body.md'), `Fix the parser.\n\nTest: sh green.sh -> ${failing}\n\nPart of matzen_adobe/agent-inbox#2164\n`)
+    writeFileSync(join(checkout, 'body.md'), `Fix the parser.\n\nTest: sh green.sh -> ${failing}\n\nPart of inbox#2164\n`)
     const p = workerPane(checkout, 'sh green.sh')
     expect(p.call(), 'the first open is held while the command runs').toMatchObject({ block: true, reason: PR_OPEN_RUNNING })
     expect(await settle(p), 'the command agrees with the receipt, so the open goes through').toBeUndefined()
