@@ -56,9 +56,9 @@ describe('how work reaches a repository', () => {
     expect(isolated).not.toContain('gh pr create')
   })
 
-  it('asks for every pull request of a multi-repository change, in the order a person merges them', () => {
+  it('asks for every pull request of a multi-repository change, whose merge order the board computes', () => {
     expect(pullBrief('o/r#7')).toMatch(/comments on the code numbered: answer every number[\s\S]*list each number with what you did/)
-    expect(pullBrief('o/r#7')).toMatch(/several pull requests,\s+in one repository or across several, list every one in pullRequests in the order a person should merge them/)
+    expect(pullBrief('o/r#7')).toMatch(/several pull requests,\s+in one repository or across several, list every one in pullRequests: the board computes the merge order/)
   })
 
   it('says who can merge, from a read, and never asks for a click the fleet arms (kmatzen/pi-superagent#180)', () => {

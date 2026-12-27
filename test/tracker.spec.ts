@@ -135,8 +135,8 @@ describe('the status comment on the issue', () => {
   it('an independent set keeps the order the worker named, and a stack listed right is no correction', () => {
     const b = board()
     b.tracker.ordered(two, ['https://github.com/org/app/pull/210', 'https://github.com/org/kit/pull/345'])
-    expect((b.kv.get('tracker:t1') as { order: string[] }).order)
-      .toEqual(['https://github.com/org/app/pull/210', 'https://github.com/org/kit/pull/345'], 'the worker\'s plan stands for links the branches do not connect')
+    expect((b.kv.get('tracker:t1') as { order: string[] }).order, 'the worker\'s plan stands for links the branches do not connect')
+      .toEqual(['https://github.com/org/app/pull/210', 'https://github.com/org/kit/pull/345'])
     expect(b.logged, 'nothing moved, nothing said').toEqual([])
     const stacked = ticket([{ thread: 'github:org/kit#1' }, { thread: 'github:org/kit#2' }])
     const s = board(undefined, { 'org/kit#1': { baseRef: 'main', headRef: 'stack/a' }, 'org/kit#2': { baseRef: 'stack/a', headRef: 'stack/b' } })
@@ -153,8 +153,8 @@ describe('the status comment on the issue', () => {
       'org/kit#2': { baseRef: 'stack/a', headRef: 'stack/b' },
     })
     b.tracker.ordered(stacked, ['https://github.com/org/kit/pull/2', 'https://github.com/org/kit/pull/1'])
-    expect((b.kv.get('tracker:t1') as { order: string[] }).order)
-      .toEqual(['https://github.com/org/kit/pull/2', 'https://github.com/org/kit/pull/1'], 'the base has landed: the order the worker named lands fine')
+    expect((b.kv.get('tracker:t1') as { order: string[] }).order, 'the base has landed: the order the worker named lands fine')
+      .toEqual(['https://github.com/org/kit/pull/2', 'https://github.com/org/kit/pull/1'])
     expect(b.logged).toEqual([])
   })
 

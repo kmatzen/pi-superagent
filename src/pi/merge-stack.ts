@@ -1,7 +1,11 @@
 /** The merge floor: which link of a stack lands next, and the wake that tells its worker its turn came. */
 import { openBlockers, readyFront, type LockLease, type Locks, type Ticket, type TicketEdge } from '../core/index.ts'
+import { parsePull, type PullState } from './pulls.ts'
 
 export interface MergedLink { ticketId: string; url: string; at: string; by?: string }
+
+/** A must-land-before link between two named pull requests: `from`'s head branch is `to`'s base branch. */
+export interface PullMergeEdge { from: string; to: string }
 
 export interface MergeFloorPorts {
   tickets: () => Ticket[]
@@ -80,8 +84,55 @@ function prepareText(mergedUrl: string, held: LockLease | undefined): string {
     + ' comes when the holder lands, and a wake will say so.'
 }
 
-const landNowText = (mergedUrl: string, minutes: number): string =>
+export const landNowText = (mergedUrl: string, minutes: number): string =>
   `${mergedUrl} merged, and your pull request was waiting behind it. You hold the merge floor on this stack for`
   + ` ${minutes} minutes: rebase on what just landed if it moved your base, merge yours now, and report. Nothing else`
   + ' in the stack lands while you hold the floor, so merge it rather than leaving it armed. If it cannot land, say'
   + ' what is in the way and end your turn, which gives the floor up.'
+
+/** Stack links read from the branches their pull reads carry: PR i.base.ref == PR j.head.ref in one repository means j
+ *  lands before i. A head on its own base branch — a trunk sync — is not a link, and one name in two repositories is no edge. */
+export function pullMergeEdges(pulls: readonly string[], states: (pull: string) => PullState | undefined): PullMergeEdge[] {
+  const named = pulls.flatMap(url => {
+    const ref = parsePull(url)
+    const state = states(url)
+    return ref && state?.baseRef && state.headRef
+      ? [{ url, repo: ref.repo.toLowerCase(), baseRef: state.baseRef, headRef: state.headRef }]
+      : []
+  })
+  const out: PullMergeEdge[] = []
+  for (const base of named) {
+    if (base.headRef === base.baseRef) continue
+    for (const link of named) if (link.url !== base.url && link.repo === base.repo && link.baseRef === base.headRef) out.push({ from: base.url, to: link.url })
+  }
+  return out
+}
+
+/** A topological order of the stack links, kept as close to the declared order as the links allow: the declared order is
+ *  the plan for everything the branches do not connect. `corrected` says the declared order put a link before its own
+ *  unlanded base — a merged or closed base constrains nothing — and a cycle keeps the declared order, since none satisfies it. */
+export function declaredMergeOrder(pulls: readonly string[], edges: readonly PullMergeEdge[],
+                                   states: (pull: string) => PullState | undefined): { order: string[]; corrected: boolean } {
+  const named = [...new Set(pulls)]
+  const rank = new Map(named.map((url, i) => [url, i]))
+  const landed = (url: string): boolean => {
+    const state = states(url)
+    return !!state && (state.merged || !state.open)
+  }
+  const bases = (url: string): string[] => edges
+    .filter(edge => edge.to === url && edge.from !== url && rank.has(edge.from) && !landed(edge.from))
+    .map(edge => edge.from)
+  const order: string[] = []
+  const placed = new Set<string>()
+  let rest = named
+  while (rest.length) {
+    const i = rest.findIndex(url => bases(url).every(base => placed.has(base)))
+    if (i < 0) { order.push(...rest); break }
+    order.push(rest[i]!)
+    placed.add(rest[i]!)
+    rest = [...rest.slice(0, i), ...rest.slice(i + 1)]
+  }
+  const violated = edges.some(edge => rank.has(edge.from) && rank.has(edge.to) && edge.from !== edge.to
+    && !landed(edge.from) && rank.get(edge.from)! > rank.get(edge.to)!)
+  return { order, corrected: violated }
+}

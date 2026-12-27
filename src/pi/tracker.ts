@@ -1,7 +1,8 @@
-/** One status comment per issue for a ticket with several pull requests, in the worker's merge order, edited in place:
- *  report comments' pull request lists drift between runs, and a person pieced the plan together (operator, 2026-11-12). */
+/** One status comment per issue for a ticket with several pull requests, in the merge order its branches compute, edited in
+ *  place: report comments' pull request lists drift between runs, and a person pieced the plan together (operator, 2026-11-12). */
 import { createHash } from 'node:crypto'
 import type { Ticket } from '../core/index.ts'
+import { declaredMergeOrder, pullMergeEdges } from './merge-stack.ts'
 import { parsePull, parseThread, pullUrl, threadOfPull, type PullRef, type PullState } from './pulls.ts'
 
 export interface TrackerRow {
@@ -38,7 +39,7 @@ function verdict(state: PullState | undefined, closed: 'merged' | 'closed' | 'ab
 const shortName = (pull: PullRef): string => `${pull.repo.split('/')[1] ?? pull.repo}#${pull.number}`
 const cell = (text: string): string => text.replace(/[\r\n]+/g, ' ').replace(/\|/g, '\\|').slice(0, 90)
 
-/** Rows in the worker's merge order, then open pull requests the ticket follows that the latest report left out: an open
+/** Rows in the stored merge order, then open pull requests the ticket follows that the latest report left out: an open
  *  one nobody mentions any more is what a person must see. Closed ones it left out are history. */
 export function trackerRows(ticket: Ticket, order: readonly string[], state: (threadId: string) => PullState | undefined,
                             home: string, sequence = true): TrackerRow[] {
@@ -101,8 +102,9 @@ export class PullTracker {
   private readonly writing = new Set<string>()
   constructor(private readonly o: TrackerOptions) {}
 
-  /** The pull requests a report named, in the order it named them: the order a person merges them in. Ones that merged
-   *  since the last report stay first, so the status keeps saying how much of the plan has landed. */
+  /** The pull requests a report named, ordered for landing by the stack links between their branches — kept as close to the
+   *  worker's named order as the links allow, a moved link said as `tracker.order_corrected`, and ones merged since the last
+   *  report first, so the status keeps saying how much of the plan has landed. */
   ordered(ticket: Ticket, urls: readonly string[]): void {
     const kept = this.o.kv.get<Kept>(key(ticket.id)) ?? { order: [] }
     const merged = (url: string): boolean => {
@@ -110,7 +112,14 @@ export class PullTracker {
       return !!pull && ticket.follows?.find(f => f.thread === `github:${threadOfPull(pull, this.o.home).id}`)?.closed?.outcome === 'merged'
     }
     const landed = kept.order.filter(url => !urls.includes(url) && merged(url))
-    this.o.kv.set(key(ticket.id), { ...kept, order: [...landed, ...urls], declared: true })
+    const named = [...landed, ...urls]
+    const state = (url: string): PullState | undefined => {
+      const pull = parsePull(url)
+      return pull ? this.o.state(threadOfPull(pull, this.o.home).id) : undefined
+    }
+    const { order, corrected } = declaredMergeOrder(named, pullMergeEdges(named, state), state)
+    this.o.kv.set(key(ticket.id), { ...kept, order, declared: true })
+    if (corrected) this.o.log('tracker.order_corrected', { ticket: ticket.id, declared: named, stored: order })
   }
 
   url(ticketId: string): string | undefined { return this.o.kv.get<Kept>(key(ticketId))?.url }
