@@ -309,14 +309,15 @@ export function ghPulls(options: GhOptions = {}): PullApi {
           { state: string; merged_at?: string | null; closed_at?: string | null; mergeable?: boolean | null; created_at: string;
             updated_at?: string; comments?: number; review_comments?: number;
             title?: string; draft?: boolean; mergeable_state?: string; merged_by?: { login?: string } | null;
-            head?: { sha?: string }; auto_merge?: unknown }
+            head?: { sha?: string; ref?: string }; base?: { ref?: string }; auto_merge?: unknown }
         const closedAt = r.merged_at ?? r.closed_at
         // headSha / comments / updatedAt ride in the same payload, so the freshness gate reads a pull request once.
         // Absent keys stay absent: a caller that has no fact must not be handed a placeholder for one.
         return { open: r.state === 'open', merged: Boolean(r.merged_at), mergeable: r.mergeable ?? null, createdAt: r.created_at, ...(closedAt ? { closedAt } : {}),
           ...(r.title ? { title: r.title } : {}), ...(r.draft !== undefined ? { draft: r.draft } : {}),
           ...(r.mergeable_state ? { mergeableState: r.mergeable_state } : {}), ...(r.merged_by?.login ? { mergedBy: r.merged_by.login } : {}),
-          ...(r.head?.sha ? { headSha: r.head.sha } : {}), ...(r.auto_merge !== undefined && r.auto_merge !== null ? { autoMergeArmed: true } : {}),
+          ...(r.head?.sha ? { headSha: r.head.sha } : {}),
+          ...(r.base?.ref ? { baseRef: r.base.ref } : {}), ...(r.head?.ref ? { headRef: r.head.ref } : {}), ...(r.auto_merge !== undefined && r.auto_merge !== null ? { autoMergeArmed: true } : {}),
           ...(r.comments === undefined && r.review_comments === undefined
             ? {} : { comments: (r.comments ?? 0) + (r.review_comments ?? 0) }),
           ...(r.updated_at ? { updatedAt: r.updated_at } : {}) }

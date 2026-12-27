@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { Locks, type Ticket, type TicketEdge } from '../src/core/index.ts'
 import { SqliteRepositories } from '../src/pi/store.ts'
-import { mergeFloor, stackFront, stackOf, type MergedLink, type MergeFloorPorts } from '../src/pi/merge-stack.ts'
+import { declaredMergeOrder, mergeFloor, pullMergeEdges, stackFront, stackOf, type MergedLink, type MergeFloorPorts } from '../src/pi/merge-stack.ts'
 import { renderCandidate } from '../src/pi/assessor.ts'
 import { createRouterExtension, type PiLike, type RegisteredTool } from '../src/pi/extension.ts'
 import type { RouterConfig, SdkSurface } from '../src/pi/router.ts'
@@ -91,6 +91,55 @@ describe('the stack', () => {
     const gated = [landed('head'), ticket('beta'), ticket('gamma')]
     expect(stackFront('head', gated, [edge('blocks', 'head', 'gamma'), edge('blocks', 'beta', 'gamma')]).map(t => t.id),
       'a second open blocker keeps the link off the front').toEqual([])
+  })
+})
+
+describe('the merge order the board computes from a report', () => {
+  const state = (baseRef: string, headRef: string, over: Partial<PullState> = {}): PullState =>
+    ({ open: true, merged: false, createdAt: '2026-12-04T00:00:00Z', baseRef, headRef, ...over })
+  const statesOf = (byUrl: Record<string, PullState>) => (url: string): PullState | undefined => byUrl[url]
+  const a = 'https://github.com/o/r/pull/1'
+  const b = 'https://github.com/o/r/pull/2'
+  const c = 'https://github.com/o/r/pull/3'
+
+  it('names the stack from the branches: a link based on a sibling head lands after it', () => {
+    const states = statesOf({ [a]: state('main', 'stack/a'), [b]: state('stack/a', 'stack/b') })
+    expect(pullMergeEdges([b, a], states)).toEqual([{ from: a, to: b }])
+    expect(declaredMergeOrder([b, a], pullMergeEdges([b, a], states), states)).toEqual({ order: [a, b], corrected: true })
+    expect(declaredMergeOrder([a, b], pullMergeEdges([a, b], states), states)
+      .corrected, 'the declared order already matches the stack').toBe(false)
+  })
+
+  it('moves a link behind its base and leaves an independent link where the worker named it', () => {
+    const states = statesOf({ [a]: state('main', 'stack/a'), [b]: state('stack/a', 'stack/b'), [c]: state('main', 'solo') })
+    expect(declaredMergeOrder([c, b, a], pullMergeEdges([c, b, a], states), states),
+      'c is nobody\'s base and keeps its row; b moves behind a').toEqual({ order: [c, a, b], corrected: true })
+  })
+
+  it('a base that already landed constrains nothing', () => {
+    const states = statesOf({ [a]: state('main', 'stack/a', { merged: true, open: false }), [b]: state('stack/a', 'stack/b') })
+    expect(pullMergeEdges([b, a], states), 'the edge stays the truth of the branches').toEqual([{ from: a, to: b }])
+    expect(declaredMergeOrder([b, a], pullMergeEdges([b, a], states), states),
+      'a landed base needs no row before it').toEqual({ order: [b, a], corrected: false })
+  })
+
+  it('a branch is a branch of one repository, and a trunk sync head is not a stack base', () => {
+    const kit = 'https://github.com/o/kit/pull/5'
+    const app = 'https://github.com/o/app/pull/9'
+    expect(pullMergeEdges([app, kit], statesOf({ [kit]: state('trunk', 'topic'), [app]: state('topic', 'next') })),
+      'o/app#9 is based on a branch named topic in o/app; o/kit#5 heads a topic in o/kit: not the same branch').toEqual([])
+    const sync = 'https://github.com/o/kit/pull/7'
+    const dep = 'https://github.com/o/kit/pull/8'
+    expect(pullMergeEdges([dep, sync], statesOf({ [sync]: state('main', 'main'), [dep]: state('main', 'feature') })),
+      'the sync PR heads main, which is its own base: a PR based on main is not stacked on it').toEqual([])
+  })
+
+  it('a cycle lands in the declared order, and says the declared order did not hold', () => {
+    const states = statesOf({ [a]: state('stack/b', 'stack/a'), [b]: state('stack/a', 'stack/b') })
+    const edges = pullMergeEdges([a, b], states)
+    expect(edges).toEqual([{ from: a, to: b }, { from: b, to: a }])
+    expect(declaredMergeOrder([a, b], edges, states),
+      'no order satisfies both links; the declared one is landed, and said').toEqual({ order: [a, b], corrected: true })
   })
 })
 
