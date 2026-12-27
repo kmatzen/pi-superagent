@@ -435,6 +435,34 @@ for what the router cannot see — a remote job, a person — and `node scripts/
 2026-11-20, 82 of 155 reports in one 24 h window did just that, each a whole agent session spent
 re-reading a check that had finished an hour earlier, on a box with 33 tickets queued for 6 slots.
 
+### Several issues target the same file (2026-12-27, agent-inbox#2183)
+
+Campaign asks concentrate on a few shared files: measured 2026-12-26, 11 open issues targeted
+`src/pi/extension.ts`, 9 targeted `src/pi/worker-role.ts`, 10 targeted `docs/operator-guide.md`. Every
+pair of pull requests on one of them, ordered by nobody, is a rebase the newer author pays once the older
+lands — and a rebase here re-runs the expensive green command, `npm test`, ~102 s across 1513 tests. One
+formatter pass over a hot file manufactures that conflict for every sibling: five agents each writing the
+whole of one shared file, every pull request green alone, pairwise conflicts paid later (agent-inbox#2175).
+
+Order the group once, by label: on each issue, and on the pull request that implements it, add
+`merge-group:<path>:<n>` — the shared file and its merge order, lowest `n` first, e.g.
+`merge-group:src/pi/extension.ts:17` (the number is the position in the merge order, nothing more). A
+person assigns these; nothing in the code invents an order. CI then
+runs `scripts/merge-serialisation.mjs check` in seconds, before the `npm test` stage, and enforces:
+
+- **Serialisation.** For each path your pull request touches, every older open pull request (by
+  `createdAt`) touching it must carry a `merge-group:<path>:<n>` label naming that path. Without the label
+  the merge order is undeclared, so the newer pull request fails and names the older one; the fix is a
+  person adding the label, never you picking your own number.
+- **Format-scope.** On merge-group paths, `git diff -w --numstat <base>` must equal
+  `git diff --numstat <base>`. Whitespace-only hunks — a whole-file reformat — diverge the pair and fail
+  the check; a one-line content change passes. Keep your diff to the lines your issue names.
+
+The receipt rule stands with the gate, unchanged: every pull request body ends with
+`Test: npm test -> <last line>`, the last line of `npm test` run on the head commit, and after each
+landing the merged test count is recorded in the epic. Baseline 2026-12-26: `Test Files 77 passed (77)`,
+`Tests 1513 passed | 7 skipped (1520)`. A landing that moves the count is a landing that says so.
+
 ## When something goes wrong
 
 **No acknowledgement after a few minutes.** Run `superagent status`, then inspect the most recent
