@@ -749,7 +749,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       const sdk = deps.sdk ?? await loadSdk(cfg)
       judge = await openJudge(sdk, {
         cwd: cfg.dataDir, tools: [decideTool], ...(cfg.judgeThinking ? { thinking: cfg.judgeThinking } : {}), log,
-        ...(cfg.judgeReadyMs ? { readyTimeoutMs: cfg.judgeReadyMs } : {}),
+        ...(cfg.judgeReadyMs === undefined ? {} : { readyTimeoutMs: cfg.judgeReadyMs }),
         ...(cfg.judgeExtensions?.length ? { extensionPaths: cfg.judgeExtensions } : {}),
         ...(cfg.judgeRetries === undefined ? {} : { maxRetries: cfg.judgeRetries }),
         ...(cfg.judgeRetryDelayMs === undefined ? {} : { retryDelayMs: cfg.judgeRetryDelayMs }),
@@ -4056,7 +4056,8 @@ export function configFrom(env: NodeJS.ProcessEnv): RouterConfig | null {
   const sweepReevalMinutes = zeroableNumber('PI_SUPERAGENT_SWEEP_REEVAL_MINUTES', env.PI_SUPERAGENT_SWEEP_REEVAL_MINUTES)
   const regrantJudgeBacklog = positiveNumber('PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG', env.PI_SUPERAGENT_REGRANT_JUDGE_BACKLOG)
   const workerMemoryGb = positiveNumber('PI_SUPERAGENT_WORKER_MEMORY_GB', env.PI_SUPERAGENT_WORKER_MEMORY_GB)
-  const judgeReadyMs = positiveNumber('PI_SUPERAGENT_JUDGE_READY_MS', env.PI_SUPERAGENT_JUDGE_READY_MS)
+  // Its own line states 0 as a value, "0 fails the probe at once", so 0 is in its domain, as the lease's is.
+  const judgeReadyMs = zeroableNumber('PI_SUPERAGENT_JUDGE_READY_MS', env.PI_SUPERAGENT_JUDGE_READY_MS)
   const judgeExtensions = (env.PI_SUPERAGENT_JUDGE_EXTENSIONS ?? '').split(',').map(s => s.trim()).filter(Boolean)
   const judgeRetries = zeroableNumber('PI_SUPERAGENT_JUDGE_RETRIES', env.PI_SUPERAGENT_JUDGE_RETRIES)
   const judgeSettleGraceMs = positiveNumber('PI_SUPERAGENT_JUDGE_SETTLE_GRACE_MS', env.PI_SUPERAGENT_JUDGE_SETTLE_GRACE_MS)

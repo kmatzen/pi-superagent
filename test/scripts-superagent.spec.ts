@@ -253,12 +253,11 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect(routerTab()).toContain(`--env PI_SUPERAGENT_PANEL_PORT=${PANEL_PORT}`)
   })
 
-  it('treats a ready-wait of 0 as one second, not as a start that always fails', async () => {
-    // 0 reads as "do not wait"; without a floor the loop never runs, the ready check fires, and a scheduled
-    // health check restarts a healthy router forever.
-    const out = await run(['start'], { PI_SUPERAGENT_READY_WAIT: '0', FAKE_HERDR_READY: state })
-    expect(out.stderr).toMatch(/did not report ready within 1s/)
-    expect(out.status).toBe(1)
+  it('refuses a ready-wait of 0 by name and starts on the documented 60, so the refused value fails nothing', async () => {
+    // The silent one-second floor this case used to pin is the coercion the named domain check replaced (agent-inbox#2035).
+    const out = await run(['start'], { PI_SUPERAGENT_READY_WAIT: '0' })
+    expect(out.stderr, 'the refused knob has to name itself, with the default it used').toMatch(/PI_SUPERAGENT_READY_WAIT=0 is below 1; using the default 60/)
+    expect(out.status, out.stderr).toBe(0)
   })
 
   it('exits 1 when the router never reports ready, because 0 promises healthy', async () => {

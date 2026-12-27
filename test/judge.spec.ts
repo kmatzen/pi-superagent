@@ -24,7 +24,7 @@ const DECIDED = [{ role: 'assistant', content: [{ type: 'toolCall', name: 'ticke
 const cut = (errorMessage: string) => [{ role: 'assistant', content: [], stopReason: 'error', errorMessage }]
 
 /** A judge session that answers what it is told to: `starts` = prompts that become runs (a number = a session that goes deaf). */
-function fakeSdk(over: { starts?: boolean | number; hangs?: boolean; refusesExtensions?: boolean; absorbs?: boolean } = {}) {
+function fakeSdk(over: { starts?: boolean | number; hangs?: boolean; refusesExtensions?: boolean; absorbs?: boolean; slowOpen?: boolean } = {}) {
   const sessions: FakeSession[] = []
   const loaders: Array<Record<string, unknown>> = []
   const runs = typeof over.starts === 'number' ? over.starts : over.starts ? Number.POSITIVE_INFINITY : 0
@@ -62,7 +62,7 @@ function fakeSdk(over: { starts?: boolean | number; hangs?: boolean; refusesExte
         loaders.push(options)
         this.named = (options.additionalExtensionPaths as string[] | undefined) ?? []
       }
-      async reload() {}
+      async reload() { if (over.slowOpen) await new Promise(resolve => setTimeout(resolve, 5)) }
       getExtensions() {
         return over.refusesExtensions
           ? { extensions: [], errors: this.named.map(path => ({ path, error: `Extension path does not exist: ${path}` })) }
@@ -98,6 +98,21 @@ describe('the judge readiness probe', () => {
     expect(sessions[0]!.prompts, 'a wedged session is fed nothing more').toEqual(['Assess eval e1'])
     expect(logOf(dir)).toMatch(/judge\.unready session=judge-1 ms=30 prompts=1/)
     expect(logOf(dir)).toMatch(/judge\.prompt_refused session=judge-1/)
+  })
+
+  it('a probe window of 0 fires at once and still opens the session: the documented PI_SUPERAGENT_JUDGE_READY_MS=0', async () => {
+    // `config.example.env` states "0 fails the probe at once", so 0 bounds the probe and never the open: the
+    // lever that takes the judge lane out must not be the value that stops the router booting (#192).
+    const dir = tmp()
+    const { sdk, sessions } = fakeSdk({ starts: false, slowOpen: true })
+    const unready: string[] = []
+    const judge = await openJudge(sdk, { cwd: dir, tools: [], log: openLog(dir), readyTimeoutMs: 0, onUnready: r => unready.push(r) })
+    judge.prompt('Assess eval e1')
+    await until(() => unready.length > 0)
+    expect(unready, 'the first prompt no run has taken is overdue at once').toHaveLength(1)
+    expect(judge.wedged, 'and the lane stops feeding it').toBe(true)
+    expect(sessions[0]!.prompts, 'the session opened, so there is a judge to reap and reopen').toEqual(['Assess eval e1'])
+    expect(logOf(dir)).toMatch(/judge\.unready session=judge-1 ms=0 prompts=1/)
   })
 
   it('a session that starts a run passes the probe, and a slow first turn is not a wedge', async () => {
