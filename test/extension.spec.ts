@@ -377,7 +377,7 @@ describe('the router extension', () => {
     await settle()
     await until(() => f.workers.length === 3)
     expect(f.workers[2]!.prompts[0], 'a report without notes leaves none behind').not.toContain('Notes the last worker')
-  })
+  }, 30000) // Its own budget: timed out at the 5 s default in a full-suite run (measured 7353 ms, box load ~40, 2026-12-27).
 
   it('a launch that fails on every poll says so on the issue once', async () => {
     // Polls are driven by hand: a launch retries on every poll, and a 5 ms timer would spawn shells nonstop.
@@ -391,7 +391,7 @@ describe('the router extension', () => {
     expect(notices, 'one notice, however many polls retry the launch').toHaveLength(1)
     expect(notices[0]!.body).toContain('no space left on device')
     expect(notices[0]!.body).toContain('tries again on every poll')
-  })
+  }, 30000) // Its own budget: timed out at the 5 s default in a full-suite run (measured 6961 ms, box load ~40, 2026-12-27).
 
   it('a ticket stopped while its launch waits for a slot gets no worker when the slot frees', async () => {
     // 2026-11-11: a launch that waited behind the cap started a worker for work already over, and its reports went nowhere.
@@ -554,7 +554,7 @@ describe('the router extension', () => {
     expect(batch[0]).toContain('octocat: rename the flag to --dry-run')
     expect(batch[0]).toContain('octocat: and add a test for the empty case')
     expect(batch[0], 'and the worker is told the review is a whole').toMatch(/2 messages arrived/)
-  })
+  }, 30000) // Its own budget: timed out at the 5 s default in a full-suite run (measured 5832 ms, box load ~40, 2026-12-27).
 
   it('the router records the pid that owns its panel, which is the proof the start script can read', async () => {
     // The start script must not kill a stranger holding the panel port, and PR 36 proved ownership by reading
@@ -590,7 +590,7 @@ describe('the router extension', () => {
     h.agents.clear()
     await until(() => f.receipts('461').includes('Nothing is working on this ticket now'))
     expect(starts(), 'one fresh worker per ticket, not a loop').toBe(2)
-  })
+  }, 30000) // Its own budget: timed out at the 5 s default in a full-suite run (measured 5602 ms, box load ~40, 2026-12-27).
 
   it('a worker that reported ready and then died does not get a fresh worker: the change is already a pull request', async () => {
     // Measured 2026-11-10: four panes closed and the router relaunched all four tickets, two of them runs that
@@ -622,7 +622,7 @@ describe('the router extension', () => {
     const thread = posted.map(p => p.body).join('\n')
     expect(thread, 'the receipt the person reads is the finished run').toContain('#464 ready: open for review')
     expect(thread, 'a death after `ready` never buys a second worker').not.toContain('fresh worker')
-  })
+  }, 30000) // Its own budget: timed out at the 5 s default in a full-suite run (measured 5647 ms, box load ~40, 2026-12-27).
 
   it('sweeps a second live worker on one thread, and keeps the one that started first', () => {
     // The real pair from 2026-11-10 on issue 145, read out of the running store: the older ticket's assignment
@@ -766,7 +766,7 @@ describe('the router extension', () => {
     await f.running.tick()
     await settle()
     expect(log().match(/wake\.fired/g), 'and the cancelled wake-up never fires, though the ticket is still open').toHaveLength(1)
-  })
+  }, 30000) // Its own budget: timed out at the 5 s default in a full-suite run (measured 5779 ms, box load ~40, 2026-12-27).
 
   it('a quiet worker gets a question and keeps its session, so a report it files later still reaches the issue', async () => {
     // Measured 2026-11-11: the sweep used to release a quiet worker, and a released worker's reports are never read.
@@ -1128,7 +1128,7 @@ describe('the router extension', () => {
     expect(retired!.assignments.at(-1)!.id, 'and a fresh assignment waits its turn at the cap').not.toBe(said.id)
     await until(() => starts() > 2, 2000)
     expect(starts(), 'the retired ticket gets a fresh worker under the cap').toBe(3)
-  })
+  }, 30000) // Its own budget: timed out at the 5 s default in a full-suite run (measured 6519 ms, box load ~40, 2026-12-27).
 
   it('a conversation closed on GitHub stops its ticket and receipts the issue', async () => {
     const f = fixture()
@@ -1648,7 +1648,7 @@ describe('a pull request per ticket', () => {
     expect(text, 'the ticket says it does not end on a file').toMatch(/does not end with the report/)
     await f.running.tick()
     expect(f.closes, 'closing the issue would bury the only copy (agent-inbox#1504)').not.toContain(511)
-  })
+  }, 30000) // Its own budget: timed out at the 5 s default in a full-suite run (measured 5506 ms, box load ~40, 2026-12-27).
 
   it('a patch the router published to GitHub is named by its URL, and the ticket ends on it (#1504)', async () => {
     const f = fixture(true, undefined, undefined, undefined, { pullApi: pullsFake().api,
@@ -1850,7 +1850,7 @@ describe('a pull request per ticket', () => {
     await g.running.tick()
     expect(g.calls, 'a pull request GitHub answers nothing about holds the issue open').not.toContain('close:491')
     void second
-  })
+  }, 30000) // Its own budget: timed out at the 5 s default in a full-suite run (measured 5777 ms, box load ~40, 2026-12-27).
 
   it("a person's review the worker took mid-run stays answered: its ready report hands it to no fresh worker", async () => {
     // 2026-11-12: only a run start marked input read and a steer starts none, so the release requeued a review the worker had answered.
@@ -1883,7 +1883,7 @@ describe('a pull request per ticket', () => {
     const ticket = new SqliteRepositories(`${f.dir}/tickets.db`).tickets.list().find(t => t.channels[0]?.thread === '#494')!
     expect(ticket.undelivered).toEqual([])
     expect(ticket.inputs.filter(i => i.kind === 'trigger' && i.deliveredTo).map(i => i.kind === 'trigger' && !!i.readAt)).toEqual([true])
-  })
+  }, 30000) // Its own budget: timed out at the 5 s default in a full-suite run (measured 5221 ms, box load ~40, 2026-12-27).
 
   it('a restart that finds a reported worker gone relaunches on a fresh assignment, which no stale sweep mistakes for the corpse', async () => {
     // 2026-11-11: the relaunch reused the dead assignment's start time, waited for a slot, read as stale, and was released.
@@ -2038,7 +2038,7 @@ describe('a pull request per ticket', () => {
     const g = fixture(true, undefined, f.dir, undefined, { pullApi: pulls.api, issues: f.feed.issues })
     for (let pass = 0; pass < 3; pass++) { await g.running.tick(); await settle() }
     expect(g.trackers, 'the same text as before the restart, so no edit').toEqual([])
-  })
+  }, 30000) // Its own budget: timed out at the 5 s default in a full-suite run (measured 5654 ms, box load ~40, 2026-12-27).
 
   it('a conversation in another repository ends its ticket when the pull request closes, question quoted', async () => {
     // inbox#936, measured 2026-11-23: 14 of 61 open tickets lived on pull-request threads in other
@@ -4323,11 +4323,11 @@ describe('the judge recovery heals itself (agent-inbox#1761)', () => {
       { judgeStallMs: 250, judgeStallReportMs: 200, judgeReadyMs: 40, evalTimeoutMs: 300 })
     f.addComment('1761', 'octocat', 'rotate the staging keys tonight')
     await f.running.tick()
-    await until(() => f.judge.prompts.length > 0)
+    await until(() => f.judge.prompts.length > 0, 10_000) // 10 s wall clock, the precedent at :945: the 5 s default expired at 5183 ms in a full-suite run (box load ~40, 2026-12-27).
     const thread = /Thread (\S+)/.exec(f.judge.prompts[0]!)![1]!
     f.startJudgeRun()
     f.endJudgeRun(FAILED)
-    await until(() => f.running.judgeState().consecutiveNoDecision === 1)
+    await until(() => f.running.judgeState().consecutiveNoDecision === 1, 10_000) // Same run, same starvation.
     await until(() => /judge\.reaped/.test(logOf(f.dir)), 3000)
     expect(f.judgeSessions, 'the router ran its own restart').toHaveLength(2)
     // The pass bar's core: the card the failed run left owed is asked of the replacement, not left in flight.

@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# launchctl stand-in for scripts/superagent: the arguments of the LOADED job are what print answers with,
+# read from a plist file the way launchd reads its loaded jobs — so the script's comparison of the running
+# job against the shipped plist is testable on a box with no launchd. Calls are recorded, in order, in
+# $FAKE_LAUNCHCTL_DIR/calls, so a spec can prove install boots out before it bootstraps.
+#
+# Knobs a spec sets in the child's environment:
+#   FAKE_LAUNCHCTL_PLIST=FILE  the plist of the job launchd has loaded (default: the installed path under $HOME)
+#   FAKE_LAUNCHCTL_ARGS=JSON   the loaded arguments verbatim, a JSON array. It overrides the plist: launchd's
+#                              answer about a loaded job is launchd's own, and it can lag the file on disk —
+#                              which is exactly the drift `launchd check` exists to catch.
+#   FAKE_LAUNCHCTL_DIR=DIR     where to record calls
+set -u
+DIR="${FAKE_LAUNCHCTL_DIR:?FAKE_LAUNCHCTL_DIR must name a directory for the call log}"
+mkdir -p "$DIR"
+printf '%s\n' "$*" >> "$DIR/calls"
+LABEL=com.example.superagent-health
+plist="${FAKE_LAUNCHCTL_PLIST:-$HOME/Library/LaunchAgents/$LABEL.plist}"
+
+case "$1" in
+  print)
+    [ "${2:-}" = "gui/$(id -u)/$LABEL" ] || { printf 'Bad request.\n' >&2; exit 113; }
+    if [ -n "${FAKE_LAUNCHCTL_ARGS:-}" ]; then
+      args="$FAKE_LAUNCHCTL_ARGS"
+    elif [ -f "$plist" ]; then
+      args="$(node -e '
+        const fs = require("fs")
+        const x = fs.readFileSync(process.argv[1], "utf8")
+        const m = x.match(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/)
+        if (!m) process.exit(1)
+        const dec = s => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, String.fromCharCode(34)).replace(/&apos;/g, "\u0027").replace(/&amp;/g, "&")
+        process.stdout.write(JSON.stringify(m[1] ? [...m[1].matchAll(/<string>([\s\S]*?)<\/string>/g)].map(v => dec(v[1])) : []))' "$plist")" \
+        || { printf 'Bad request.\n' >&2; exit 113; }
+    else
+      printf 'Could not find service "%s" in domain for user gui: 0x%x\n' "$LABEL" "$(id -u)" >&2
+      exit 113
+    fi
+    printf 'gui/%s/%s = {\n' "$(id -u)" "$LABEL"
+    printf '\tstate = running\n'
+    printf '\targuments = (\n'
+    node -e 'for (const a of JSON.parse(process.argv[1])) console.log("\t\t" + JSON.stringify(a) + ",")' "$args"
+    printf '\t)\n}\n'
+    ;;
+  bootout)
+    # The real launchctl answers 3 for a job that was never loaded; the script treats every answer as no
+    # cause to stop, and the call log is what proves install asked.
+    [ -f "$plist" ] && exit 0
+    printf 'Boot-out failed: 3: No such process\n' >&2
+    exit 3
+    ;;
+  bootstrap)
+    # argv: bootstrap <domain> <plist path> — launchd loads the file it is pointed at, so it must exist.
+    [ -f "${3:-}" ] || { printf 'Bootstrap failed: 5: Input/output error\n' >&2; exit 5; }
+    exit 0
+    ;;
+  *)
+    printf 'fake-launchctl: unsupported verb: %s\n' "$*" >&2
+    exit 2
+    ;;
+esac
