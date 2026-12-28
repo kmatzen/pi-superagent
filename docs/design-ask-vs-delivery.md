@@ -39,7 +39,7 @@ of the other.
 | 2 | A `ready` report frees the worker | `src/pi/extension.ts:1239` with `awaitsAHuman` at `:295` | a worker's lifetime keyed on a pull request being open | pull request #37 (2026-11-09) |
 | 3 | The silence sweep frees the worker | `src/pi/extension.ts:~805` | the same fact, a second copy, because the sweep files its report through the domain | 6 tickets held finished workers until the copy existed (#40) |
 | 4 | A person's reply resurrects the ask only when its own pull request closed | `src/pi/extension.ts:456-457` | a person's ability to reopen work gated on the delivery | "nobody is answering my comment" (2026-11-10, issue #350) |
-| 5 | Absence from the open set stops the ask | `src/pi/extension.ts:1617-1624`, `openThreads` | open issues and open pull requests in one set, and absence read as closed | #350's ticket stopped at 00:12:11 while its issue sat open; the reply at 00:21:59 reached a stopped ticket, which takes no comment by design |
+| 5 | Absence from the open set stops the ask | `src/pi/extension.ts:1638-1645`, `openThreads` | open issues and open pull requests in one set, and absence read as closed | #350's ticket stopped at 00:12:11 while its issue sat open; the reply at 00:21:59 reached a stopped ticket, which takes no comment by design |
 | 6 | A closed pull request ends the ask | `src/pi/pulls.ts:265` → `closed()` → the core's end | the delivery ending the ask, outcome `merged`/`closed` | 73 tickets, and `follows.own`/`follows.closed` existing at all |
 | 7 | A pull request cannot be an ask | `src/pi/extension.ts:427` (`trigger.source === 'pull'`) | review speech on a delivery cannot create work | a reviewer must open a second issue to ask for a change |
 

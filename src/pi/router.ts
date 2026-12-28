@@ -303,8 +303,11 @@ export const briefFor = (ticket: Ticket, worktree: string): string => [
   'Its disk is shared and small, and it filled to 0 bytes twice: never download model weights, datasets or checkpoints',
   'onto it — that work runs on a remote pod. Write scratch to $TMPDIR, which is inside your workspace: the bash guard',
   'refuses a command that spells out a /tmp path, because /tmp is a small RAM disk.',
-  'Before a ready report delete what you made that is not code (outputs, downloads, a .venv you no longer need). The',
-  'router clears shared caches and idle checkouts when the disk runs low, and starts no new worker while it is nearly full.',
+  'The router sweeps your workspace\u2019s non-code bytes — `.tmp` scratch and `.venv` environments over the per-ticket cap —',
+  'when a `ready` report lands, and the receipt names the freed GB: the disk gets those bytes back at report time, not at',
+  'the alarm. Deleting what you made that is not code as you go is what keeps the disk roomy while the run is on; the',
+  'sweep is the floor at the report, not a janitor mid-run. The router clears shared caches and idle checkouts when the',
+  'disk runs low, and starts no new worker while it is nearly full.',
   // agent-inbox#2139: this sentence promises the wait cap, so it renders MAX_WAIT_S from the guard's own constant and
   // states what longWait now enforces: payloads are re-scanned, so wrapping the wait does not hide it.
   `Waiting on CI: poll it one step per command (\`gh pr checks\`, then \`sleep ${MAX_WAIT_S}\` at most, and again), never one long`,
