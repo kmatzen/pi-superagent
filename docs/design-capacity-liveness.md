@@ -56,7 +56,7 @@ starved 45 hours.
 work that is already shipped** — and the report the worker made, the only record of what it finished, is what
 gets overwritten.
 
-The code already knew the shape of the hole. `src/pi/extension.ts:327` excludes `ready` from the
+The code already knew the shape of the hole. `src/pi/extension.ts:318` excludes `ready` from the
 release-when-a-human-is-the-only-blocker rule with the comment: *"that report ends the ticket, and ending it
 needs the worker's own turn-end bookkeeping (measured: releasing on ready left the ticket unended)"*. So the
 cooperative path is load-bearing by design, and the cases above are the workers that never reach it.
@@ -82,7 +82,7 @@ Three defects follow from the same root, and each one was measured on 2026-11-10
   (measured: 4 parked, 5.2 to 10.7 h). It costs no slot, so it does not starve the queue; it costs tabs, memory,
   and an honest panel. `executor.quiet()` (src/pi/executor.ts:434) is the only silence detector, and it
   *reports once per silent stretch*.
-- **D2 — relaunch has no memory of the report.** `src/pi/extension.ts:1211` relaunches on any `origin ===
+- **D2 — relaunch has no memory of the report.** `src/pi/extension.ts:1202` relaunches on any `origin ===
   'crash'` with no look at the last report's state. After the operator freed the four slots by closing the
   panes (04:25:32Z), the engine relaunched all four tickets, including the two whose workers had reported the
   work shipped with a pull request open for review. Freed capacity went to work that was already done.
@@ -268,7 +268,7 @@ per day). The queue sweep in `extension.ts` then starts it.
 Four sites release a worker, each with its own predicate: a closed pull request, the stalled-launch sweep,
 the duplicate-worker sweep, and the 15-minute quiet rule. Fold them into one pass over live workers with a
 named rule list, and delete the duplicated `awaitsAHuman` predicate (a closure copy and a module copy).
-That file is 4234 lines as of the 2026-12-28 anchor regeneration (1496 when this section was approved), and
+That file is 4362 lines as of the 2026-12-28 anchor regeneration (1496 when this section was approved), and
 every liveness fix of that week landed in it; the fold is the seam for splitting the tick loop from the
 rules. Behaviour must not change, so the tests pin each rule as it moves.
 
@@ -346,7 +346,7 @@ says the other half: a pass that emits nothing (`skipped` at `src/core/intake.ts
 `sweep.passed` with its reason and the issues it went by counted per reason in first-met order (agent-inbox#1084),
 next to the day's re-arm tallies, `rearmed=` (re-arms spent today) and `rearmExhausted=` (issues past the
 `SWEEP_REARM_BOUND`, `src/core/intake.ts:93`, so the lane stopped putting them back in the lane). Both are read from
-the day's counter row by `sweepPassFields` (`src/pi/extension.ts:188-191`), because a pass that re-arms returns
+the day's counter row by `sweepPassFields` (`src/pi/extension.ts:179-182`), because a pass that re-arms returns
 `swept` (`src/core/intake.ts:237`) and writes `sweep.emitted` instead — so a pass line that names no re-arm says the
 lane re-armed nothing today either, which is what separates a re-armed issue from one that never had a ticket
 (agent-inbox#1459).
