@@ -6,11 +6,16 @@ import { createServer, type AddressInfo } from 'node:net'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { installPilot } from './pilot.js'
 import { pickPanelPort } from './support/panel-port.js'
+import { readReceipt, STOP_MARKER } from '../src/pi/signal-guard.ts'
 
 const dirs: string[] = []
 const SCRIPT = join(import.meta.dirname, '..', 'scripts', 'superagent')
+const GUARD_TS = join(import.meta.dirname, '..', 'src', 'pi', 'signal-guard.ts')
 const FAKE = join(import.meta.dirname, 'fixtures', 'fake-herdr')
 chmodSync(FAKE, 0o755)
+// The engine stand-in with the real signal guard armed behind its pid; see test/fixtures/guard-engine.ts.
+const GUARD_PILOT = join(import.meta.dirname, 'fixtures', 'guard-pilot')
+chmodSync(GUARD_PILOT, 0o755)
 
 // One panel port for this run, from the kernel's own free-port answer, kept bound until the peer suite registers one, because the kernel re-issues a freed probe port to the suite that asks next.
 const PANEL_PORT = await pickPanelPort(2)
@@ -29,6 +34,11 @@ let state: string, herdrDir: string
 // is a tab with no engine (code 2). Not /bin/sleep: ubuntu-latest's is the multi-call uutils binary, dead at `pi 600`.
 const pilotDir = mkdtempSync(join(tmpdir(), 'pi-sa-pilot-'))
 const PILOT = installPilot(join(pilotDir, 'pi'))
+// engine_pids names an engine by the kernel-recorded name `pi`, which for node is the title's first 15 bytes,
+// which is argv[0]: the guard engine is node copied to a path named `pi`, the engine-named probe's trick.
+const GUARD_BIN = join(pilotDir, 'guard-bin', 'pi')
+mkdirSync(dirname(GUARD_BIN), { recursive: true })
+copyFileSync(process.execPath, GUARD_BIN)
 // Every run of this file takes its env through here, so a case that needs its own setting says so in one
 // place — and so the guard's cases can run the same command from a binary of their choosing.
 const envFor = (extra: Record<string, string> = {}) => ({
@@ -627,6 +637,32 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect((await run(['--respect-stop', 'start'])).stdout).toMatch(/left stopped/)
   })
 
+  it('a SIGTERM delivered mid-`stop` is authorised: the marker was there first, so the guard refuses nothing', async () => {
+    // A SIGTERM arriving before the marker is refused, and `stop` ends it in SIGKILL: the outage the guard
+    // exists to prevent, performed by the operator's own command. The order that keeps it true is pinned last.
+    await started({ FAKE_HERDR_ENGINE: GUARD_PILOT, GUARD_NODE_BIN: GUARD_BIN, FAKE_HERDR_STUCK: '1' })
+    const engineFile = join(state, 'guard-engine.pid')
+    await vi.waitFor(() => existsSync(engineFile), { timeout: 5_000 })
+    const engine = Number(readFileSync(engineFile, 'utf8').trim())
+    const stopping = run(['stop'])
+    try {
+      // Arming is the marker (guard-engine): a receipt means the guard is armed and the stop path has begun.
+      await vi.waitFor(() => readReceipt(state)?.pid === engine, { timeout: 10_000 })
+      try { process.kill(engine, 'SIGTERM') } catch { /* an authorised signal answered it first */ }
+      const r = await stopping
+      expect(r.status, r.stderr).toBe(0)
+      const events = readFileSync(join(state, 'guard-events.jsonl'), 'utf8')
+        .trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>)
+      expect(events, 'the guard logged the authorisation the marker granted')
+        .toContainEqual(expect.objectContaining({ event: 'router.stop.authorised', signal: 'SIGTERM' }))
+      expect(readReceipt(state)!.refused, `the marker-first stop refused nothing; events: ${JSON.stringify(events)}`).toBe(0)
+      expect(readReceipt(state)!.last).toMatchObject({ signal: 'SIGTERM', authorised: true })
+    } finally {
+      // The engine leads its own session, so only this kill cleans up a case that failed before the stop (normal runs: ESRCH).
+      try { process.kill(engine, 'SIGKILL') } catch { /* gone */ }
+    }
+  })
+
   it('a router that will not exit loses its tab: its workers are their own sessions and stay', async () => {
     await started()
     const r = await run(['stop'], { FAKE_HERDR_STUCK: '1' })
@@ -705,6 +741,9 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     const checkout = join(root, 'prefix', 'lib', 'node_modules', 'pi-superagent')
     mkdirSync(join(checkout, 'scripts'), { recursive: true })
     mkdirSync(join(checkout, '.git'), { recursive: true })
+    // the script derives the stop marker's name from src/pi/signal-guard.ts and refuses to guess it: a fake checkout must ship it.
+    mkdirSync(join(checkout, 'src', 'pi'), { recursive: true })
+    writeFileSync(join(checkout, 'src', 'pi', 'signal-guard.ts'), "export const STOP_MARKER = 'stopped'\n")
     const secret = `ghp_${'s'.repeat(36)}`
     writeFileSync(join(checkout, '.git', 'config'), `[remote "origin"]\n\turl = https://x-access-token:${secret}@github.com/kmatzen/pi-superagent.git\n`)
     const target = join(checkout, 'scripts', 'superagent')
@@ -822,6 +861,9 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     copyFileSync(SCRIPT, join(repo, 'scripts', 'superagent'))
     chmodSync(join(repo, 'scripts', 'superagent'), 0o755)
     writeFileSync(join(repo, 'src', 'x.ts'), 'export const x = 1\n')
+    // the script reads the marker's name from the guard's source; ship it so the dirty check below is what refuses.
+    mkdirSync(join(repo, 'src', 'pi'), { recursive: true })
+    writeFileSync(join(repo, 'src', 'pi', 'signal-guard.ts'), "export const STOP_MARKER = 'stopped'\n")
     const git = (...args: string[]) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' })
     git('init', '-q'); git('add', '-A'); git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'seed')
     writeFileSync(join(repo, 'src', 'x.ts'), 'export const x = 2\n')
@@ -1021,5 +1063,63 @@ echo '{"abandoned":"github:o/r#14","reason":"the fork is archived"}'
       expect(existsSync(join(herdrDir, 'start.superagent-r2.args')), 'recovered under its own name').toBe(true)
       expect(strangerPane(), 'and the stranger was never touched by the recovery').toBe('w1:p99')
     })
+  })
+})
+
+// The header of scripts/superagent states the invariant: `stop` writes the marker before it signals anything --
+// it is the authority chain behind the 2026-11-30 outage guard. Prose cannot stop an edit that moves a line;
+// these cases read the script text, so the move fails the suite at the commit that makes it, on any platform.
+describe('`stop` writes the marker before it signals anything: offsets in the script text are the contract', () => {
+  const text = readFileSync(SCRIPT, 'utf8')
+  const stopBody = (): string => {
+    const from = text.search(/^stop\(\) \{$/m)
+    expect(from, 'scripts/superagent defines stop() at column 0').toBeGreaterThan(-1)
+    const rel = text.slice(from).search(/^}$/m)
+    expect(rel, 'stop() ends at a closing brace in column 0').toBeGreaterThan(-1)
+    return text.slice(from, from + rel)
+  }
+  // Byte offsets of the script's own bytes: the comparison is over the file, not over UTF-16 string indices.
+  const offsets = (body: string) => {
+    const at = (re: RegExp): number => {
+      const m = re.exec(body)
+      return m === null ? -1 : Buffer.byteLength(body.slice(0, m.index))
+    }
+    return {
+      marker: at(/: > "\$STOP_MARKER"/),
+      keys: at(/^ {2,}own_agent_send_keys /m),
+      engine: at(/^ {2,}stop_engine\b/m),
+      kill: at(/^ {2,}kill\b/m),
+    }
+  }
+
+  it('the marker write precedes the keystrokes, stop_engine, and any kill, by byte offset', () => {
+    const o = offsets(stopBody())
+    expect(o.marker, 'stop() writes the marker with `: > "$STOP_MARKER"`').toBeGreaterThan(-1)
+    expect(o.keys, 'stop() asks its own agent to exit with keystrokes').toBeGreaterThan(-1)
+    expect(o.engine, 'stop() escalates through stop_engine').toBeGreaterThan(-1)
+    for (const [name, signal] of [['own_agent_send_keys', o.keys], ['stop_engine', o.engine], ['kill', o.kill]] as const) {
+      if (signal < 0) continue
+      expect(o.marker, `the guard authorises a signal only when the marker came first: the marker write must precede ${name}`).toBeLessThan(signal)
+    }
+  })
+
+  it('catches the move the prose could not see: a signal line moved above the marker write', () => {
+    const body = stopBody()
+    const keysLine = '  own_agent_send_keys esc >/dev/null 2>&1\n'
+    expect(body, 'the mutation moves the real line').toContain(keysLine)
+    const moved = body.replace(keysLine, '').replace('  : > "$STOP_MARKER"', keysLine + '  : > "$STOP_MARKER"')
+    const m = offsets(moved)
+    expect(m.marker, 'keystrokes above the marker is the fault; the offsets above must report it').toBeGreaterThan(m.keys)
+    const killed = body.replace('  : > "$STOP_MARKER"', '  kill -TERM "$(engine_list)" 2>/dev/null\n  : > "$STOP_MARKER"')
+    const k = offsets(killed)
+    expect(k.marker, 'an early kill is the same fault, and is reported the same way').toBeGreaterThan(k.kill)
+  })
+
+  it('the marker name is read from the guard constant, not restated: writer and reader cannot drift', () => {
+    expect(text, 'the script keeps no literal stop-marker path of its own').not.toMatch(/STOP_MARKER="\$STATE\/[a-z]/)
+    const m = text.match(/^STOP_MARKER_NAME="\$\(sed -nE "([^"]+)" "\$REPO_ROOT\/src\/pi\/signal-guard\.ts"/m)
+    expect(m, 'the script derives the name with one sed of src/pi/signal-guard.ts').not.toBeNull()
+    const derived = spawnSync('sed', ['-nE', m![1]!, GUARD_TS], { encoding: 'utf8' }).stdout.trim()
+    expect(derived, 'the derivation reads the constant the guard arms and stop writes').toBe(STOP_MARKER)
   })
 })

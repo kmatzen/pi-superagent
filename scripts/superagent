@@ -17,8 +17,11 @@
 # Two more codes, both from the fault where a worker's probe killed the live router (2026-11-30, 5 minutes down):
 #   77 a worker session asked to drive the live state directory -> the mandate's rule 3, enforced in the script
 # The router itself refuses SIGTERM/SIGHUP/SIGQUIT/SIGABRT (src/pi/signal-guard.ts) unless this file's own
-# `stop` wrote the stop marker first, which is why `stop` writes $STATE/stopped before it signals anything. Two
-# signals no process can refuse, and the health job (systemd/superagent-router-watch@.timer, launchd/ on macOS,
+# `stop` wrote the stop marker first, so the `: > "$STOP_MARKER"` write in stop() precedes every signal stop
+# sends -- the first own_agent_send_keys and stop_engine alike. test/scripts-superagent.spec.ts pins that order
+# (offsets of the script text, plus a SIGTERM delivered mid-`stop` landing on an armed guard as authorised),
+# and the marker's name is read from the guard's STOP_MARKER constant below, so writer and reader cannot drift.
+# Two signals no process can refuse, and the health job (systemd/superagent-router-watch@.timer, launchd/ on macOS,
 # every 60 s) is what brings the router back from each, in a different way:
 #   SIGKILL  the process is gone, `status` reads 1, the job starts it again.
 #   SIGSTOP  nothing dies: the engine queues every signal, ticks no more, and answers `kill -0` like a live
@@ -117,7 +120,6 @@ SESSION="${SESSION_FLAG:-${PI_SUPERAGENT_SESSION:-superagent}}"
 HERDR_BIN="${PI_SUPERAGENT_HERDR:-$(command -v herdr || echo herdr)}"
 WORKSPACE_LABEL="${PI_SUPERAGENT_HERDR_WORKSPACE:-superagent}"
 WORKTREES="${PI_SUPERAGENT_WORKTREES:-$STATE/work}"
-STOP_MARKER="$STATE/stopped"
 ROUTER_PLACE="$STATE/router.herdr"
 # When the health check last restarted the router, in epoch seconds. A restart is the remedy for a stall, and
 # the cooldown is what keeps it from becoming a five-minute restart loop on a fault a restart cannot fix.
@@ -164,6 +166,18 @@ script_realpath() {
   printf '%s\n' "$path"
 }
 REPO_ROOT="$(cd "$(dirname "$(script_realpath "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+# The stop marker's name is the guard's own constant, read out of the file that arms the guard, not restated
+# here: the writer of the marker (stop) and the reader of it (armRouterSignals) then share one name, and a
+# rename is one edit. A silent fallback to a literal name is the drift this refuses -- the guard would answer
+# its own `stop`'s SIGTERM with a refusal, and `stop` would burn GRACE, close the tab and SIGKILL: the outage
+# the guard exists to prevent, performed by the operator's own command.
+if [ ! -f "$REPO_ROOT/src/pi/signal-guard.ts" ]; then
+  echo "superagent: $REPO_ROOT/src/pi/signal-guard.ts is missing; the stop marker's name is defined there and will not be guessed." >&2
+  exit 1
+fi
+STOP_MARKER_NAME="$(sed -nE "s/^export const STOP_MARKER = '([^']*)'.*$/\1/p" "$REPO_ROOT/src/pi/signal-guard.ts" | head -n1)"
+[ -n "$STOP_MARKER_NAME" ] || { echo "superagent: no \`export const STOP_MARKER = '...'\` line in $REPO_ROOT/src/pi/signal-guard.ts; define it there, do not guess it here." >&2; exit 1; }
+STOP_MARKER="$STATE/$STOP_MARKER_NAME"
 # The router's judge runs through pi's SDK, and pi hands its own to the extension: inside pi, importing the
 # package name resolves to the running pi wherever it is installed. PI_SUPERAGENT_SDK_PATH, an entry file,
 # overrides that and passes through with the other settings.
@@ -754,6 +768,8 @@ start() {
 stop() {
   local engines; engines="$(engine_list)"
   if ! running && [ -z "$engines" ]; then echo "not running"; rm -f "$STOP_MARKER"; return 0; fi
+  # Everything below is a signal, and the guard (src/pi/signal-guard.ts) authorises a signal only when this
+  # write came first. Its order against the keystrokes and stop_engine is pinned by test/scripts-superagent.spec.ts.
   : > "$STOP_MARKER"
   # esc ends a running turn; in pi, ctrl+c clears the editor and a second ctrl+c exits.
   own_agent_send_keys esc >/dev/null 2>&1
