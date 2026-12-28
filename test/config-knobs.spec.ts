@@ -54,7 +54,8 @@ const readKeys = (): Map<string, string[]> => {
   const read = new Map<string, string[]>()
   const note = (key: string, file: string): void => {
     const where = read.get(key) ?? []
-    if (!where.includes(file)) read.set(key, [...where, file.slice(ROOT.length + 1)])
+    const rel = file.slice(ROOT.length + 1)
+    if (!where.includes(rel)) read.set(key, [...where, rel])
   }
   for (const file of files) {
     const body = readFileSync(file, 'utf8')
@@ -101,25 +102,22 @@ describe('documented knobs equal the knobs the code reads (agent-inbox#2146)', (
     ).toEqual([])
   })
 
-  it('declares internals that are live: read by the code, not documented as settings', () => {
+  it('declares internals that are live: every declared internal is a key the code reads', () => {
     const stale = INTERNAL.filter(key => !R.has(key)).sort()
     expect(stale, 'a declared internal nothing reads is a free pass for a resurrected key; delete it').toEqual([])
-    const documentedInternals = INTERNAL.filter(key => D.has(key)).sort()
-    expect(documentedInternals, 'one key, one home: a declared internal is not also a documented setting').toEqual([])
+    // Internals legitimately carry doc lines: config-keys.spec.ts (agent-inbox#2114) documents every key.
   })
 
-  it('ships the same set as the list scripts/superagent checks config.env against', () => {
+  it('ships the same set as the list scripts/superagent checks config.env against', async () => {
     // scripts/superagent checks config.env against this export, not a hand-kept copy of it — a second list
     // drifting from the code is the fault that file's own comments name.
-    void (async () => {
-      const mod = await import('../src/pi/extension.ts') as unknown as Record<string, unknown>
-      const known = mod.KNOWN_ENV_KEYS as string[] | undefined
-      expect(known, 'src/pi/extension.ts must export KNOWN_ENV_KEYS: the keys config.env may carry').toBeDefined()
-      const expected = [...new Set([...R.keys(), ...INTERNAL])].sort()
-      expect([...new Set(known!)].sort(), 'KNOWN_ENV_KEYS is exactly R ∪ I — no extra, no stale').toEqual(expected)
-      const internal = mod.INTERNAL_ENV_KEYS as string[] | undefined
-      expect([...new Set(internal ?? [])].sort(), 'the internal list extension.ts exports is the one declared here').toEqual([...INTERNAL].sort())
-    })()
+    const mod = await import('../src/pi/extension.ts') as unknown as Record<string, unknown>
+    const known = mod.KNOWN_ENV_KEYS as string[] | undefined
+    expect(known, 'src/pi/extension.ts must export KNOWN_ENV_KEYS: the keys config.env may carry').toBeDefined()
+    const expected = [...new Set([...R.keys(), ...INTERNAL])].sort()
+    expect([...new Set(known!)].sort(), 'KNOWN_ENV_KEYS is exactly R ∪ I — no extra, no stale').toEqual(expected)
+    const internal = mod.INTERNAL_ENV_KEYS as string[] | undefined
+    expect([...new Set(internal ?? [])].sort(), 'the internal list extension.ts exports is the one declared here').toEqual([...INTERNAL].sort())
   })
 
   it('names an unknown config.env key on start, with the nearest setting this build reads', () => {
