@@ -16,10 +16,12 @@ beforeEach(() => {
   peerDir = mkdtempSync(join(tmpdir(), 'panel-port-stub-'))
   writeFileSync(join(peerDir, STUB_PEER_FILE), `${STUB_PEER_PORT}\n`)
   process.env.PI_SA_PANEL_PORT_DIR = peerDir
+  process.env.PI_SA_PANEL_PORT_POLL_BEATS = '4'
 })
 
 afterEach(() => {
   delete process.env.PI_SA_PANEL_PORT_DIR
+  delete process.env.PI_SA_PANEL_PORT_POLL_BEATS
   rmSync(peerDir, { recursive: true, force: true })
 })
 
@@ -31,5 +33,5 @@ describe('pickPanelPort', () => {
       await expect(picked).rejects.toThrow(STUB_PEER_FILE)
       await expect(picked).rejects.toThrow(/of 3 suite ports/)
       await expect(picked).rejects.toThrow(peerDir)
-    }, 15_000)
+    })
 })

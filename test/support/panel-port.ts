@@ -39,6 +39,9 @@ function dir(): string {
   return path
 }
 
+// PI_SA_PANEL_PORT_POLL_BEATS shortens the window so the stub-peer spec finishes in milliseconds: holding a
+// test worker for the full 3 s window starves the peer suites that queue behind it on a small fork pool.
+
 function register(port: number): string {
   const path = dir()
   const mine = join(path, `ports-${process.pid}`)
@@ -48,8 +51,9 @@ function register(port: number): string {
 
 async function awaitPeers(peers: number): Promise<void> {
   const path = dir()
+  const beats = Number(process.env.PI_SA_PANEL_PORT_POLL_BEATS ?? 60)
   let ports = collectPorts(path)
-  for (let beat = 0; beat < 60 && ports.size < peers; beat++) {
+  for (let beat = 0; beat < beats && ports.size < peers; beat++) {
     await sleep(50)
     ports = collectPorts(path)
   }
