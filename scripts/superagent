@@ -113,33 +113,44 @@ WORKTREES="${PI_SUPERAGENT_WORKTREES:-$STATE/work}"
 STOP_MARKER="$STATE/stopped"
 ROUTER_PLACE="$STATE/router.herdr"
 # When the health check last restarted the router, in epoch seconds. A restart is the remedy for a stall, and
-# the cooldown is what keeps it from becoming a five-minute restart loop on a fault a restart cannot fix.
+# the cooldown is what keeps it from becoming a five-minute restart loop on a fault a restart cannot fix. Its
+# knob has a floor of 1 minute for that reason: a cooldown of 0 IS the loop the guard exists to stop, so 0 is
+# refused by name, not obeyed.
 RESTART_MARKER="$STATE/watchdog-restart"
-# Refused by name, with the documented default kept: refusing the START is the watchdog restarting into the
-# same `config.env` every five minutes (agent-inbox#2035). MINIMUM 0 is for a knob whose 0 is a setting.
-knob_number () {
-  local name="$1" value="$2" default="$3" min="${4:-1}"
+# Every number this script reads from the environment comes through this one gate, mirroring src's
+# positiveNumber: the value is empty -- the documented default, the script's own number, is used -- or it is
+# a whole number at or above MIN. Anything else refuses the command: stderr names the key, quotes the value
+# that was set, and the script exits non-zero. It never substitutes: keeping the default on garbage
+# (agent-inbox#2035) papered over typos until the number the operator set was not the number that ran, and a
+# silently-defaulted watchdog knob is a restart cadence nobody configured (agent-inbox#2150). MIN 0 is for a
+# knob whose 0 is a setting. The check runs inside a `$(...)` capture, where `exit` would end only the
+# subshell, so every call site pairs the call with `|| exit 1` and the script ends on the same failure.
+num_setting () {
+  local name="$1" default="$2" min="$3"
+  local value="${!name-}"
   case "$value" in
     '') printf '%s' "$default" ;;
     *[!0-9]*)
-      echo "superagent: $name=\"$value\" is not a whole number; using the default $default" >&2
-      printf '%s' "$default" ;;
+      echo "superagent: $name=\"$value\" is not a positive integer, refusing to start the health job" >&2
+      return 1 ;;
     *)
       if [ "$value" -ge "$min" ]; then printf '%s' "$value"
       else
-        echo "superagent: $name=$value is below $min; using the default $default" >&2
-        printf '%s' "$default"
+        echo "superagent: $name=\"$value\" is below $min, refusing to start the health job" >&2
+        return 1
       fi ;;
   esac
 }
-RESTART_COOLDOWN_MIN="$(knob_number PI_SUPERAGENT_RESTART_COOLDOWN_MIN "${PI_SUPERAGENT_RESTART_COOLDOWN_MIN:-30}" 30 0)"
-GRACE="$(knob_number PI_SUPERAGENT_GRACE "${PI_SUPERAGENT_GRACE:-30}" 30 0)"
+RESTART_COOLDOWN_MIN="$(num_setting PI_SUPERAGENT_RESTART_COOLDOWN_MIN "${PI_SUPERAGENT_RESTART_COOLDOWN_MIN:-30}" 1)" || exit 1
+GRACE="$(num_setting PI_SUPERAGENT_GRACE "${PI_SUPERAGENT_GRACE:-30}" 0)" || exit 1
 # How long start waits for the router to write its ready file. A router that never got there is not healthy.
-READY_WAIT="$(knob_number PI_SUPERAGENT_READY_WAIT "${PI_SUPERAGENT_READY_WAIT:-60}" 60 1)"
+READY_WAIT="$(num_setting PI_SUPERAGENT_READY_WAIT "${PI_SUPERAGENT_READY_WAIT:-60}" 1)" || exit 1
+# The minutes a health.json may go unwritten before the health pass calls it stale (see stale_health).
+HEALTH_STALE_MIN="$(num_setting PI_SUPERAGENT_HEALTH_STALE_MIN "${PI_SUPERAGENT_HEALTH_STALE_MIN:-15}" 1)" || exit 1
 # The panel is the operator's view of the engine (upstream's docs/005-panel.md: does anything need me, is
 # it healthy, what is the history of one piece of work). Loopback only; the API refuses a caller that does
 # not say what it is, and any non-local Host.
-PANEL_PORT="${PI_SUPERAGENT_PANEL_PORT:-8788}"
+PANEL_PORT="$(num_setting PI_SUPERAGENT_PANEL_PORT "${PI_SUPERAGENT_PANEL_PORT:-8788}" 1)" || exit 1
 # The checkout this script was started from: the router's code, its .git/config, and the thing a deploy pulls.
 # Follow symlinks first: a `superagent` on PATH is usually a LINK (npm's global install leaves one in its bin
 # directory, and linking the script out of a checkout is the documented way to run it from a checkout), so
@@ -590,7 +601,7 @@ beat_and_parts() {
 # paused line every interval), so stale means the process, not an intentional pause.
 stale_health() {
   [ -f "$STATE/health.json" ] || return 1
-  [ -n "$(find "$STATE/health.json" -mmin +"${PI_SUPERAGENT_HEALTH_STALE_MIN:-15}" -print 2>/dev/null)" ]
+  [ -n "$(find "$STATE/health.json" -mmin +"$HEALTH_STALE_MIN" -print)" ]
 }
 # `node`, because the two stat dialects disagree: GNU reads `-c`, BSD reads `-f`, and a probe that picks the
 # wrong one prints filesystem info where a number belongs. The router needs node to run at all.

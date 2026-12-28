@@ -253,11 +253,12 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect(routerTab()).toContain(`--env PI_SUPERAGENT_PANEL_PORT=${PANEL_PORT}`)
   })
 
-  it('refuses a ready-wait of 0 by name and starts on the documented 60, so the refused value fails nothing', async () => {
-    // The silent one-second floor this case used to pin is the coercion the named domain check replaced (agent-inbox#2035).
+  it('refuses a ready-wait of 0 by name and value, and starts on nothing', async () => {
+    // The default-substitution this case used to pin (agent-inbox#2035) is the behaviour agent-inbox#2150 removes.
     const out = await run(['start'], { PI_SUPERAGENT_READY_WAIT: '0' })
-    expect(out.stderr, 'the refused knob has to name itself, with the default it used').toMatch(/PI_SUPERAGENT_READY_WAIT=0 is below 1; using the default 60/)
-    expect(out.status, out.stderr).toBe(0)
+    expect(out.stderr, 'the refused knob has to name itself and the value that was set').toMatch(/PI_SUPERAGENT_READY_WAIT="0" is below 1/)
+    expect(out.stderr, 'and print no number it did not read').not.toMatch(/using the default/)
+    expect(out.status, 'a refused knob exits the command; starting on the default is the silent substitution').not.toBe(0)
   })
 
   it('exits 1 when the router never reports ready, because 0 promises healthy', async () => {
@@ -579,8 +580,25 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect(second.status, 'a suppressed restart is not a failing health job').toBe(0)
     expect(readFileSync(join(herdrDir, 'calls'), 'utf8').match(/agent start superagent/g)).toHaveLength(2)
     writeFileSync(join(state, 'health.json'), stalled)
-    expect((await run(['--respect-stop', 'remedy'], { PI_SUPERAGENT_RESTART_COOLDOWN_MIN: '0' })).stdout)
+    // Out of the window by ageing the marker: 0 is refused by name now (agent-inbox#2150), so 1 is the cooldown floor.
+    writeFileSync(join(state, 'watchdog-restart'), String(Math.floor(Date.now() / 1000) - 120))   // two minutes ago
+    expect((await run(['--respect-stop', 'remedy'], { PI_SUPERAGENT_RESTART_COOLDOWN_MIN: '1' })).stdout)
       .toMatch(/restarting the router/)
+  })
+
+  it('a non-numeric cooldown is refused by name and value, and the health job refuses to run on the default', async () => {
+    const r = await run(['--respect-stop', 'remedy'], { PI_SUPERAGENT_RESTART_COOLDOWN_MIN: '30min' })
+    expect(r.status, 'a typo in a knob fails the pass: a cadence the script picked is one nobody set').not.toBe(0)
+    expect(r.stderr).toContain('PI_SUPERAGENT_RESTART_COOLDOWN_MIN')
+    expect(r.stderr).toContain('"30min"')
+    expect(r.stderr, 'the refusal names the key and the value, and no number it used in their place').not.toMatch(/using the default/)
+  })
+
+  it('a cooldown of 0 is refused the same way: the watchdog always has a cooldown', async () => {
+    const r = await run(['--respect-stop', 'remedy'], { PI_SUPERAGENT_RESTART_COOLDOWN_MIN: '0' })
+    expect(r.status, '0 is below the floor, so the pass refuses instead of restarting without a window').not.toBe(0)
+    expect(r.stderr).toContain('PI_SUPERAGENT_RESTART_COOLDOWN_MIN')
+    expect(r.stderr).toContain('"0"')
   })
 
   it('remedy names a part a restart cannot fix and leaves it alone: code 4 is an alarm, not a restart', async () => {

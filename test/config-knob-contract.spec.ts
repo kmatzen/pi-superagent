@@ -159,8 +159,7 @@ describe('scripts/superagent refuses an out-of-domain knob by name, and never si
   }
   afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }) })
 
-  it('names the knob whose value it cannot use', () => {
-    const baseline = call()
+  it('names the knob whose value it cannot use, quotes the value, and refuses the command', () => {
     for (const [key, outside] of [
       ['PI_SUPERAGENT_GRACE', '45s'],
       ['PI_SUPERAGENT_READY_WAIT', 'sixty'],
@@ -168,16 +167,16 @@ describe('scripts/superagent refuses an out-of-domain knob by name, and never si
     ] as const) {
       const run = call({ [key]: outside })
       expect(run.stderr, `a value the start script cannot use has to name itself: ${run.stderr}`).toContain(key)
-      expect(run.stderr, 'and say what it used instead, so the operator knows which number is live').toMatch(/using/)
-      expect(run.status, `the refused value changes no verdict (a typo in one knob that stops the start is the watchdog's restart loop)`)
-        .toBe(baseline.status)
+      expect(run.stderr, `and quote the value that was set, so the operator finds the line: ${run.stderr}`).toContain(`"${outside}"`)
+      expect(run.stderr, 'and print no number it did not read (agent-inbox#2150)').not.toMatch(/using the default/)
+      expect(run.status, 'a value the script cannot use refuses the command; a substituted default is behaviour nobody configured').not.toBe(0)
     }
   }, 20_000)
 
   it('takes the values its knobs document, and says nothing about them', () => {
     for (const [key, inside] of [
       ['PI_SUPERAGENT_GRACE', '0'], // 0 seconds: close the tab at once, a value the operator can mean
-      ['PI_SUPERAGENT_RESTART_COOLDOWN_MIN', '0'], // no cooldown between watchdog restarts
+      ['PI_SUPERAGENT_RESTART_COOLDOWN_MIN', '1'], // the floor: the watchdog has no cooldown setting below a minute
       ['PI_SUPERAGENT_READY_WAIT', '90'],
     ] as const) {
       const run = call({ [key]: inside })
@@ -185,8 +184,12 @@ describe('scripts/superagent refuses an out-of-domain knob by name, and never si
     }
   }, 20_000)
 
-  it('refuses the ready wait of 0 by name, because 0 there means every start reports failure', () => {
-    const run = call({ PI_SUPERAGENT_READY_WAIT: '0' })
-    expect(run.stderr, '0 is outside READY_WAIT\'s domain — it reads as "do not wait" and fails every start').toContain('PI_SUPERAGENT_READY_WAIT')
+  it('refuses the zeros that mean "no guard": READY_WAIT 0 fails every start, COOLDOWN 0 is the restart loop', () => {
+    for (const key of ['PI_SUPERAGENT_READY_WAIT', 'PI_SUPERAGENT_RESTART_COOLDOWN_MIN'] as const) {
+      const run = call({ [key]: '0' })
+      expect(run.stderr, `0 is outside ${key}'s domain — it reads as "no wait" / "no cooldown" and undoes the guard`).toContain(key)
+      expect(run.stderr, `and quote the refused 0: ${run.stderr}`).toContain('"0"')
+      expect(run.status, 'the refusal is the exit, not a warning beside a normal run').not.toBe(0)
+    }
   }, 20_000)
 })
