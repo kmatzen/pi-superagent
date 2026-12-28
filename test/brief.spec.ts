@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { briefFor, pullBrief } from '../src/pi/router.ts'
+import { limitsBrief, type WorkerLimits } from '../src/pi/worker-limits.ts'
 import { receiptText } from '../src/pi/receipts.ts'
 import { MAX_WAIT_S } from '../src/pi/workspace.ts'
 import { DETAIL_BULLETS, HEAD_WORDS, LEAD_WORDS, REPORT_WRITING, SHAPE_RULE_TEXT } from '../src/pi/voice.ts'
@@ -35,6 +36,23 @@ describe('the worker brief', () => {
     const brief = briefFor({ id: 'T1', title: 'x', channels: [] } as unknown as Ticket, '/wt/T1')
     expect(brief, 'the CI-polling sentence quotes MAX_WAIT_S, not a literal').toContain(`then \`sleep ${MAX_WAIT_S}\` at most`)
     expect(brief, 'the guard sentence states the cap the code enforces, from the same constant').toContain(`refuses a blocking wait past ${MAX_WAIT_S} s`)
+  })
+
+  // agent-inbox#2140: the -j/-n figures are one computation over the measured limits, so a brief and its limits line cannot quote two fan-outs.
+  it('renders one parallelism figure from the resolved limits, the same one limitsBrief prints', () => {
+    const limits: WorkerLimits = { memoryMaxBytes: 4 * 1024 ** 3, cpuPercent: 200, tasksMax: 2048 }
+    const group = { memoryMaxBytes: 11 * 1024 ** 3, cpuPercent: 1000 }
+    const brief = briefFor({ id: 'T1', title: 'x', channels: [] } as unknown as Ticket, '/wt/T1', limits)
+      + '\n' + limitsBrief(limits, group)
+    const figures = [...brief.matchAll(/-(?:j|n)(\d+)/g)].map(m => Number(m[1]))
+    expect(figures.length, 'the brief states parallelism figures at all').toBeGreaterThan(0)
+    expect(new Set(figures).size, 'briefFor and limitsBrief render one figure, never two').toBe(1)
+    expect(figures[0], 'the figure is one job per measured core, from limits.cpuPercent').toBe(2)
+  })
+
+  it('states no core-count literal when the deployment measures no limits', () => {
+    const brief = briefFor({ id: 'T1', title: 'x', channels: [] } as unknown as Ticket, '/wt/T1')
+    expect(brief, 'with no resolved limits to render, the sentence carries no number a constant owns').not.toMatch(/-(?:j|n)\d+/)
   })
 
   it('says so when a mandate written before bars carries none', () => {

@@ -10,7 +10,7 @@ import { afterAll, describe, expect, it } from 'vitest'
 import { SqliteRepositories } from '../src/pi/store.ts'
 import { LINKS_KEY, LOCKS_KEY, RebaseLocks, REBASE_LOCK_STALE_MS, linksAbove, rebaseLockName, wakeStackAbove, type ChainLink, type PullRefs, type RebaseLock, type StackWake } from '../src/pi/stack.ts'
 import { lockKey } from '../src/core/index.ts'
-import { chainRebaseLockTool } from '../src/pi/stack-tool.ts'
+import { chainRebaseLockTool, minutes } from '../src/pi/stack-tool.ts'
 
 const REPO = 'kmatzen/cubist'
 const T0 = '2026-12-02T10:00:00.000Z'
@@ -155,6 +155,19 @@ describe('the chain rebase lock', () => {
       .toContain('released: chain kmatzen/cubist#61 is free')
     expect((await noRepo.execute('c', { action: 'acquire', branch: 'wt/report-bar', pr: 63, basePr: 62 })).isError,
       'a chain lock with no repository named is a question, not a lock').toBe(true)
+  })
+
+  // agent-inbox#2140: the staleness a worker obeys is REBASE_LOCK_STALE_MS rendered, never a literal that survives the constant changing.
+  it('says the staleness bound in its own prose from REBASE_LOCK_STALE_MS, so worker words and lease cannot drift', async () => {
+    const c = useClock()
+    const { locks } = memoryLocks(c.clock)
+    const stale = minutes(REBASE_LOCK_STALE_MS)
+    const tool = chainRebaseLockTool(locks, { thread: '#62', holder: '#62 (aaaa)', repo: REPO }, c.now)
+    expect(tool.description, 'the description renders minutes(REBASE_LOCK_STALE_MS): a changed constant changes the sentence').toContain(`nobody renews for ${stale}`)
+    expect(tool.description, 'no "N minutes" literal stands beside the constant the tool enforces').not.toMatch(/\d+ minutes/)
+    const said = (await tool.execute('c', { action: 'acquire', branch: 'wt/ci-smoke-honesty', pr: 62, basePr: 61 })).content[0]!.text
+    expect(said, 'the grant names the same bound the lease enforces').toContain(`A lock goes stale ${stale} after its last word`)
+    expect(said, 'and the grant retells it as no literal').not.toMatch(/\d+ minutes/)
   })
 
   it('refuses a basePr GitHub disagrees with, names the base it reports, and keys the granted lock from the read', async () => {
