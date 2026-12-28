@@ -4027,9 +4027,8 @@ function zeroableNumber(name: string, raw: string | undefined): number | undefin
 /**
  * The keys `config.env` may carry: every `PI_SUPERAGENT_*` key this build reads, plus the declared
  * internals below. scripts/superagent checks every config.env key against this list and names an unknown
- * one with its nearest setting, because `PI_SUPERAGENT_MAX_WORKER=14` used to export, apply to nothing,
- * and say nothing (agent-inbox#2146). test/config-knobs.spec.ts pins the list against the keys the code
- * actually reads — a hand-kept copy is the fault this file's own comments name.
+ * one with its nearest setting, because a knob name missing its final S used to export, apply to nothing,
+ * and say nothing (agent-inbox#2146; test/config-knobs.spec.ts names the start case).
  */
 export const KNOWN_ENV_KEYS: readonly string[] = [
   'PI_SUPERAGENT_ALERT_ISSUE',
