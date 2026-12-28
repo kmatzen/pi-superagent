@@ -39,6 +39,9 @@ export type Reporter = (state: string, summary: string, question?: string | null
 export const WAKE_MIN = 5
 export const WAKE_MAX = 360
 
+/** Minutes the wake must land past the stated ETA: a 95-minute job wakes at 100, not at a guessed round 30. */
+export const WAKE_BUFFER_MINUTES = 5
+
 /** The spend autonomy ruling (agent-inbox#2079): under this ceiling, inside the deployment envelope, a spend ask
  *  is a rails defect, so the ask path refuses it. The ceiling is under, not at: a report of exactly 100 asks. */
 export const SPEND_CEILING_USD = 100
@@ -90,8 +93,10 @@ export function reportTool(report: Reporter, deps: ReportToolDeps = {}): ReportT
   return {
     name: 'ticket_report', label: 'Report the ticket result',
     description: 'Report the result of this ticket. Call it once, at the end. state=blocked requires one yes/no question for the operator. '
-      + 'state=waiting means something you started still runs (training, CI, a deploy): set wakeInMinutes to when a fresh worker '
-      + `should check on it (${WAKE_MIN}-${WAKE_MAX}), and say in notes what to check. `
+      + 'state=waiting means something you started still runs (training, CI, a deploy): state expectedDurationMinutes (or dueAt, ISO 8601) '
+      + 'for that work, and set wakeInMinutes to when a fresh worker '
+      + `should check on it (${WAKE_MIN}-${WAKE_MAX}) — the wake must cover the ETA plus a ${WAKE_BUFFER_MINUTES}-minute buffer, and a round 30/60/90 the ETA does not explain is refused (a 95-minute job wakes at 100). `
+      + 'Say in notes what to check. '
       + 'summary is posted on the issue for the person who asked. It is checked before it is posted: a summary that fails the '
       + `plain-language shape check is refused for the first ${MAX_SHAPE_REFUSALS} calls, then it posts with the hints appended. `
       + SHAPE_RULE_TEXT + ' ' + REPORT_WRITING + '\n' + REPORT_EXAMPLES + '\n'
@@ -106,7 +111,10 @@ export function reportTool(report: Reporter, deps: ReportToolDeps = {}): ReportT
         summary: { type: 'string', description: 'Public explanation of the result, why it matters, and what happens next. Include the context and links needed to understand any decision.' },
         question: { type: 'string', description: 'For blocked work: one concrete yes/no decision, naming the action and target. Explain the recommendation and what is waiting in summary; required approval stays pending.' },
         pullRequests: { type: 'array', items: { type: 'string' } },
-        wakeInMinutes: { type: 'number' }, notes: { type: 'string' },
+        wakeInMinutes: { type: 'number', description: `Minutes until a fresh worker checks on what is still running (${WAKE_MIN}-${WAKE_MAX}). For state=waiting it must cover expectedDurationMinutes (or dueAt) plus the ${WAKE_BUFFER_MINUTES}-minute buffer; a round wake the ETA does not explain is refused.` },
+        expectedDurationMinutes: { type: 'number', description: `For a waiting report: minutes the work you left running is expected to take. The gate refuses a wakeInMinutes earlier than this plus the ${WAKE_BUFFER_MINUTES}-minute buffer, and refuses a round wake this duration does not explain.` },
+        dueAt: { type: 'string', description: `For a waiting report: ISO 8601 timestamp when the awaited work is due, an alternative to expectedDurationMinutes (which wins if both are given). With no wakeInMinutes, the wake is derived as dueAt minus now plus the ${WAKE_BUFFER_MINUTES}-minute buffer.` },
+        notes: { type: 'string' },
         branch: { type: 'string' },
         spendEstimateUSD: { type: 'number', description: 'For an ask: the campaign money the action would spend. Under the delegated ceiling and inside the deployment envelope, the ask is refused — decide, buy, report.' },
         category: { type: 'string', enum: [...REPORT_CATEGORIES], description: 'For an ask: what class of action it is. Only `spend` is delegable; every other category keeps its approval requirement at any size.' },
@@ -114,7 +122,7 @@ export function reportTool(report: Reporter, deps: ReportToolDeps = {}): ReportT
       required: ['state', 'summary'],
     },
     execute: (_id, args) => {
-      const a = args as unknown as { state: string; summary: string; question?: string; pullRequests?: unknown; wakeInMinutes?: unknown; notes?: unknown; branch?: unknown; spendEstimateUSD?: unknown; category?: string }
+      const a = args as unknown as { state: string; summary: string; question?: string; pullRequests?: unknown; wakeInMinutes?: unknown; notes?: unknown; branch?: unknown; spendEstimateUSD?: unknown; category?: string; expectedDurationMinutes?: unknown; dueAt?: unknown }
       const pulls = Array.isArray(a.pullRequests) ? a.pullRequests.filter((p): p is string => typeof p === 'string') : []
       const unreadable = pulls.filter(url => !parsePull(url))
       if (unreadable.length) {
@@ -144,8 +152,26 @@ export function reportTool(report: Reporter, deps: ReportToolDeps = {}): ReportT
           content: [{ type: 'text', text: 'a ready result cannot carry a question: report blocked with the question if you need a person, or put the follow-up in the summary. Nothing was reported; call ticket_report again.' }],
         }
       }
-      const wake = typeof a.wakeInMinutes === 'number' && Number.isFinite(a.wakeInMinutes) ? a.wakeInMinutes : undefined
+      const suppliedWake = typeof a.wakeInMinutes === 'number' && Number.isFinite(a.wakeInMinutes) ? a.wakeInMinutes : undefined
       const refuse = (why: string) => ({ isError: true, content: [{ type: 'text' as const, text: `${why} Nothing was reported; call ticket_report again.` }] })
+      // agent-inbox#2087: prose said “not a round 30” and the range-only gate passed a guessed 30 like a computed 100; the ETA is a measured field now.
+      if (a.state === 'waiting') {
+        if (a.expectedDurationMinutes !== undefined
+          && !(typeof a.expectedDurationMinutes === 'number' && Number.isFinite(a.expectedDurationMinutes) && a.expectedDurationMinutes >= 0)) {
+          return refuse('expectedDurationMinutes must be a non-negative number of minutes: the gate measures the wake against it.')
+        }
+        if (a.dueAt !== undefined && (typeof a.dueAt !== 'string' || !Number.isFinite(Date.parse(a.dueAt)))) {
+          return refuse('dueAt must be an ISO 8601 timestamp (e.g. 2026-12-27T18:00:00Z): the wake is measured from it.')
+        }
+      }
+      const etaMinutes = typeof a.expectedDurationMinutes === 'number' && Number.isFinite(a.expectedDurationMinutes)
+        ? a.expectedDurationMinutes
+        : (typeof a.dueAt === 'string' && Number.isFinite(Date.parse(a.dueAt))
+          ? Math.max(0, Math.ceil((Date.parse(a.dueAt) - Date.now()) / 60_000))
+          : undefined)
+      // A derived wake is the tool's own arithmetic; the predicates below judge a worker's typed number.
+      const derivedWake = a.state === 'waiting' && suppliedWake === undefined && etaMinutes !== undefined
+      const wake = derivedWake ? Math.max(WAKE_MIN, etaMinutes + WAKE_BUFFER_MINUTES) : suppliedWake
       if (a.state === 'ready') {
         const published = `${a.summary ?? ''}\n${a.question ?? ''}\n${a.notes ?? ''}`
         const named = ARCHIVE_NAMED.test(published)
@@ -166,6 +192,20 @@ export function reportTool(report: Reporter, deps: ReportToolDeps = {}): ReportT
       if (wake !== undefined && (wake < WAKE_MIN || wake > WAKE_MAX)) return refuse(`wakeInMinutes must be ${WAKE_MIN}-${WAKE_MAX}.`)
       if (wake !== undefined && a.state !== 'waiting' && a.state !== 'blocked') {
         return refuse('only a waiting or blocked report schedules a wake-up: if something you started still runs, report waiting.')
+      }
+      if (a.state === 'waiting' && wake !== undefined) {
+        if (etaMinutes === undefined) {
+          return refuse('waiting needs expectedDurationMinutes (or dueAt): how long the work you left running is expected to take, so the wake is measured against an ETA instead of the round number at hand. ')
+        }
+        const minimum = etaMinutes + WAKE_BUFFER_MINUTES
+        // wake 30 with ETA 30 is the justified round number: the ETA is on the grid and the wake lands at/after it.
+        const roundWakeJustified = wake % 30 === 0 && etaMinutes % 30 === 0 && wake >= etaMinutes
+        if (!derivedWake && wake < minimum && !roundWakeJustified) {
+          return refuse(`wakeInMinutes ${wake} wakes a fresh worker before the stated ETA is due: expectedDurationMinutes ${etaMinutes} + ${WAKE_BUFFER_MINUTES}-minute buffer = ${minimum}. Set wakeInMinutes to ${minimum} or later; an early wake is a paid no-op session.`)
+        }
+        if (!derivedWake && wake % 30 === 0 && etaMinutes % 30 !== 0) {
+          return refuse(`wakeInMinutes ${wake} is a round number the stated duration does not explain: expectedDurationMinutes ${etaMinutes} + ${WAKE_BUFFER_MINUTES}-minute buffer computes ${minimum}. Wake at ${minimum} — ${wake} is the guess “not a round 30” named.`)
+        }
       }
       // agent-inbox#2079: "under US$100 of campaign money: decide, buy, report" lived in AGENTS.md prose, and prose
       // on the ask path is a wish — workers filed decision requests for spends the operator had already delegated

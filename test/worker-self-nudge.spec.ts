@@ -51,7 +51,7 @@ describe('the worker self-nudge watchdog (agent-inbox#886)', () => {
   it('does not nudge a freed session that its own background task woke up', () => {
     const w = fakePi()
     w.start()
-    w.f.report({ state: 'waiting', summary: 'the sweep still runs, check it in 30 minutes', wakeInMinutes: 30 })
+    w.f.report({ state: 'waiting', summary: 'the sweep still runs, check it in 30 minutes', wakeInMinutes: 30, expectedDurationMinutes: 30 })
     expect(w.f.types()).toEqual(['turnStarted', 'settled'])
 
     // The live loop: the log tail emits a line every few minutes, and the run it starts ends in silence,
