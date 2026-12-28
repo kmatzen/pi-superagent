@@ -4,6 +4,7 @@ import { POST_STRUCTURE } from './firstpost.ts'
 import { REPORT_EXAMPLES, REPORT_WRITING, SHAPE_RULE_TEXT } from './voice.ts'
 import { MAX_SHAPE_REFUSALS } from './report-tool.ts'
 import { MAX_WAIT_S } from './workspace.ts'
+import { parallelJobs, type WorkerLimits } from './worker-limits.ts'
 import { mandateBar } from '../core/index.ts'
 import { PAID_MODEL_LIMIT_USD, type PaidGrant } from './delegation.ts'
 import type { PullMode } from './push-access.ts'
@@ -257,7 +258,7 @@ export const paidBrief = (grants: readonly PaidGrant[], spendCapUsd?: number): s
   ].join('\n')
 }
 
-export const briefFor = (ticket: Ticket, worktree: string): string => [
+export const briefFor = (ticket: Ticket, worktree: string, limits?: WorkerLimits | null): string => [
   `You are a worker on ${ticket.channels[0]?.thread ?? ticket.id}: ${ticket.title}.`,
   `Mandate: ${ticket.mandate?.scope ?? '(the ticket text)'}`,
   `Pass bar: ${mandateBar(ticket.mandate) || '(the ticket text)'}`,
@@ -291,7 +292,9 @@ export const briefFor = (ticket: Ticket, worktree: string): string => [
   'the bare form too — `git commit -m "… Closes #340"` in the ticket\'s own repository resolves #340 against that repository',
   'when the commit lands. Write "Part of" with the reference instead; the router closes the issue when every pull request is done.',
   'This machine is shared: budget CPU and memory. Run builds and tests sequentially, cap parallel jobs',
-  '(make -j4, pytest -n4, not an unbounded fan-out), avoid pulling huge caches, and stop every process',
+  // agent-inbox#2140: the -j/-n figures are parallelJobs over the resolved limits, the same computation limitsBrief quotes.
+  limits ? `(make -j${parallelJobs(limits)}, pytest -n${parallelJobs(limits)}, not an unbounded fan-out), avoid pulling huge caches, and stop every process`
+    : '(make -jN and pytest -nN, N the CPU cores your hard limits name, not an unbounded fan-out), avoid pulling huge caches, and stop every process',
   'you started before you report.',
   'Signal only a process you started in this run, from a pid file you wrote in this run: never pkill a process by name,',
   'never a pid you found with pgrep or ps — and the guard enforces it now: pkill, pgrep and killall are refused, and so is',

@@ -1,5 +1,5 @@
 /** The worker's side of the chain lock (agent-inbox#1315): a tool, so the refusal is words the worker reads mid-run. */
-import { verifyBase, type AcquireResult, type CheckResult, type PullRefs, type RebaseLock, type RebaseLocks, type VerifiedBase } from './stack.ts'
+import { REBASE_LOCK_STALE_MS, verifyBase, type AcquireResult, type CheckResult, type PullRefs, type RebaseLock, type RebaseLocks, type VerifiedBase } from './stack.ts'
 import type { AsyncReportTool } from './report-tool.ts'
 
 export interface ChainIdentity {
@@ -11,7 +11,8 @@ export interface ChainIdentity {
   repo?: string
 }
 
-const minutes = (ms: number): string => `${Math.max(1, Math.round(ms / 60_000))} min`
+/** How a duration reads in worker-facing prose: the one rendering of a bound, never a retyped literal (agent-inbox#2140). */
+export const minutes = (ms: number): string => `${Math.max(1, Math.round(ms / 60_000))} min`
 
 const utc = (at: string): string => `${at.slice(11, 16)} UTC`
 
@@ -25,10 +26,10 @@ const held = (lock: RebaseLock): string => `held by ${lock.holder}, which took i
 export function acquireMessage(result: AcquireResult, branch: string, nowMs: number): string {
   if (result.granted && result.lock) {
     const tookOver = result.tookOver
-      ? ` It was held by ${result.tookOver}, who said nothing for ${minutes(20 * 60_000)}, so it is yours now — check their branch for a rebase already in flight before you push.`
+      ? ` It was held by ${result.tookOver}, who said nothing for ${minutes(REBASE_LOCK_STALE_MS)}, so it is yours now — check their branch for a rebase already in flight before you push.`
       : ''
     return `lock held: chain ${result.chain}, branch ${branch}, fence ${result.fence}. Nobody else can take this chain while you hold it. `
-      + `Rebase and push now. A lock goes stale ${minutes(20 * 60_000)} after its last word: call this tool with action=renew `
+      + `Rebase and push now. A lock goes stale ${minutes(REBASE_LOCK_STALE_MS)} after its last word: call this tool with action=renew `
       + 'if your rebase runs long, action=check with your fence immediately before you push (a lock lost in the meantime means your rebase is over someone else\'s), '
       + 'and action=release when your push is up, so the next link is not left waiting.' + tookOver
   }
@@ -41,7 +42,7 @@ export function acquireMessage(result: AcquireResult, branch: string, nowMs: num
     + `first worker is pushing into it right now (${minutes(Math.max(0, nowMs - Date.parse(result.lock.touchedAt)))} ${stale ? 'since its last word' : 'since it took the lock'}). `
     + `Its link lands before yours — the chain rebases in the order its links land. `
     + `Report waiting with wakeInMinutes, and take the lock after ${utc(result.takeableAt ?? result.lock.touchedAt)}, `
-    + `when a lock left untouched for ${minutes(20 * 60_000)} becomes takeable.`
+    + `when a lock left untouched for ${minutes(REBASE_LOCK_STALE_MS)} becomes takeable.`
 }
 
 export function releaseMessage(result: { released: boolean; chain: string; heldBy?: string; staleFence?: boolean }, branch: string): string {
@@ -60,12 +61,12 @@ export function checkMessage(result: CheckResult, branch: string): string {
   const fence = result.fence === undefined ? '' : ` (your lock, fence ${result.fence},)`
   if (result.holder) {
     return `STOP — do not push ${branch}. Chain ${result.chain} is not yours any more${fence} it belongs to ${result.holder}`
-      + `${result.tookOverAt ? ` since ${utc(result.tookOverAt)}` : ''}, who took it after 20 quiet minutes. Your rebase sits on a base that has moved:`
+      + `${result.tookOverAt ? ` since ${utc(result.tookOverAt)}` : ''}, who took it after ${minutes(REBASE_LOCK_STALE_MS)} of quiet. Your rebase sits on a base that has moved:`
       + ' force-pushing it overwrites their work. Report waiting with wakeInMinutes, or take the chain with action=acquire once theirs lands,\n'
       + 'and rebase onto the current base before you push again.'
   }
   return `STOP — do not push ${branch} as it stands. Your lock on chain ${result.chain} ran out${fence} nobody has taken the chain,`
-    + ' so nothing collides yet, but 20 minutes passed without a word and your base may have moved. Call action=acquire (the chain is free),'
+    + ` so nothing collides yet, but ${minutes(REBASE_LOCK_STALE_MS)} passed without a word and your base may have moved. Call action=acquire (the chain is free),`
     + ' re-read your base, rebase if it moved, then push.'
 }
 
@@ -89,7 +90,7 @@ export function chainRebaseLockTool(locks: RebaseLocks, who: ChainIdentity, now:
       + 'refuses with that base when your number disagrees, and keys the chain from the read — the number from the prose is a '
       + 'claim the tool verifies, not the chain identity. Call action=acquire first, action=renew '
       + 'if the rebase runs long, action=check with the fence it granted immediately before you push, action=release when your push '
-      + 'is up. A lock nobody renews for 20 minutes is takeable by the next worker, so a crash cannot strand the chain — and if it '
+      + `is up. A lock nobody renews for ${minutes(REBASE_LOCK_STALE_MS)} is takeable by the next worker, so a crash cannot strand the chain — and if it `
       + 'runs out under you, action=check is what tells you before the push, not after.',
     parameters: {
       type: 'object',
