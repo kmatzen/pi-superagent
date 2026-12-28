@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Lane A's seat provisioning (#1566 G9, AC11): the paid lane's key is a command, never a token to copy or renew.
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { readSecretFile } from './lib/secret-file.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const args = process.argv.slice(2)
@@ -22,11 +23,12 @@ if (!agentDir) refuse('no paid agent dir named: --agent-dir <dir> or PI_SUPERAGE
 if (!existsSync(broker)) refuse(`the broker is not there: ${broker}`)
 if (!existsSync(seatFile)) refuse(`the seat file is not there: ${seatFile}. A person logs into the paid seat and writes {login, access} into it.`)
 
-const mode = statSync(seatFile).mode & 0o777
-if (mode & 0o077) refuse(`${seatFile} is readable beyond its owner (mode ${mode.toString(8)}); chmod 600 it — it holds a paid seat's token`)
+// The mode check lives in scripts/lib/secret-file.mjs, shared with every argv credential path (agent-inbox#2151).
+let seatRaw
+try { seatRaw = readSecretFile(seatFile, "a paid seat's token") } catch (error) { refuse(error.message) }
 
 let seat
-try { seat = JSON.parse(readFileSync(seatFile, 'utf8')) } catch (error) { refuse(`the seat file is not JSON: ${error.message}`) }
+try { seat = JSON.parse(seatRaw) } catch (error) { refuse(`the seat file is not JSON: ${error.message}`) }
 if (seat.refresh) refuse(`${seatFile} carries a refresh token. Delete it: a renewable seat makes every cap advisory, because the lane could renew the token it was told to spend (AC17).`)
 if (!seat.login) refuse(`${seatFile} names no login. The router prints the seat's account at every start, so a lane that cannot say whose account it spends must not come up (AC11).`)
 if (!seat.access) refuse(`${seatFile} holds no access token, so the broker has nothing to hand the lane.`)

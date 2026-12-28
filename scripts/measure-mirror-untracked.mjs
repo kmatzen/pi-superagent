@@ -6,15 +6,18 @@
 //        --author alice:~/.config/gh/alice-token --author bob:~/.config/gh/bob-token \
 //        --board "$PI_SUPERAGENT_REPO" --probe-token-file ~/.config/gh/mirror-reader-token
 //
+// Every token file named above must be mode 0600: the script reads one only through
+// scripts/lib/secret-file.mjs, which refuses a file readable beyond its owner (any group or other bit),
+// naming the file, exiting non-zero, and printing nothing of the token's value.
 // Why the identities are separate, and why the count moves with them: the search API returns only items in
 // repositories the calling token can read, so a token enumerates its own author's view completely and
 // nobody else's. Measured 2026-12-04: `author:kmatzen is:issue state:open` totals 100 as the bot and 119 as
 // kmatzen — the 19-item gap is the no-read-access class, which a bot-run count structurally cannot see.
 // The probe identity is the mirror's reader: the repository it cannot read is the item it cannot track.
 import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { pathToFileURL } from 'node:url'
+import { readSecretFile } from './lib/secret-file.mjs'
 
 const PAGE = 100
 const SEARCH_CAP = 1000 // the search API stops paging at 1000 hits; past it the count is a floor
@@ -31,7 +34,16 @@ const ghJson = (args, token, { quiet = false } = {}) => {
 
 const loginOf = (token) => ghJson(['api', 'user', '--jq', '{login: .login}'], token).login
 
-const readToken = (file) => (file ? readFileSync(expand(file), 'utf8').trim() : undefined)
+// The refusal names the file and never the value, so the message is safe to print; 2 matches the arg errors.
+const readToken = (file, label) => {
+  if (!file) return undefined
+  try {
+    return readSecretFile(expand(file), label)
+  } catch (error) {
+    console.error(`measure-mirror-untracked: ${error.message}`)
+    process.exit(2)
+  }
+}
 
 /** Every hit of a search query, paged. Returns {total, items, capped}. */
 const search = (query, token) => {
@@ -140,15 +152,17 @@ export const main = (argv) => {
   }
   if (!args.author.length) { console.error('give at least one --author login[:tokenfile]'); return 2 }
   if (!args.board) { console.error('give --board owner/repo (the ticket board carrying the mirror label)'); return 2 }
-  const probe = readToken(args.probe)
+  // Every credential is read, and mode-refused, before the first gh call: a refused file stops the run before any token reaches a request.
+  const probe = readToken(args.probe, "the mirror reader's token")
+  const tokens = args.author.map((spec) => readToken(spec.split(':')[1], `the token for ${spec.split(':')[0]}`))
   const who = loginOf(probe)
 
   const notes = []
   const authors = []
   const items = new Map()
-  for (const spec of args.author) {
-    const [login, tokenFile] = spec.split(':')
-    const token = readToken(tokenFile)
+  for (const [i, spec] of args.author.entries()) {
+    const [login] = spec.split(':')
+    const token = tokens[i]
     const seen = loginOf(token)
     authors.push({ login, token_login: seen })
     if (seen !== login) {
