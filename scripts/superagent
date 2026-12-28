@@ -298,8 +298,9 @@ agent_name_free() {
   printf '%s' "$json" | agent_is_ours "$pane" "$tab" "$sid" "$STATE" && { printf '%s\n' "$base"; return 0; }
   printf 'superagent: herdr agent %s is a pane that is not this router (%s); starting the router as a numbered name\n' \
     "$base" "$(printf '%s' "$json" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{let a=null;try{a=JSON.parse(d)?.result?.agent}catch{}process.stdout.write(`pane ${a?.pane_id??"?"}, cwd ${a?.cwd??"?"}`)})' 2>/dev/null)" >&2
-  # herdr names are `[a-z][a-z0-9_-]{0,31}`, so the base is cut to leave room for the suffix.
-  base="${base:0:29}"
+  # No cut here: start() has refused a SESSION outside [a-z][a-z0-9_-]{1,28}, so the base is at most
+  # 29 chars and `${base}-r${i}` fits herdr's `[a-z][a-z0-9_-]{0,31}`. Truncating was the defect: the
+  # router answered to a name nobody configured, and the proofs above read against that name (#2149).
   for i in 2 3 4 5 6 7 8 9; do
     name="${base}-r${i}"
     agent_json "$name" >/dev/null 2>&1 || { printf '%s\n' "$name"; return 0; }
@@ -623,6 +624,15 @@ new_session_id() {
 }
 
 start() {
+  # herdr names are `[a-z][a-z0-9_-]{0,31}`, and the router's agent answers to $SESSION -- plus a `-rN`
+  # suffix when a stranger wears it (agent_name_free), so 29 chars is the most that leaves room for the
+  # suffix. A name herdr would reject must be named by us, and a base that cannot fit its suffix must
+  # fail, never be silently rewritten: the running/stop ownership proofs answer to the configured name
+  # (agent-inbox#1451, agent-inbox#2149). This is where that invariant lives; agent_name_free relies on it.
+  [[ "$SESSION" =~ ^[a-z][a-z0-9_-]{1,28}$ ]] || {
+    echo "superagent: --session/PI_SUPERAGENT_SESSION must match [a-z][a-z0-9_-]{1,28} (herdr names): got '$SESSION'" >&2
+    return 2
+  }
   # A deployment that stores its credential in a world-readable URL is not a deployment to bring up: the
   # router's own workers are the readers. Refuse before herdr, the port and the tab, so the fix is the first
   # thing the operator reads and nothing is half-started.
