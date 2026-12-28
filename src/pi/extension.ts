@@ -158,6 +158,14 @@ export const SWEEP_REARM_BOUND = 2
  * enough for a build or a training run to finish, short enough that a park is found the same day (agent-inbox#1127).
  */
 export const WAKE_DEFAULT_HOURS = 6
+/** Workers on a run at once when the operator sets nothing. `PI_SUPERAGENT_MAX_WORKERS`. */
+export const MAX_WORKERS_DEFAULT = 4
+/** Minutes a settled, quiet worker holds its slot before idle parking. `PI_SUPERAGENT_WORKER_IDLE_PARK_MINUTES`. */
+export const WORKER_IDLE_PARK_DEFAULT_MINUTES = 20
+/** No-artifact turns that stop a worker. `PI_SUPERAGENT_WORKER_SPIN_TURNS`. */
+export const WORKER_SPIN_DEFAULT_TURNS = 12
+/** Minutes a silent run holds its slot before the lease takes it. `PI_SUPERAGENT_WORKER_LEASE_MINUTES`. */
+export const WORKER_LEASE_DEFAULT_MINUTES = 20
 /**
  * The appointment a report leaves behind: the one its worker named, the default for a `waiting` end that named none,
  * and none for any other report, which ends the watch (agent-inbox#1127).
@@ -405,7 +413,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     dataDir: cfg.dataDir, panelPort: cfg.panelPort ?? 0,
     sdkPath: cfg.sdkPath ?? 'package-name', githubRepo: cfg.githubRepo ?? '',
     githubAs: cfg.githubTokenFile ? 'token file' : 'gh login',
-    maxWorkers: cfg.maxConcurrent ?? 4, tickMs: cfg.tickMs ?? 30_000,
+    maxWorkers: cfg.maxConcurrent ?? MAX_WORKERS_DEFAULT, tickMs: cfg.tickMs ?? 30_000,
     regrantCap: cfg.regrantCap ?? REGRANT_CAP, revisionAskBound: cfg.revisionAskBound ?? REVISION_ASK_BOUND,
     sourceStaffBound: cfg.sourceStaffBound ?? SOURCE_STAFF_BOUND,
     regrantJudgeBacklog: cfg.regrantJudgeBacklog ?? REGRANT_JUDGE_BACKLOG,
@@ -1763,7 +1771,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     return followed
   }
   // Scope limits only where the host can enforce them; anywhere else workers run unconfined, and the log says so.
-  const limits = cfg.workers === 'herdr' ? limitsFor(cfg.workerLimits ?? {}, totalmem(), cpus().length, cfg.maxConcurrent ?? 4) : null
+  const limits = cfg.workers === 'herdr' ? limitsFor(cfg.workerLimits ?? {}, totalmem(), cpus().length, cfg.maxConcurrent ?? MAX_WORKERS_DEFAULT) : null
   const limitBin = limits && (deps.scopesWork ?? scopesWork)() ? installShim(cfg.dataDir, limits) : undefined
   if (limits && limitBin) log.line('info', 'worker.limits', { memoryMaxBytes: limits.memoryMaxBytes, cpuPercent: limits.cpuPercent, tasksMax: limits.tasksMax })
   else if (limits) log.line('warn', 'worker.limits_unavailable', { reason: 'no systemd user scopes on this host; workers run unconfined' })
@@ -2538,13 +2546,13 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     // person's `stop-ticket` freed two launches within 40 s — the slot was real and held by nothing.
     // Releasing keeps the worktree and the ticket; the released assignment is the resume path (a message
     // on the thread wakes a fresh worker into the same workspace), and the panel's `running` drops at once.
-    for (const idle of executor.idleParked(cfg.workerIdleParkMinutes ?? 20)) {
+    for (const idle of executor.idleParked(cfg.workerIdleParkMinutes ?? WORKER_IDLE_PARK_DEFAULT_MINUTES)) {
       const parked = repos.tickets.get(idle.ticketId)
       const assignment = parked?.assignments.at(-1)
       if (!parked || !assignment) continue
       releaseIfWaiting(idle.ticketId, assignment.id, 'idle')
       log.line('info', 'worker.idle_parked', { ticket: idle.ticketId, assignment: assignment.id,
-        quietSeconds: idle.quietSeconds, thresholdMinutes: cfg.workerIdleParkMinutes ?? 20 })
+        quietSeconds: idle.quietSeconds, thresholdMinutes: cfg.workerIdleParkMinutes ?? WORKER_IDLE_PARK_DEFAULT_MINUTES })
       const channel = parked.channels[0]
       if (channel) outbox.send({ id: `idle:${assignment.id}`, channel, kind: 'notice', ticketId: idle.ticketId,
         text: `Parked: this ticket's worker ran dry — ${Math.round(idle.quietSeconds / 60)} minutes with no turn. `
@@ -2555,7 +2563,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     // eating a slot. Measured the same day: 17 h, 60 assistant turns, no artifact — hand-built tokenizer
     // fixtures the mandate never asked for. Stop once, quote the last reasoning block, let a person redirect;
     // the worktree is preserved by the release, and the streak flag makes this fire exactly once per streak.
-    for (const spin of executor.spinning(cfg.workerSpinTurns ?? 12)) {
+    for (const spin of executor.spinning(cfg.workerSpinTurns ?? WORKER_SPIN_DEFAULT_TURNS)) {
       const spinning = repos.tickets.get(spin.ticketId)
       const assignment = spinning?.assignments.at(-1)
       if (!spinning || !assignment) continue
@@ -2572,7 +2580,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     // reclaims the slot on its next event, so the queue drains behind a worker a person has not answered. It says so
     // on the thread: a leased worker is the state every later watchdog rule used to go deaf to, so the person who can
     // answer is the one who has to see it (pi-superagent#234).
-    for (const leased of executor.lease(cfg.workerLeaseMinutes ?? 20)) {
+    for (const leased of executor.lease(cfg.workerLeaseMinutes ?? WORKER_LEASE_DEFAULT_MINUTES)) {
       log.line('info', 'worker.leased', {
         ticket: leased.ticketId, agent: leased.watch, quietMinutes: Math.round(leased.quietSeconds / 60),
       })
@@ -3239,7 +3247,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
       running: executor.running,
       parked: executor.parked,
       queued: open.filter(t => { const a = t.assignments.at(-1); return !a || a.state === 'pending' }).length,
-      maxWorkers: cfg.maxConcurrent ?? 4,
+      maxWorkers: cfg.maxConcurrent ?? MAX_WORKERS_DEFAULT,
       ...starvation(),
       // Work the ready sweep asked the judge about today: the answer to "why is this running?" when nobody asked.
       swept: sweepCount(repos.kv.get<RegrantCounters>(SWEEP_KEY), (deps.now ? deps.now() : new Date().toISOString()).slice(0, 10)),

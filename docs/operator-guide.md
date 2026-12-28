@@ -204,7 +204,9 @@ and a failed session open silenced `judge.reopen` for the rest of the process (t
 failed attempt and refused to run again).
 
 Settings live in `~/.pi/superagent/config.env`. [`config.example.env`](../config.example.env), shipped
-with the package, explains each setting and its default. Restart to apply a change: the file's value wins over
+with the package, explains each setting and its default, and `npm test` keeps that promise: a key the code
+reads with no line in that file, or a documented default that is not the number the code applies when the
+key is unset, fails `test/config-keys.spec.ts` (agent-inbox#2114). Restart to apply a change: the file's value wins over
 what the starting shell inherited, and the script prints the line it replaced (`superagent:
 PI_SUPERAGENT_MAX_WORKERS=14 from …/config.env replaces the inherited PI_SUPERAGENT_MAX_WORKERS=12`), because
 a router stamps its environment into every child it starts and a number it booted with used to be permanent
