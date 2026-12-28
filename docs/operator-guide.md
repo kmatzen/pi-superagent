@@ -78,7 +78,8 @@ merge or close that PR to record the review outcome. Reopen the issue to request
 You can also stop a ticket through the local panel API.
 
 ```sh
-curl -X POST -H 'x-superagent-request: 1' "http://127.0.0.1:8788/api/tickets/<id>/stop"
+curl -X POST -H "x-superagent-request: 1" -H "x-superagent-token: $(cat ~/.pi/superagent/panel-token)" \
+  "http://127.0.0.1:8788/api/tickets/<id>/stop"
 ```
 
 **Stopping is final.** The stop withdraws the ticket’s mandate: intake skips later comments on
