@@ -268,7 +268,8 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
   })
 
   it('init validates access and keeps existing settings on repeat or conflict', async () => {
-    for (const [bin, body] of [['gh', 'echo "$PERMISSION"'], ['pi', 'exit 0']] as const) {
+    // The pi stub prints a model: init probes `pi --list-models`, and a stub printing nothing fails that probe before the access checks below.
+    for (const [bin, body] of [['gh', 'echo "$PERMISSION"'], ['pi', 'echo "anthropic claude-sonnet-4 200K"']] as const) {
       writeFileSync(join(herdrDir, bin), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
     }
     const env = { PATH: `${herdrDir}:${process.env.PATH}`, PERMISSION: 'WRITE' }
@@ -281,6 +282,22 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect((await run(['init', 'org/repo'], env)).status).toBe(0)
     expect((await run(['init', 'org/other'], env)).status).toBe(1)
     expect(readFileSync(file, 'utf8')).toBe(saved)
+  })
+
+  it('init refuses a pi that lists no model: the provider sign-in must precede the config.env write', async () => {
+    // pi with no provider signed in exits 0 printing "No models available.": both stubs here must stop init before config.env lands.
+    for (const [bin, body] of [['gh', 'echo "$PERMISSION"'], ['pi', 'exit 0']] as const) {
+      writeFileSync(join(herdrDir, bin), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+    }
+    const env = { PATH: `${herdrDir}:${process.env.PATH}`, PERMISSION: 'WRITE' }
+    const file = join(state, 'config.env')
+    const silent = await run(['init', 'org/repo'], env)
+    expect(silent.status, 'a pi that prints no model list is not a signed-in pi').toBe(1)
+    expect(silent.stderr).toMatch(/pi has no model available — sign in to a provider in pi, then run init again/)
+    expect(existsSync(file), 'the refusal writes no config.env').toBe(false)
+    writeFileSync(join(herdrDir, 'pi'), '#!/bin/sh\nexit 3\n', { mode: 0o755 })
+    expect((await run(['init', 'org/repo'], env)).status, 'a pi whose probe exits non-zero is refused too').toBe(1)
+    expect(existsSync(file), 'and that refusal writes no config.env either').toBe(false)
   })
 
   it('says not running with code 1 on a box with nothing started', async () => {

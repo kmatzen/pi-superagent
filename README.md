@@ -14,8 +14,9 @@ sessions. Herdr gives each session a terminal tab. The GitHub CLI (`gh`) lets th
 and open pull requests using your account. [pi](https://github.com/earendil-works/pi) ·
 [herdr](https://herdr.dev) · [GitHub CLI](https://cli.github.com)
 
-Sign in to a model provider in pi and check that your model appears in `pi --list-models`. Then
-sign in to GitHub with an account that can write to the repository you want to use.
+Sign in to a model provider in pi — `superagent init` runs `pi --list-models` and refuses to configure a
+box whose pi lists no model. Then sign in to GitHub with an account that can write to the repository you
+want to use.
 
 ```sh
 gh auth login

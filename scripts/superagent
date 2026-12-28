@@ -173,6 +173,15 @@ if [ "$CMD" = init ]; then
   node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 22 || (major === 22 && minor >= 19) ? 0 : 1)' || {
     echo "Node 22.19 or later is required." >&2; exit 1;
   }
+  # A router whose pi has no signed-in provider boots, claims issues, and launches workers that die at the
+  # model picker: the lane shows work in flight while nothing types. `pi --list-models` is the cheap proof a
+  # model exists, and its exit code is NOT the proof — with no provider signed in, pi exits 0 printing
+  # "No models available." — so the list itself is judged: non-empty output, exit 0, and not that message.
+  # Bounded through node's spawnSync because macOS ships no `timeout` and a pi parked on a first-run prompt
+  # must not hang init forever.
+  node -e 'const { spawnSync } = require("node:child_process"); const r = spawnSync("pi", ["--list-models"], { encoding: "utf8", timeout: 30000 }); const list = (r.stdout ?? "").trim(); process.exit(r.status === 0 && list !== "" && !list.startsWith("No models available") ? 0 : 1)' || {
+    echo "pi has no model available — sign in to a provider in pi, then run init again" >&2; exit 1;
+  }
   permission="$(gh repo view "github.com/$INIT_REPO" --json viewerPermission --jq .viewerPermission)" || exit 1
   case "$permission" in ADMIN|MAINTAIN|WRITE) ;; *) echo "The signed-in GitHub account needs write access to $INIT_REPO." >&2; exit 1 ;; esac
   if [ -n "${PI_SUPERAGENT_GITHUB_REPO:-}" ] && [ "$PI_SUPERAGENT_GITHUB_REPO" != "$INIT_REPO" ]; then
