@@ -34,4 +34,12 @@ describe('pickPanelPort', () => {
       await expect(picked).rejects.toThrow(/of 3 suite ports/)
       await expect(picked).rejects.toThrow(peerDir)
     })
+
+  it('returns a port when the window saw no sibling registration at all: a lone suite shares nothing',
+    async () => {
+      // The guard that keeps a serially scheduled fork pool (CI) green: short of peers, yes, but with no
+      // sibling registered there is no suite this port could be shared with.
+      rmSync(join(peerDir, STUB_PEER_FILE))
+      await expect(pickPanelPort(2)).resolves.toBeGreaterThan(0)
+    })
 })

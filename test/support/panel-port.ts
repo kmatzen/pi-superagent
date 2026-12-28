@@ -4,15 +4,15 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-// A panel port for a suite, held bound until all `peers` suites have registered one: the kernel re-issues a
-// freed probe port, so a port is returned only when the poll window proves `ports.size >= peers` — short of
-// that, awaitPeers throws naming the ports seen, the peer files found, and the count required — and the
-// released port is asserted free with net.connect, so the child router can bind the number it is handed.
+// A panel port for a suite, held bound until all `peers` suites register one (the kernel re-issues a freed probe
+// port): the window returns a port only when `ports.size >= peers`, or when no sibling registered at all (a lone
+// suite shares nothing); short with a sibling present, it throws naming the ports seen, the files, and the count.
+// The released port is asserted free with net.connect, so the child router can bind it.
 export async function pickPanelPort(peers = 1): Promise<number> {
   const { port, release } = await kernelPort()
   const mine = register(port)
   try {
-    if (peers > 1) await awaitPeers(peers)
+    if (peers > 1) await awaitPeers(peers, mine)
   } finally {
     rmSync(mine, { force: true })
     await release()
@@ -49,19 +49,28 @@ function register(port: number): string {
   return mine
 }
 
-async function awaitPeers(peers: number): Promise<void> {
+async function awaitPeers(peers: number, mine: string): Promise<void> {
   const path = dir()
   const beats = Number(process.env.PI_SA_PANEL_PORT_POLL_BEATS ?? 60)
   let ports = collectPorts(path)
+  let siblings = siblingFiles(path, mine).length
   for (let beat = 0; beat < beats && ports.size < peers; beat++) {
     await sleep(50)
     ports = collectPorts(path)
+    siblings = siblingFiles(path, mine).length
   }
   if (ports.size >= peers) return
+  // A suite that saw no sibling registration the whole window is alone on the runner: its port is not a
+  // shared port, and a fork pool that schedules the peer suites serially (CI) must not fail on the absence.
+  if (siblings === 0) return
   throw new Error(
     `pickPanelPort: timed out with ${ports.size} of ${peers} suite ports registered in ${path}:`
     + ` ports seen [${[...ports].join(', ')}], peer files [${readdirSafe(path).join(', ')}]`,
   )
+}
+
+function siblingFiles(path: string, mine: string): string[] {
+  return readdirSafe(path).filter(name => join(path, name) !== mine)
 }
 
 function collectPorts(path: string): Set<number> {
