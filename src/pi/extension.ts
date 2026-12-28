@@ -33,8 +33,8 @@ import { cpus, totalmem } from 'node:os'
 import { capWorkerGroup, groupLimits, installShim, limitsBrief, limitsFor, scopesWork, type GroupLimits } from './worker-limits.ts'
 import { ageOf, networkChildOfWorker, type NetworkChildProbe } from './worker-stall.ts'
 import { reportTool, type ReportOrigin } from './report-tool.ts'
-import { chainRebaseLockTool } from './stack-tool.ts'
-import { LINKS_KEY, RebaseLocks, wakeStackAbove } from './stack.ts'
+import { chainRebaseLockTool, minutes } from './stack-tool.ts'
+import { LINKS_KEY, REBASE_LOCK_STALE_MS, RebaseLocks, wakeStackAbove } from './stack.ts'
 import { pullEndText, receiptText, type PullReport, type ReportedRun } from './receipts.ts'
 import { declaredTargetRepo, targetRepoBrief, type TargetRepo } from './target-repo.ts'
 import { archivePatch, isPublished, isSaved, publishThenArchive, type PatchFailure, type SavedPatch } from './patch-archive.ts'
@@ -2043,7 +2043,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
         ? `\n\nNotes the last worker on this ticket left for whoever continues it (private, never posted):\n${left.notes}` : '')
       // A worker started after a failed attempt shares that attempt's workspace, and must look before redoing it.
       const before = ticket.assignments.filter(a => a.report?.state === 'failed').at(-1)?.report
-      const brief = briefFor(ticket, `${cfg.worktreeRoot}/${ticket.id}`) + (before
+      const brief = briefFor(ticket, `${cfg.worktreeRoot}/${ticket.id}`, limits) + (before
         ? `\nA previous worker on this ticket stopped (${before.summary}); anything it changed is still in the workspace, so check it before starting over.`
         : '')
         + (limits && limitBin ? `\n${limitsBrief(limits, grouped ? group : undefined)}` : '')
@@ -2256,7 +2256,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     {
       name: 'stack_locks', label: 'Chain rebase locks',
       description: 'Every stacked chain the router has seen: who holds its rebase lock, how long, and which link is stacked on which. '
-        + 'Read-only; a lock goes stale 20 minutes after its last word, so a chain is never stranded by a dead worker.',
+        + `Read-only; a lock goes stale ${minutes(REBASE_LOCK_STALE_MS)} after its last word, so a chain is never stranded by a dead worker.`,
       parameters: STR,
       execute: () => {
         const now = deps.now ? Date.parse(deps.now()) : Date.now()

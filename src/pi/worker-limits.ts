@@ -124,12 +124,16 @@ export function installShim(stateDir: string, limits: WorkerLimits): string {
   return bin
 }
 
+/** A worker's parallelism cap in jobs: one per measured CPU core. The one computation every brief sentence
+ *  quoting -j/-n renders from, so the fan-out a worker is told matches the CPUQuota it runs under (agent-inbox#2140). */
+export const parallelJobs = (limits: WorkerLimits): number => Math.max(1, Math.floor(limits.cpuPercent / 100))
+
 /** One line for the worker's brief, so a killed process reads as its cap and not as a mystery. */
 export function limitsBrief(limits: WorkerLimits, group?: GroupLimits): string {
   const gb = (limits.memoryMaxBytes / GiB).toFixed(1)
   const cores = (limits.cpuPercent / 100).toFixed(1)
   const shared = group ? `, inside ${(group.memoryMaxBytes / GiB).toFixed(1)} GB that all workers share` : ''
   return `Hard limits: your processes share ${gb} GB of memory${shared} (a process past it is killed; you keep running), `
-    + `${cores} CPU cores, and ${limits.tasksMax} processes. Cap memory-hungry runs (node --max-old-space-size, pytest -n2, `
+    + `${cores} CPU cores, and ${limits.tasksMax} processes. Cap memory-hungry runs (node --max-old-space-size, pytest -n${parallelJobs(limits)}, `
     + 'smaller inputs) and keep scratch files in your workspace: /tmp is a small RAM disk shared with the whole machine.'
 }

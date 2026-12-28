@@ -10,6 +10,8 @@ import { SqliteRepositories } from '../src/pi/store.ts'
 import type { AgentInfo, Herdr } from '../src/pi/herdr.ts'
 import type { ChecksState, PullApi, PullState } from '../src/pi/pulls.ts'
 import { unreadablePullError } from '../src/pi/gh-api.ts'
+import { minutes } from '../src/pi/stack-tool.ts'
+import { REBASE_LOCK_STALE_MS } from '../src/pi/stack.ts'
 import { paneKeysScrubbed, scrubPaneEnv, suiteGhCalls } from './setup.ts'
 import type { PatchFailure, SavedPatch } from '../src/pi/patch-archive.ts'
 
@@ -443,6 +445,14 @@ describe('the router extension', () => {
   it("registers the router's tools", () => {
     const f = fixture()
     expect([...f.pi.tools.keys()].sort()).toEqual(['engine_pause', 'engine_tick', 'stack_locks', 'ticket_decide', 'ticket_link', 'ticket_show', 'tickets_open', 'tickets_ready_front'])
+  })
+
+  // agent-inbox#2140: the router-facing stack_locks description quotes the same staleness constant the lease enforces.
+  it('the stack_locks description renders REBASE_LOCK_STALE_MS, not a literal beside it', () => {
+    const f = fixture()
+    const description = f.pi.tools.get('stack_locks')!.description
+    expect(description).toContain(`goes stale ${minutes(REBASE_LOCK_STALE_MS)} after its last word`)
+    expect(description, 'no "N minutes" staleness literal survives in a registered description').not.toMatch(/\d+ minutes/)
   })
 
   it('issue comment -> candidate in the conversation -> decision -> worker -> receipt on the issue', async () => {
