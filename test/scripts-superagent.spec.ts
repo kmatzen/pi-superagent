@@ -662,6 +662,41 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect((await run(['--deply', 'status'])).status).toBe(2)
   })
 
+  // agent-inbox#2149: scripts/superagent enforces the herdr name grammar itself, naming it, before its first herdr call.
+  describe('a name outside the herdr grammar is refused before herdr is touched', () => {
+    for (const bad of ['Router', 'a-very-long-name-over-thirty-characters']) {
+      it(`--session ${bad} exits 2 naming the alphabet, with no herdr call at all`, async () => {
+        const out = await run(['--session', bad, 'start'])
+        expect(out.status, out.stderr).toBe(2)
+        expect(out.stderr, 'the refusal names the accepted alphabet').toMatch(/\[a-z\]\[a-z0-9_-\]\{1,28\}/)
+        expect(out.stderr, 'and the name it refused').toContain(bad)
+        expect(existsSync(join(herdrDir, 'calls')), 'no tab create, no herdr call of any kind').toBe(false)
+      })
+    }
+    it('the env route is the same name: PI_SUPERAGENT_SESSION=Router fails the same way', async () => {
+      const out = await run(['start'], { PI_SUPERAGENT_SESSION: 'Router' })
+      expect(out.status, out.stderr).toBe(2)
+      expect(out.stderr).toMatch(/\[a-z\]\[a-z0-9_-\]\{1,28\}/)
+      expect(out.stderr).toContain('Router')
+      expect(existsSync(join(herdrDir, 'calls')), 'no tab create').toBe(false)
+    })
+    it('the length bound is the grammar\'s: 29 chars starts, 30 is refused without a herdr call', async () => {
+      const ok = await run(['--session', 'r'.repeat(29), 'start'])
+      expect(ok.status, `${portHint()}\n${ok.stderr}`).toBe(0)
+      expect(readFileSync(join(herdrDir, 'calls'), 'utf8'), 'started under the configured name').toContain(`agent start ${'r'.repeat(29)}`)
+      const before = readFileSync(join(herdrDir, 'calls'), 'utf8')
+      const out = await run(['--session', 'r'.repeat(30), 'start'])
+      expect(out.status, out.stderr).toBe(2)
+      expect(out.stderr).toContain('r'.repeat(30))
+      expect(readFileSync(join(herdrDir, 'calls'), 'utf8'), 'the refused start made no herdr call').toBe(before)
+    })
+    it('a legal --session starts the router under exactly that name, never a rewritten one', async () => {
+      const out = await run(['--session', 'router2', 'start'])
+      expect(out.status, `${portHint()}\n${out.stderr}`).toBe(0)
+      expect(existsSync(join(herdrDir, 'start.router2.args')), 'the name reaches herdr verbatim').toBe(true)
+    })
+  })
+
   // Issue #314: the watched checkout kept its `repo`-scoped token in a 0644 .git/config, where all ~20 worker
   // sessions per run could read it and `git remote -v` could print it. The deploy is the last place that can
   // refuse it before the workers start.
