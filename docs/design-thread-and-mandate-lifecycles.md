@@ -49,7 +49,7 @@ it was, and every door reads one predicate") set out to achieve:
 | `parkedWaiting` | `src/core/model.ts:447` |
 
 Four of the eight places that decide a door name the kind directly instead of calling it. The router's own loop
-over stopped tickets reads the record — `src/pi/extension.ts:2096`, `stopped.ended?.kind !== 'conversation'` —
+over stopped tickets reads the record — `src/pi/extension.ts:2111`, `stopped.ended?.kind !== 'conversation'` —
 and the formal model names it in three guards (`stopKind` at `formal/Ticket.tla:78`, `:272`, `:368`) plus three kind sets
 (`:290`, `:340`, `:360`). The
 tests are parametric tables that take a new kind as a row
@@ -62,7 +62,7 @@ The shape of the record was paid for three times before it settled:
 - **2026-11-10** — a thread's close recorded a *person's* stop, so the person who reopened the issue and
   replied met a refusal on all three doors; `#350`'s reply at 00:21:59 became an Input on a ticket nothing
   visited, and the ask died there with the label that spent it. That is the operator's
-  "nobody is answering my comment" report (`test/core-engine.spec.ts:725-727`, the `human` gate at `src/pi/extension.ts:1841`).
+  "nobody is answering my comment" report (`test/core-engine.spec.ts:725-727`, the `human` gate at `src/pi/extension.ts:1856`).
 - **2026-11-11** — the audit: `by: 'human'` recorded the router's acts, so every reader of the field had to
   know it lied (#108); `attachable()` kept the pre-door rule after intake and `wake` had learned it (#109).
   Both fixed in `ce4f639`.
@@ -75,13 +75,13 @@ Not a defect. The cost of encoding two lifecycles in one record, in the three pl
    test at five sites — two in code, three in the model. A second resumable kind is five guard edits, and one
    of the two code sites sits outside `core`, where `mandateWithdrawn` (`src/core/model.ts:387`) does not
    reach. Counted today: `mandateWithdrawn` (`src/core/model.ts:388`), the router's own comparison of
-   `stopped.ended?.kind` (`src/pi/extension.ts:2469`), and the model's guards at `stopKind` (`formal/Ticket.tla:78`, `:272`, `:368`).
+   `stopped.ended?.kind` (`src/pi/extension.ts:2480`), and the model's guards at `stopKind` (`formal/Ticket.tla:78`, `:272`, `:368`).
 2. **One expression still encodes both axes.** `resumes` at `src/core/intake.ts:194` is
    `trigger.human && !!ticket && !mandateWithdrawn(ticket) && !followed`: whose speech (thread), a ticket
    exists (index), the mandate stands (mandate), the thread is not context-only (thread). It is shorter than
    the four-term boolean #110 recorded, and it still interleaves the two axes.
 3. **Consumers that read the record instead of the predicate recur.** `attachable()` was the first (#109,
-   fixed); the router's `stopped.ended?.kind` at `src/pi/extension.ts:2469` is the second, and it is alive
+   fixed); the router's `stopped.ended?.kind` at `src/pi/extension.ts:2480` is the second, and it is alive
    today — it works, and it is the class, not the bug. Two of them in the three weeks since the door landed.
 
 ## The proposed rule, when this is taken up

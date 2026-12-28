@@ -1290,7 +1290,7 @@ export function createRouterExtension(pi: PiLike, deps: ExtensionDeps): RunningR
     })
     // agent-inbox#2132: `ready` ends the run, so its over-cap non-code bytes are swept before the receipt, and it names the freed GB.
     const workspace = `${cfg.worktreeRoot}/${ticket.id}`
-    const scratch = origin === 'worker' && run.state === 'ready'
+    const scratch = origin === 'worker' && run.state === 'ready' && hasScratchBytes(workspace)
       ? clearTicketScratch(workspace, scratchCapBytesOf(cfg), deps.sizeOf).then(r => {
           if (r.bytes > 0) log.line('info', 'scratch.capped', {
             ticket: ticket.id, workspace, freedMb: Math.round(r.bytes / 1024 ** 2),
@@ -3589,6 +3589,13 @@ export async function capScratch(dir: string, capBytes: number,
     removed.push(e.name); bytes -= size; freed += size
   }
   return { removed, bytes: freed }
+}
+
+/** Sync gate so an empty workspace keeps the synchronous send: an async size here would race the issue's close-behind receipt. */
+function hasScratchBytes(dir: string): boolean {
+  const scratch = join(dir, WORKER_TMP)
+  try { if (existsSync(scratch) && readdirSync(scratch).some(n => n !== '.gitignore')) return true } catch { /* gone */ }
+  return checkoutsIn(dir).some(c => existsSync(join(c, '.venv')))
 }
 
 /**
