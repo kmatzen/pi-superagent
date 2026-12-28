@@ -305,6 +305,7 @@ const reportFixture = (deps: { sizeOf?: (dir: string) => Promise<number> } = {})
   const work = join(dir, 'work')
   const issues: IssueState[] = []
   const posts: Array<{ issue: number; body: string }> = []
+  const sizes: Record<string, number> = {}
   const githubApi: GithubApi = {
     issues: async () => [...issues],
     issueState: async () => 'open' as const,
@@ -341,9 +342,13 @@ const reportFixture = (deps: { sizeOf?: (dir: string) => Promise<number> } = {})
   const config: RouterConfig = {
     dataDir: dir, worktreeRoot: work, self: 'pi-superagent', githubRepo: 'o/r', prepare: 'true',
     bots: new Set(['fleet-answer-loop']), tickMs: 5, judgeSettleGraceMs: 25, scratchCapGb: 4,
+    // No disk floor: these tests seed fat (virtual) workspaces, and the pressure pass must not be the one sweeping.
+    minFreeGb: 0,
   }
+  // Existence-aware so a periodic pass never re-reads a byte the report-boundary sweep already freed.
+  const sizeOf = async (path: string): Promise<number> => (existsSync(path) ? sizes[path] ?? 0 : 0)
   const running = createRouterExtension(pi, { config, sdk, githubApi, now: () => new Date().toISOString(),
-    ...(deps.sizeOf ? { sizeOf: deps.sizeOf } : {}) })
+    ...(deps.sizeOf ? { sizeOf: deps.sizeOf } : { sizeOf }) })
   runningRouter = running
   const open = async () => {
     await running.tick()
@@ -356,7 +361,7 @@ const reportFixture = (deps: { sizeOf?: (dir: string) => Promise<number> } = {})
       title: 'Rotate the keys', scope: 'the staging keys', acknowledgement: 'on it' } as never)
     await running.tick()
   }
-  return { dir, work, posts, workers, open, running }
+  return { dir, work, posts, workers, open, running, sizes }
 }
 let runningRouter: { stop(): void } | undefined
 afterEach(() => { runningRouter?.stop(); runningRouter = undefined })
@@ -427,13 +432,12 @@ describe('the report-boundary scratch sweep (agent-inbox#2132)', () => {
   })
 
   it('reporting ready with a 5 GB overage sweeps it at report time: scratch.capped in engine.log, the GB on the thread, the work left alone', async () => {
-    const sizes: Record<string, number> = {}
-    const f = reportFixture({ sizeOf: async path => sizes[path] ?? 0 })
+    const f = reportFixture()
     await f.open()
     expect(f.workers).toHaveLength(1)
     const [id] = readdirSync(f.work)
     const ws = join(f.work, id!)
-    seedWorkspaceInto(ws, sizes)
+    seedWorkspaceInto(ws, f.sizes)
     f.workers[0]!.report!({ state: 'ready', summary: 'keys rotated' })
     await settle()
     await f.running.tick()
@@ -447,16 +451,15 @@ describe('the report-boundary scratch sweep (agent-inbox#2132)', () => {
   }, 30_000)
 
   it('a clean workspace at report time produces no sweep, no log line and no receipt line', async () => {
-    const sizes: Record<string, number> = {}
-    const f = reportFixture({ sizeOf: async path => sizes[path] ?? 0 })
+    const f = reportFixture()
     await f.open()
     const [id] = readdirSync(f.work)
     const ws = join(f.work, id!)
-    seedWorkspaceInto(ws, sizes)
-    sizes[join(ws, WORKER_TMP)] = 1 * GB
-    sizes[join(ws, WORKER_TMP, 'old.bin')] = 500 * 1024 ** 2
-    sizes[join(ws, WORKER_TMP, 'new.bin')] = 500 * 1024 ** 2
-    sizes[join(ws, 'repo', '.venv')] = 0
+    seedWorkspaceInto(ws, f.sizes)
+    f.sizes[join(ws, WORKER_TMP)] = 1 * GB
+    f.sizes[join(ws, WORKER_TMP, 'old.bin')] = 500 * 1024 ** 2
+    f.sizes[join(ws, WORKER_TMP, 'new.bin')] = 500 * 1024 ** 2
+    f.sizes[join(ws, 'repo', '.venv')] = 0
     f.workers[0]!.report!({ state: 'ready', summary: 'keys rotated' })
     await settle()
     await f.running.tick()
