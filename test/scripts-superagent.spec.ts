@@ -662,7 +662,7 @@ liveEngine('scripts/superagent', { timeout: 30_000 }, () => {
     expect((await run(['--deply', 'status'])).status).toBe(2)
   })
 
-  describe('a name outside the herdr grammar is refused before herdr is touched (agent-inbox#2149)', () => {
+  describe('a name outside the herdr grammar is refused before herdr is touched', () => {
     for (const bad of ['Router', 'a-very-long-name-over-thirty-characters']) {
       it(`--session ${bad} exits 2 naming the alphabet, with no herdr call at all`, async () => {
         const out = await run(['--session', bad, 'start'])
