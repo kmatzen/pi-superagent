@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { afterAll, describe, expect, it, vi } from 'vitest'
-import { checkoutRepository, DELEGATION_TOOLS, decideToolCall, prepareWorkspace, routeOwnerCredential, scratchPathProblems, setupProblems, signalProblems, ticketWriteProblems, WorkspaceError, longWait } from '../src/pi/workspace.ts'
+import { checkoutRepository, DELEGATION_TOOLS, decideToolCall, parallelFanout, prepareWorkspace, routeOwnerCredential, scratchPathProblems, setupProblems, signalProblems, ticketWriteProblems, WorkspaceError, longWait } from '../src/pi/workspace.ts'
 import { workerToolPolicy } from '../src/pi/worker-role.ts'
 
 const dirs: string[] = []
@@ -412,5 +412,66 @@ describe('the clone carries its owner credential', () => {
     } finally {
       vi.unstubAllEnvs()
     }
+  })
+})
+
+describe('parallel fan-out past the worker\'s CPU budget (agent-inbox#2133)', () => {
+  // A 2-core worker budget: ceil(cpuPercent/100) cores, the same number the brief prints.
+  const policy = { blocked: [], workspace: '/ws/TK-9', allowDelegation: false, cpuPercent: 200 }
+  const deny = (command: string) => decideToolCall({ toolName: 'bash', args: { command } }, policy)?.deny
+
+  it('refuses unbounded fan-out with the allowed count in the message', () => {
+    for (const command of ['make -j', 'pytest -n auto', 'xargs -P0', 'make -j16']) {
+      const reason = deny(command)
+      expect(reason, command).toBeDefined()
+      expect(reason, command).toContain('2')
+    }
+  })
+
+  it('refuses every unbounded shape the finding named', () => {
+    expect(deny('make -j --no-print-directory all')).toBeDefined()
+    expect(deny('make --jobs')).toBeDefined()
+    expect(deny('make -j$(nproc)')).toBeDefined()
+    expect(deny('make --jobs=$(nproc)')).toBeDefined()
+    expect(deny('make -j 0')).toBeDefined()
+    expect(deny('cmake --build . --parallel')).toBeDefined()
+    expect(deny('cmake --build . --parallel(auto)')).toBeDefined()
+    expect(deny('pytest -n logical/2 tests/')).toBeDefined()
+    expect(deny('make -j ${NPROC}')).toBeDefined()
+  })
+
+  it('refuses a numeric fan-out above the budget and states the cap', () => {
+    expect(deny('make -j 16')).toMatch(/2/)
+    expect(deny('make --jobs=8')).toMatch(/2/)
+    expect(deny('xargs -P 8')).toMatch(/2/)
+    expect(deny('pytest -n4')).toMatch(/2/)
+    expect(deny('ssh host "make -j8"')).toMatch(/2/)
+    expect(parallelFanout('make -j16', 2)).toContain('-j2')
+  })
+
+  it('passes fan-out within the budget and flags that mean something else', () => {
+    const commands = [
+      'make -j2', 'make -j 2', 'make --jobs=2', 'pytest -n2', 'pytest -n 2', 'pytest',
+      'xargs -n 1000', 'grep -n foo src/', 'rsync -Pav src/ dst/', 'cp -n a b',
+      'cmake --build . --parallel 2',
+      'ssh host "make -j2"',
+    ]
+    for (const command of commands) {
+      expect(decideToolCall({ toolName: 'bash', args: { command } }, policy), command).toBeUndefined()
+    }
+  })
+
+  it('caps numeric fan-out only when a budget is named, and always refuses unbounded shapes', () => {
+    const noBudget = { blocked: [], workspace: '/ws/TK-9', allowDelegation: false }
+    expect(decideToolCall({ toolName: 'bash', args: { command: 'make -j16' } }, noBudget)).toBeUndefined()
+    expect(decideToolCall({ toolName: 'bash', args: { command: 'make -j' } }, noBudget)).toBeDefined()
+    expect(parallelFanout('pytest', 2)).toBeUndefined()
+    expect(parallelFanout('pytest -n auto', 2)).toMatch(/-n2/)
+  })
+
+  it('the worker role threads the launch-derived core count into the policy', () => {
+    expect(workerToolPolicy({ PI_SUPERAGENT_WORKER_CPU_PERCENT: '200' }).cpuPercent).toBe(200)
+    expect(workerToolPolicy({}).cpuPercent).toBeUndefined()
+    expect(workerToolPolicy({ PI_SUPERAGENT_WORKER_CPU_PERCENT: 'not-a-number' }).cpuPercent, 'a garbage budget is no budget, not a cap of NaN').toBeUndefined()
   })
 })
